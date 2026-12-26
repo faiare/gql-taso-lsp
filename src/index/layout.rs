@@ -271,6 +271,12 @@ impl Layout {
         directories.filter_map(|directory| self.around.get(directory).copied())
     }
 
+    /// `project` の設定のあるディレクトリと、中心。文書を名指ししないプロジェクトの [`Self::around`] と
+    /// [`Self::free`] は、これだけで決まる。
+    pub(super) fn place(&self, project: usize) -> (&Path, &Path) {
+        (&self.projects[project].directory, &self.centers[project])
+    }
+
     /// 手元のスキーマを指していない `project` が、設定のない所と同じように、スキーマを使ってよいファイルか。
     ///
     /// 別の設定のものは使わない。モノレポの別のアプリの、同じ名前の型が混ざる。

@@ -625,6 +625,33 @@ fn nearby_schemas_are_found_quickly() {
     assert!(index.schema(&path).ty("New").is_some());
 }
 
+/// 元のスキーマが見つからず、どこまでも外側を探すときも、同じ。文書を名指しするプロジェクトは、別々に探す。
+#[test]
+fn missing_schemas_are_given_up_quickly() {
+    for (name, documents) in [
+        ("missing", ""),
+        ("missing_documents", "    documents: d#.graphql\n"),
+    ] {
+        let project = format!("  p#:\n    schema: http://localhost/#\n{documents}");
+        let config = format!("projects:\n{}", many(&project, 1000));
+        let mut files = vec![(".graphqlrc".to_owned(), config)];
+        let extension = |at| format!("extend type Query {{ a{at}: Int }}");
+        files.extend((0..10_000).map(|at| (format!("f/q{at}.graphql"), extension(at))));
+        files.extend((0..1000).map(|at| (format!("d{at}.graphql"), extension(at))));
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, text)| (&**name, &**text))
+            .collect();
+        let root = written(name, &files);
+        let mut index = open(name, &root);
+        let path = root.join("f/q0.graphql");
+        assert!(!index.schema(&path).is_closed());
+        within(name, || {
+            index.set(&path, summarize(&parse("extend type Query { b: Int }")));
+        });
+    }
+}
+
 /// 始まりがどれも同じディレクトリへのリンクなら、1 度だけ見る。どの名前で指したものも読む。
 #[cfg(unix)]
 #[test]

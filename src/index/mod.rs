@@ -10,6 +10,7 @@ mod summary;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use foldhash::{HashMap, HashSet};
@@ -46,6 +47,10 @@ const MAX_LINKS: usize = 10_000_000;
 
 /// 設定の指すスキーマが揃っているかを確かめる、照合の手間（[`Pattern::weight`]）の上限。
 const MAX_STEPS: usize = 10_000_000;
+
+/// 近くのスキーマを探すときに見るファイルの数の、プロジェクトをまたいだ合計の上限。編集のたびに探すので、
+/// 要求を待たせないように決めた。500 のプロジェクトが、宣言のあるファイルを 4000 ずつ見られる。
+const MAX_NEARBY: usize = 2_000_000;
 
 /// introspection の結果の JSON か。索引に入れる JSON は、ほかにない。
 #[must_use]
@@ -101,9 +106,9 @@ impl File {
 /// プロジェクトのファイル。[`Index::files`] の中の番号の順。
 #[derive(Clone, Default)]
 struct Members {
-    all: Vec<usize>,
+    all: Rc<Vec<usize>>,
     /// スキーマに、宣言を入れるもの。
-    declaring: Vec<usize>,
+    declaring: Rc<Vec<usize>>,
 }
 
 /// [`Index::has_all`] で確かめたこと。
@@ -248,7 +253,7 @@ impl Index {
         let mut left = MAX_ENTRIES.saturating_sub(self.kept(stale));
         let mut checked = Checked::default();
         let mut declared: HashMap<(&[usize], bool), Arc<Declarations>> = HashMap::default();
-        let mut schemas: HashMap<(&[usize], *const Declarations, bool), Arc<Schema>> =
+        let mut schemas: HashMap<(&[usize], *const Declarations, bool, bool), Arc<Schema>> =
             HashMap::default();
         let mut projects = self.projects.clone();
         for (project, stale) in stale.iter().enumerate() {
@@ -262,7 +267,7 @@ impl Index {
                 known.has_all = is_whole && self.has_all(project, declaring, &files, &mut checked);
             }
             let has_all = known.has_all && known.substitutes.is_none();
-            let key = (&**declaring, has_all);
+            let key = (&***declaring, has_all);
             let declarations = if *stale == Stale::Documents {
                 Some(known.schema.declarations().clone())
             } else if !is_alone && let Some(shared) = declared.get(&key) {
@@ -286,7 +291,7 @@ impl Index {
             let is_configured =
                 self.layout.project(project).is_some() && known.substitutes.is_none();
             let schema = declarations.and_then(|declarations| {
-                let key = (&**all, Arc::as_ptr(&declarations), is_configured);
+                let key = (&***all, Arc::as_ptr(&declarations), is_configured, is_whole);
                 if !is_alone && let Some(shared) = schemas.get(&key) {
                     return Some(shared.clone());
                 }
@@ -345,26 +350,35 @@ impl Index {
             for project in file.membership.projects() {
                 let all = &mut members[project].all;
                 if stale[project] != Stale::Nothing && all.last() != Some(&at) {
-                    all.push(at);
+                    Rc::make_mut(all).push(at);
                 }
             }
             for project in &file.membership.schemas {
                 if stale[*project] > Stale::Documents {
-                    members[*project].declaring.push(at);
+                    Rc::make_mut(&mut members[*project].declaring).push(at);
                 }
             }
         }
+        // 多くのプロジェクトが、同じ代わりのスキーマを使う。
+        let mut resolved: HashMap<*const [Arc<Path>], Rc<Vec<usize>>> = HashMap::default();
         for (project, members) in members.iter_mut().enumerate() {
-            let substitutes = self.projects[project].substitutes.iter();
-            let substitutes = substitutes.filter(|_| stale[project] != Stale::Nothing);
-            let at = |path: &Arc<Path>| files.binary_search_by(|(known, _)| (*known).cmp(path));
-            let found: Vec<usize> = substitutes
-                .flat_map(|paths| paths.iter())
-                .filter_map(|path| at(path).ok())
-                .collect();
-            if !found.is_empty() {
-                for known in [&mut members.all, &mut members.declaring] {
-                    known.extend(&found);
+            let Some(substitutes) = &self.projects[project].substitutes else {
+                continue;
+            };
+            if stale[project] == Stale::Nothing || substitutes.is_empty() {
+                continue;
+            }
+            let found = resolved.entry(Arc::as_ptr(substitutes)).or_insert_with(|| {
+                let at = |path: &Arc<Path>| files.binary_search_by(|(known, _)| (*known).cmp(path));
+                let found = substitutes.iter().filter_map(|path| at(path).ok());
+                Rc::new(found.collect())
+            });
+            for known in [&mut members.all, &mut members.declaring] {
+                if known.is_empty() {
+                    *known = found.clone();
+                } else {
+                    let known = Rc::make_mut(known);
+                    known.extend(&**found);
                     known.sort_unstable();
                     known.dedup();
                 }
@@ -407,17 +421,28 @@ impl Index {
         // 近さの同じファイルごとの、宣言のあるもの。
         let files: Vec<(&Arc<Path>, &File)> = self.files.iter().collect();
         let mut near: HashMap<usize, Vec<usize>> = HashMap::default();
+        // 文書を名指ししていれば、その中の宣言も使うので、同じ所のプロジェクトとも答えが違う。
+        let mut has_documents = vec![false; self.projects.len()];
         for (at, (_, file)) in files.iter().enumerate() {
             if let Some(closest) = file.membership.closest.filter(|_| file.summary.declares()) {
                 near.entry(closest).or_default().push(at);
+                let documents = file.membership.documents.iter();
+                documents.for_each(|project| has_documents[*project] = true);
             }
         }
-        let find = |project: usize| {
+        let mut unseen = MAX_NEARBY;
+        let mut find = |project: usize| {
             let mut found = Vec::new();
             let is_free = self.layout.free(project);
             for directory in self.layout.around(project) {
-                let near = near.get(&directory).into_iter().flatten().copied();
-                let near = near.filter(|at| is_free(&files[*at].1.membership));
+                let near = near.get(&directory).map_or(&[][..], Vec::as_slice);
+                if !take(&mut unseen, near.len()) {
+                    return None;
+                }
+                let near = near
+                    .iter()
+                    .copied()
+                    .filter(|at| is_free(&files[*at].1.membership));
                 let before = found.len();
                 found.extend(near);
                 // 手元で足しただけの `extend` があっても、元のスキーマを探す。
@@ -430,24 +455,37 @@ impl Index {
                 }
             }
             found.sort_unstable();
-            found
+            Some(found)
         };
         // 同じ設定のプロジェクトは、同じものを使うことが多い。
         let mut shared: HashMap<Vec<usize>, Arc<[Arc<Path>]>> = HashMap::default();
         let mut left = MAX_LINKS;
+        // 多すぎれば、使わない。設定の指すスキーマがないので、もともと揃っていないものとする。
+        let mut choose = |project: usize| {
+            let Some(found) = find(project) else {
+                return Arc::default();
+            };
+            if let Some(known) = shared.get(&found) {
+                return known.clone();
+            }
+            if !take(&mut left, found.len()) {
+                return Arc::default();
+            }
+            let paths = found.iter().map(|at| files[*at].0.clone()).collect();
+            shared.entry(found).or_insert(paths).clone()
+        };
+        let mut chosen: HashMap<(&Path, &Path), Arc<[Arc<Path>]>> = HashMap::default();
         let projects = 0..self.projects.len();
         projects
             .map(|project| {
-                let found = is_missing(project).then(|| find(project))?;
-                if let Some(known) = shared.get(&found) {
-                    return Some(known.clone());
+                if !is_missing(project) {
+                    return None;
                 }
-                if !take(&mut left, found.len()) {
-                    // 設定の指すスキーマがないので、もともと揃っていないものとする。
-                    return Some(Arc::default());
+                if has_documents[project] {
+                    return Some(choose(project));
                 }
-                let paths = found.iter().map(|at| files[*at].0.clone()).collect();
-                Some(shared.entry(found).or_insert(paths).clone())
+                let known = chosen.entry(self.layout.place(project));
+                Some(known.or_insert_with(|| choose(project)).clone())
             })
             .collect()
     }
