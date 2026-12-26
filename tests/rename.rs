@@ -667,3 +667,95 @@ fn marks_before_names_are_accepted() {
     let id = client.send("textDocument/rename", &asked(&path, (0, 8), "@b"));
     assert!(client.response(id).get("error").is_some());
 }
+
+/// 作業フォルダーの外と `node_modules` の中は、開いていなければ書き換えない。
+#[cfg(unix)]
+#[test]
+fn files_of_others_are_not_changed() {
+    let config = "schema: [schema.graphql, node_modules/p/schema.graphql, ../other/schema.graphql]
+documents: ['*.graphql', ../other/**/q.graphql, link/linked.graphql, inner/own.graphql, node_modules/p/q.graphql]
+";
+    let schema = "type Query { name: String package: Package other: Other }\n";
+    let root = project(
+        "outside",
+        &[
+            ("repo/.graphqlrc.yml", config),
+            ("repo/schema.graphql", schema),
+            (
+                "repo/a.graphql",
+                "query A { name package { id } other { id } }\n",
+            ),
+            ("repo/v.graphql", "query V($v: Int) { ...F }\n"),
+            ("repo/own/own.graphql", "query Own { name }\n"),
+            ("repo/node_modules/p/q.graphql", "query P { name }\n"),
+            (
+                "repo/node_modules/p/schema.graphql",
+                "type Package { id: ID }\n",
+            ),
+            (
+                "other/q.graphql",
+                "query Other { name }\nfragment F on Query { name @skip(if: $v) }\n",
+            ),
+            ("other/schema.graphql", "type Other { id: ID }\n"),
+            ("other/linked.graphql", "query Linked { name }\n"),
+        ],
+    );
+    let repo = root.join("repo");
+    std::os::unix::fs::symlink(root.join("other"), repo.join("link")).unwrap();
+    // 作業フォルダーの中を指すリンクは、中とみなす。
+    std::os::unix::fs::symlink(repo.join("own"), repo.join("inner")).unwrap();
+    let schema = repo.join("schema.graphql");
+    let changed = |edit: &Value| {
+        let files = edit["changes"].as_object().unwrap().keys();
+        let files = files.map(|file| file.strip_prefix(&format!("{}/", uri(&root))).unwrap());
+        files.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let mut client = Client::open(&repo, &json!({}));
+    let edit = client.request("textDocument/rename", &asked(&schema, (0, 13), "title"));
+    let own = [
+        "repo/a.graphql",
+        "repo/inner/own.graphql",
+        "repo/own/own.graphql",
+        "repo/schema.graphql",
+    ];
+    assert_eq!(changed(&edit), own);
+    let other = root.join("other");
+    let expected = format!(
+        "作業フォルダーの外か node_modules の中にある 4 か所は変えていません: {}:1、{}:2、link/linked.graphql:1、node_modules/p/q.graphql:1",
+        other.join("q.graphql").display(),
+        other.join("q.graphql").display(),
+    );
+    assert_eq!(notices(&client), [expected]);
+
+    // ほかのファイルのフラグメントの中の変数。
+    let variables = repo.join("v.graphql");
+    client.others.clear();
+    let edit = client.request("textDocument/rename", &asked(&variables, (0, 9), "w"));
+    assert_eq!(changed(&edit), ["repo/v.graphql"]);
+    assert_eq!(notices(&client).len(), 1);
+
+    // 宣言がそこにあれば、断る。
+    let query = repo.join("a.graphql");
+    let shown = other.join("schema.graphql");
+    for (place, file) in [
+        ((0, 25), "node_modules/p/schema.graphql:1".to_owned()),
+        ((0, 38), format!("{}:1", shown.display())),
+    ] {
+        for method in ["textDocument/prepareRename", "textDocument/rename"] {
+            let id = client.send(method, &asked(&query, place, "key"));
+            let expected = format!(
+                "`id` は作業フォルダーの外か node_modules の中で宣言されているので変えられない（{file}）"
+            );
+            assert_eq!(client.response(id)["error"]["message"], expected);
+        }
+    }
+
+    // 利用者が開いているファイルは、変えてよい。
+    let opened = repo.join("node_modules/p/q.graphql");
+    client.did_open(&opened, "query P { name }\n");
+    client.did_open(&shown, "type Other { id: ID }\n");
+    let edit = client.request("textDocument/rename", &asked(&schema, (0, 13), "title"));
+    assert!(changed(&edit).contains(&"repo/node_modules/p/q.graphql".to_owned()));
+    let edit = client.request("textDocument/rename", &asked(&query, (0, 38), "key"));
+    assert_eq!(changed(&edit), ["other/schema.graphql", "repo/a.graphql"]);
+}

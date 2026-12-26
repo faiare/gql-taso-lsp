@@ -83,6 +83,14 @@ impl<'a> Writer<'a> {
                 "同じ名前で、指すものが分からない {count} か所は変えていません: {places}"
             ));
         }
+        if !renamed.outside.is_empty() {
+            let (count, places) = (renamed.outside.len(), self.lines(&renamed.outside));
+            lines.push(localized!(
+                locale,
+                "Not renamed because they are outside the workspace or in `node_modules` ({count}): {places}",
+                "作業フォルダーの外か node_modules の中にある {count} か所は変えていません: {places}"
+            ));
+        }
         if !renamed.strings.is_empty() {
             let (count, places) = (renamed.strings.len(), self.lines(&renamed.strings));
             lines.push(localized!(

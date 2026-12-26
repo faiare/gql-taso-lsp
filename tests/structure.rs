@@ -52,7 +52,7 @@ fn unclosed_groups_are_not_folded() {
 #[track_caller]
 fn check_ranges(source: &str, expected: &[&str]) {
     let (text, offset) = cursor(source);
-    let found = ranges(&parse(&text), offset);
+    let found = ranges(&parse(&text), &[offset]).remove(0);
     let shown: Vec<_> = found.iter().map(|range| range.of(&text)).collect();
     assert_eq!(shown, [expected, &[&*text]].concat(), "{source}");
 }
@@ -115,7 +115,7 @@ fn every_place_has_nested_ranges() {
         let tree = parse(source);
         for (at, _) in source.char_indices().chain([(source.len(), ' ')]) {
             let offset = u32::try_from(at).unwrap();
-            let found = ranges(&tree, offset);
+            let found = ranges(&tree, &[offset]).remove(0);
             assert!(found.iter().all(|range| range.touches(offset)), "{at}");
             for pair in found.windows(2) {
                 assert!(

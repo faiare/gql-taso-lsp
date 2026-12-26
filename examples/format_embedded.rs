@@ -20,7 +20,7 @@ fn main() {
         let mut edits = Vec::new();
         let mut ranges = Vec::new();
         for section in &tree.sections {
-            if let Some(found) = format(&tree, Some(section.range), options) {
+            if let Ok(found) = format(&tree, Some(section.range), options) {
                 edits.extend(found);
                 ranges.push([section.range.start, section.range.end]);
             }

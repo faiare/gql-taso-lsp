@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::declarations::{Place, type_definitions};
 use crate::index::{Index, View};
 use crate::locale::Locale;
+use crate::similar::Similar;
 use crate::sources::Sources;
 use crate::syntax::Tree;
 use crate::text::TextRange;
@@ -157,9 +158,10 @@ pub fn diagnose(target: Target, locale: Locale, cancelled: &AtomicBool) -> Vec<D
     let (mut uses, mut declarations) = (None, None);
     let views = target.index.schemas(target.path);
     let declares = views.iter().any(|view| view.declares);
+    let similar = Similar::default();
     let is_cleared = |found: &Option<Vec<Diagnostic>>| found.as_ref().is_some_and(Vec::is_empty);
     for view in views {
-        let found = diagnose_in(target, view, locale, cancelled).into_iter();
+        let found = diagnose_in(target, view, &similar, locale, cancelled).into_iter();
         let (inside, outside) = found.partition(|one| is_in_declaration(target.tree, one));
         keep_common(&mut uses, outside);
         // 宣言が入っていないスキーマでは、宣言を調べていない。
@@ -208,10 +210,18 @@ pub(crate) fn clash(target: Target, renaming: Renaming, cancelled: &AtomicBool) 
         let mut ranges = renaming.places.get(&*place.path).into_iter().flatten();
         ranges.any(|range| place.range.contains_range(*range))
     };
+    let similar = Similar::default();
     let mut views = target.index.schemas(target.path).into_iter();
     views.find_map(|view| {
         let library = Library::load(target, view.schema);
-        let checker = Checker::new(target, view, &library, Locale::default(), cancelled);
+        let checker = Checker::new(
+            target,
+            view,
+            &library,
+            &similar,
+            Locale::default(),
+            cancelled,
+        );
         merging::check(&checker);
         let known: Vec<TextRange> = checker.take().iter().map(|one| one.range).collect();
         merging::check_renamed(&checker, Some(renaming));
@@ -233,11 +243,12 @@ pub(crate) fn clash(target: Target, renaming: Renaming, cancelled: &AtomicBool) 
 fn diagnose_in(
     target: Target,
     view: View,
+    similar: &Similar,
     locale: Locale,
     cancelled: &AtomicBool,
 ) -> Vec<Diagnostic> {
     let library = Library::load(target, view.schema);
-    let checker = Checker::new(target, view, &library, locale, cancelled);
+    let checker = Checker::new(target, view, &library, similar, locale, cancelled);
     let rules: [fn(&Checker); 13] = [
         names::check,
         deprecated::check,

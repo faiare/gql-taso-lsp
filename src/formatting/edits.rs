@@ -3,38 +3,15 @@
 //! 2 つの字句の列は同じなので、字句の間を 1 つずつ比べ、違う所だけを置き換える。字句に触れないので、一部だけを
 //! 当てても文書の意味は変わらない。
 
-use super::Edit;
+use super::{Edit, MAX_EDITS, MAX_TOKENS, Unformatted};
 use crate::embedded::Section;
 use crate::syntax::ast::StringValue;
 use crate::syntax::lexer::{Kind, Lexed, Token, lex};
 use crate::syntax::strings;
 use crate::text::TextRange;
 
-/// `source` の `section` を `output` にする編集。前から順に並び、重ならない。`asked` があれば、その外を変えない。
-///
-/// 字句かコメントに違いがあれば `None`。`|` と `&` は、先頭のものが増減するので比べない。
-pub fn edits(
-    source: &str,
-    section: &Section,
-    output: &str,
-    asked: Option<TextRange>,
-) -> Option<Vec<Edit>> {
-    let before = Side::new(source, section);
-    let after = Side::new(output, &Section::whole(output));
-    if !before.is_same(&after) {
-        return None;
-    }
-    let mut finder = Finder {
-        before: &before,
-        after: &after,
-        asked,
-        found: Vec::new(),
-    };
-    finder.run(section.range.start);
-    Some(finder.found)
-}
-
-struct Side<'a> {
+/// 比べる文書。
+pub struct Side<'a> {
     text: &'a str,
     /// 最後は [`Kind::Eof`]。
     tokens: Vec<Token>,
@@ -43,21 +20,53 @@ struct Side<'a> {
 }
 
 impl<'a> Side<'a> {
-    fn new(text: &'a str, section: &Section) -> Self {
+    /// 字句かコメントが多すぎれば [`Unformatted::TooLarge`]。
+    pub fn new(text: &'a str, section: &Section) -> Result<Self, Unformatted> {
         let Lexed {
             mut tokens,
             mut comments,
             ..
         } = lex(text, section);
+        if tokens.len() + comments.len() > MAX_TOKENS {
+            return Err(Unformatted::TooLarge);
+        }
         tokens.retain(|token| !matches!(token.kind, Kind::Pipe | Kind::Amp));
         for comment in &mut comments {
             *comment = TextRange::at(comment.start as usize, comment.of(text).trim_end().len());
         }
-        Self {
+        Ok(Self {
             text,
             tokens,
             comments,
+        })
+    }
+
+    /// `output` にする編集。前から順に並び、重ならない。`start` は、整形する所の始まり。`asked` があれば、その外を
+    /// 変えない。
+    ///
+    /// 字句かコメントに違いがあれば [`Unformatted::Unsure`]。`|` と `&` は、先頭のものが増減するので比べない。
+    pub fn edits_to(
+        &self,
+        output: &str,
+        start: u32,
+        asked: Option<TextRange>,
+    ) -> Result<Vec<Edit>, Unformatted> {
+        let after = Side::new(output, &Section::whole(output))?;
+        if !self.is_same(&after) {
+            return Err(Unformatted::Unsure);
         }
+        let mut finder = Finder {
+            before: self,
+            after: &after,
+            asked,
+            found: Vec::new(),
+        };
+        finder.run(start);
+        Ok(if finder.found.len() > MAX_EDITS {
+            joined(self.text, &finder.found)
+        } else {
+            finder.found
+        })
     }
 
     fn is_same(&self, other: &Self) -> bool {
@@ -99,7 +108,6 @@ struct Finder<'a> {
 }
 
 impl Finder<'_> {
-    /// `start` は、整形する所の始まり。
     fn run(&mut self, start: u32) {
         let (before, after) = (self.before, self.after);
         // まだ比べていない所の始まりと、そこからのコメントの番号。
@@ -174,6 +182,22 @@ impl Finder<'_> {
             self.found.append(&mut found);
         }
     }
+}
+
+/// `edits` を、すべての間も書き直す 1 つの編集にしたもの。1 つずつ送ると、整形した文書の何十倍にもなる。
+fn joined(source: &str, edits: &[Edit]) -> Vec<Edit> {
+    let (Some(first), Some(last)) = (edits.first(), edits.last()) else {
+        return Vec::new();
+    };
+    let range = first.range.cover(last.range);
+    let mut text = String::new();
+    let mut at = range.start;
+    for edit in edits {
+        text += TextRange::new(at, edit.range.start).of(source);
+        text += &edit.text;
+        at = edit.range.end;
+    }
+    vec![Edit { range, text }]
 }
 
 /// 改行を含む行。改行で終わっていれば、最後は空。
