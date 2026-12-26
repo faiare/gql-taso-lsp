@@ -228,3 +228,34 @@ fn strange_files_do_not_hide_the_others() {
         assert!(schema.ty(name).is_some(), "{name}");
     }
 }
+
+/// `documents` はどの出力にも共通なので、出力ごとに読むと、数が掛け合わさる。
+#[test]
+fn shared_documents_of_codegen_are_read_once() {
+    for schema in ["s.graphql", "s#.graphql"] {
+        let documents = many("- d#\n", 8000);
+        let outputs = many(&format!(" o#:\n  schema: {schema}\n"), 8000);
+        let source = format!("documents:\n{documents}generates:\n{outputs}");
+        let path = Path::new("/p/codegen.yml");
+        let config = within(schema, || Config::read(path, &source)).unwrap();
+        if schema == "s.graphql" {
+            let [project] = config.projects() else {
+                panic!("{:?}", config.projects().len());
+            };
+            assert!(project.documents.names(Path::new("/p/d7999")));
+        } else {
+            assert_eq!(config.content, Content::Unreadable);
+        }
+    }
+}
+
+/// `{a,b}` で増えたパターンは、数が少なくても、1 つずつが長い。
+#[test]
+fn long_patterns_do_not_exhaust_memory() {
+    let long = format!("{}{}*", "{a,b}".repeat(8), "a".repeat(4000));
+    let projects = many(&format!("  p#:\n    schema: '{long}'\n"), 250);
+    let path = Path::new("/p/.graphqlrc");
+    let source = format!("projects:\n{projects}");
+    let config = within("long patterns", || Config::read(path, &source)).unwrap();
+    assert_eq!(config.content, Content::Unreadable);
+}

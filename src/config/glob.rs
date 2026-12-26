@@ -15,21 +15,21 @@ const MAX_LENGTH: usize = 4096;
 const MAX_ALTERNATIVES: usize = 256;
 
 /// `{…}` を開いた後の、1 つのパターン。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Pattern {
     /// 初めの `*` などより前の、決まったディレクトリ。`rest` が空なら、ファイルそのもの。
     base: PathBuf,
     rest: Box<[Segment]>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Segment {
     /// `**`。いくつのディレクトリにも当たる。
     Any,
     Name(Box<[Token]>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Token {
     One(char),
     /// `?`
@@ -210,6 +210,16 @@ impl Pattern {
         self.rest.is_empty()
     }
 
+    /// 持つメモリと、照合の手間の目安。
+    #[must_use]
+    pub fn weight(&self) -> usize {
+        let segments = self.rest.iter().map(|segment| match segment {
+            Segment::Any => 1,
+            Segment::Name(tokens) => 1 + tokens.len(),
+        });
+        8 + self.base.as_os_str().len() / 16 + segments.sum::<usize>()
+    }
+
     /// 当たるファイルの拡張子。決まっていなければ `None`。
     #[must_use]
     pub fn extension(&self) -> Option<Cow<'_, str>> {
@@ -243,14 +253,12 @@ impl Pattern {
         let Ok(inner) = path.strip_prefix(&self.base) else {
             return false;
         };
-        if self.rest.is_empty() {
-            return inner.as_os_str().is_empty();
-        }
-        if skips && inner.parent().into_iter().flatten().any(is_skipped) {
-            return false;
-        }
-        let names = inner.components().map(Component::as_os_str);
-        let names: Vec<Cow<str>> = names.map(|name| name.to_string_lossy()).collect();
+        !(skips && is_hidden(inner)) && self.fits(&names(inner))
+    }
+
+    /// [`Self::base`] から見たパスの、[`names`] に当たるか。
+    #[must_use]
+    pub fn fits(&self, names: &[Cow<str>]) -> bool {
         // `**` を短い方から試す。後の `**` に届いたら、前の `**` は試し直さなくてよい。
         let (mut segment, mut name) = (0, 0);
         let mut retry = None;
@@ -280,7 +288,20 @@ impl Pattern {
     }
 }
 
-/// [`Pattern::finds`] と同じ読み方を、1 つの名前の中でする。
+/// 始まりのディレクトリから見たパス `inner` の、名前の並び。
+#[must_use]
+pub fn names(inner: &Path) -> Vec<Cow<'_, str>> {
+    let names = inner.components().map(Component::as_os_str);
+    names.map(|name| name.to_string_lossy()).collect()
+}
+
+/// `inner` が、中を見ないディレクトリの中にあるか。
+#[must_use]
+pub fn is_hidden(inner: &Path) -> bool {
+    inner.parent().into_iter().flatten().any(is_skipped)
+}
+
+/// [`Pattern::fits`] と同じ読み方を、1 つの名前の中でする。
 fn is_match(tokens: &[Token], name: &str) -> bool {
     let mut at = 0;
     let mut left = name.chars();

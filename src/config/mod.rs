@@ -28,6 +28,15 @@ const MAX_PROJECTS: usize = 1000;
 /// 1 つの設定の、すべてのプロジェクトを合わせたパターンの数の上限。出力ごとに同じスキーマを持つので、掛け合わさる。
 const MAX_PATTERNS: usize = 100_000;
 
+/// 1 つの設定の、すべてのプロジェクトを合わせた [`Patterns::weight`] の上限。約 100 MB。`{a,b}` を開くと、
+/// 短い設定から、長いパターンがいくつもできる。
+const MAX_WEIGHT: usize = 4_000_000;
+
+/// 作業フォルダーのすべての設定を合わせた、プロジェクトの数の上限。
+///
+/// 数百のアプリのあるモノレポで、どのアプリにも設定がいくつかあっても、当たらない。
+const MAX_ALL_PROJECTS: usize = 5000;
+
 /// 読む設定の名前。同じディレクトリでは、前にあるものを使う。GraphQL Config の中の順は、公式の実装と同じ。
 const NAMES: [&str; 11] = [
     "graphql.config.json",
@@ -78,6 +87,29 @@ pub enum Content {
     /// 実行しないと分からない。
     Code,
     Unreadable,
+    /// ほかの設定と合わせると多すぎるので、使わない。
+    Excess,
+}
+
+/// 作業フォルダーのすべての設定を合わせた量。
+#[derive(Default)]
+pub struct Total {
+    projects: usize,
+    weight: usize,
+}
+
+impl Total {
+    /// `config` を加える。加えると多すぎるなら、中身を [`Content::Excess`] にする。
+    pub fn add(&mut self, config: &mut Config) {
+        let projects = self.projects + config.projects().len();
+        let weights = config.projects().iter().map(|project| project.weight());
+        let weight = self.weight + weights.sum::<usize>();
+        if projects > MAX_ALL_PROJECTS || weight > MAX_WEIGHT {
+            config.content = Content::Excess;
+        } else {
+            (self.projects, self.weight) = (projects, weight);
+        }
+    }
 }
 
 /// 同じスキーマを使うファイルの範囲。
@@ -89,6 +121,16 @@ pub struct Project {
     pub documents: Patterns,
     pub include: Patterns,
     pub exclude: Patterns,
+}
+
+impl Project {
+    fn parts(&self) -> [&Patterns; 4] {
+        [&self.schema, &self.documents, &self.include, &self.exclude]
+    }
+
+    fn weight(&self) -> usize {
+        self.parts().iter().map(|part| part.weight).sum()
+    }
 }
 
 impl Config {
@@ -159,7 +201,7 @@ impl Config {
     pub fn projects(&self) -> &[Arc<Project>] {
         match &self.content {
             Content::Projects(projects) => projects,
-            Content::Code | Content::Unreadable => &[],
+            Content::Code | Content::Unreadable | Content::Excess => &[],
         }
     }
 }
@@ -167,21 +209,16 @@ impl Config {
 /// 書かれた順に集める。`is_unique` なら、同じものは 1 つにする。多すぎれば `None`。
 fn collect(projects: impl Iterator<Item = Project>, is_unique: bool) -> Option<Vec<Arc<Project>>> {
     let mut found: Vec<Arc<Project>> = Vec::new();
-    let mut count = 0;
-    for project in projects {
-        if is_unique && found.iter().any(|known| **known == project) {
-            continue;
-        }
-        let parts = [
-            &project.schema,
-            &project.documents,
-            &project.include,
-            &project.exclude,
-        ];
-        count += parts.map(Patterns::len).iter().sum::<usize>();
-        found.push(Arc::new(project));
-        if found.len() > MAX_PROJECTS || count > MAX_PATTERNS {
+    let (mut count, mut weight) = (0, 0);
+    for (read, project) in projects.enumerate() {
+        // 同じものも数える。読む手間は変わらない。
+        count += project.parts().map(Patterns::len).iter().sum::<usize>();
+        weight += project.weight();
+        if read >= MAX_PROJECTS || count > MAX_PATTERNS || weight > MAX_WEIGHT {
             return None;
+        }
+        if !is_unique || found.iter().all(|known| **known != project) {
+            found.push(Arc::new(project));
         }
     }
     Some(found)
@@ -191,7 +228,7 @@ fn collect(projects: impl Iterator<Item = Project>, is_unique: bool) -> Option<V
 fn graphql_config(directory: &Path, node: &Node) -> impl Iterator<Item = Project> {
     let read = |node: &Node| Project {
         directory: directory.to_owned(),
-        schema: Patterns::schema(directory, &[node.get("schema")]),
+        schema: Patterns::files(directory, &[node.get("schema")]).into_schema(),
         documents: Patterns::files(directory, &[node.get("documents")]),
         include: Patterns::files(directory, &[node.get("include")]),
         exclude: Patterns::files(directory, &[node.get("exclude")]),
@@ -216,15 +253,23 @@ fn codegen(directory: &Path, node: &Node) -> impl Iterator<Item = Project> {
         let mut all = vec![documents];
         all.extend(shared.iter().map(|output| output.get("documents")));
         Project {
-            schema: Patterns::schema(directory, &[schema]),
+            schema: Patterns::files(directory, &[schema]).into_schema(),
             documents: Patterns::files(directory, &all),
             directory: directory.to_owned(),
             ..Project::default()
         }
     });
-    let own = own.into_iter().map(move |output| Project {
-        schema: Patterns::schema(directory, &[schema, output.get("schema")]),
-        documents: Patterns::files(directory, &[documents, output.get("documents")]),
+    // 同じ書き方の出力も、共通のものも、1 度だけ読む。
+    let own = own.into_iter();
+    let own = own.map(|output| (output.get("schema"), output.get("documents")));
+    let mut known = HashSet::new();
+    let own: Vec<_> = own.filter(|written| known.insert(*written)).collect();
+    let read = |node| Patterns::files(directory, &[node]);
+    let common = (!own.is_empty()).then(|| (read(schema), read(documents)));
+    let (schema, documents) = common.unwrap_or_default();
+    let own = own.into_iter().map(move |written| Project {
+        schema: schema.with(directory, written.0).into_schema(),
+        documents: documents.with(directory, written.1),
         directory: directory.to_owned(),
         ..Project::default()
     });
@@ -241,6 +286,8 @@ pub struct Patterns {
     excluded: Vec<Pattern>,
     /// ファイルでないもの（URL など）や、読めない書き方がある。
     has_unknown: bool,
+    /// 読んだものの [`Pattern::weight`] の合計。
+    weight: usize,
 }
 
 impl Patterns {
@@ -253,18 +300,27 @@ impl Patterns {
         patterns
     }
 
-    fn schema(directory: &Path, nodes: &[Option<&Node>]) -> Self {
-        let mut patterns = Self::files(directory, nodes);
+    /// `node` を加えたもの。
+    fn with(&self, directory: &Path, node: Option<&Node>) -> Self {
+        let mut patterns = self.clone();
+        if let Some(node) = node {
+            patterns.add(directory, node);
+        }
+        patterns
+    }
+
+    /// `schema` として読んだもの。
+    fn into_schema(mut self) -> Self {
         // TypeScript などでは、埋め込んだものは読めるが、プログラムで組み立てたものは分からない。
         let is_known = |name: &str| ["graphql", "graphqls", "gql", "json"].contains(&name);
-        let files = patterns.files.iter().map(|path| path.extension());
+        let files = self.files.iter().map(|path| path.extension());
         let files = files.map(|name| name.map(|name| name.to_string_lossy()));
-        let globs = patterns.globs.iter().map(Pattern::extension);
+        let globs = self.globs.iter().map(Pattern::extension);
         let mut extensions = files.chain(globs);
         let is_known = |name: Option<Cow<str>>| name.is_some_and(|name| is_known(&name));
-        patterns.has_unknown |= !extensions.all(is_known);
-        patterns.has_unknown |= patterns.files.is_empty() && patterns.globs.is_empty();
-        patterns
+        self.has_unknown |= !extensions.all(is_known);
+        self.has_unknown |= self.files.is_empty() && self.globs.is_empty();
+        self
     }
 
     /// 文字列か、その並びか、codegen の `{パス: {…}}`。
@@ -292,7 +348,7 @@ impl Patterns {
     }
 
     fn add_text(&mut self, directory: &Path, text: &str) {
-        if self.len() >= MAX_PATTERNS {
+        if self.len() >= MAX_PATTERNS || self.weight >= MAX_WEIGHT {
             self.has_unknown = true;
             return;
         }
@@ -310,6 +366,7 @@ impl Patterns {
             return;
         };
         for pattern in patterns {
+            self.weight += pattern.weight();
             if excluded.is_none() && pattern.is_literal() {
                 self.files.insert(pattern.base().to_owned());
             } else if self.globs.len() + self.excluded.len() >= MAX_GLOBS {
@@ -397,6 +454,11 @@ impl Patterns {
 
     pub fn globs(&self) -> &[Pattern] {
         &self.globs
+    }
+
+    /// `!` で除くもの。
+    pub fn excluded(&self) -> &[Pattern] {
+        &self.excluded
     }
 }
 
