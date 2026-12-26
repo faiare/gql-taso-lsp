@@ -255,7 +255,9 @@ fn huge_answers_are_refused() {
     let path = Path::new(&name);
     let text = format!("{{ {}}}", "a ".repeat(12_000));
     let mut client = Client::start();
-    client.initialize(Path::new(env!("CARGO_TARGET_TMPDIR")), &json!({}));
+    // ほかの試験の書いたファイルを読まない。
+    let root = written("empty", &[(".keep", "")]);
+    client.initialize(&root, &json!({}));
     client.did_open(path, &text);
     client.did_open(Path::new("untitled:b"), "type Query { a: Int }");
     let document = json!({"textDocument": {"uri": name}});

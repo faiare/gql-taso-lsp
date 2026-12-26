@@ -109,7 +109,10 @@ struct Members {
 /// [`Index::has_all`] で確かめたこと。
 #[derive(Default)]
 struct Checked<'a> {
-    known: HashMap<(&'a [usize], &'a Pattern), bool>,
+    /// 宣言を入れるファイルの組の番号。
+    groups: HashMap<&'a [usize], usize>,
+    /// 組の番号とパターンごとの、当たるファイルがあるか。
+    known: HashMap<(usize, &'a Pattern), bool>,
     steps: usize,
 }
 
@@ -303,13 +306,16 @@ impl Index {
             // 何も入っていないスキーマは、揃っていないものになる。
             known.schema = schema.unwrap_or_default();
         }
+        let is_unchecked = checked.steps > MAX_STEPS;
         self.projects = projects;
-        self.report();
+        self.report(is_unchecked);
     }
 
     /// 上限に当たっていれば、1 度だけ記録に残す。
-    fn report(&mut self) {
-        let is_cut = self.links > MAX_LINKS || self.projects.iter().any(|known| known.is_cut);
+    fn report(&mut self, is_unchecked: bool) {
+        let is_cut = is_unchecked
+            || self.links > MAX_LINKS
+            || self.projects.iter().any(|known| known.is_cut);
         if is_cut && !self.has_reported {
             self.has_reported = true;
             eprintln!("some schemas are incomplete: the projects share too many files or types");
@@ -459,11 +465,13 @@ impl Index {
         let Some(config) = self.layout.project(project) else {
             return true;
         };
+        let next = checked.groups.len();
+        let group = *checked.groups.entry(declaring).or_insert(next);
         let schema = &config.schema;
         schema.is_certain()
             && schema.literals().all(|path| self.files.contains_key(path))
             && schema.globs().iter().all(|glob| {
-                let is_named = checked.known.entry((declaring, glob));
+                let is_named = checked.known.entry((group, glob));
                 *is_named.or_insert_with(|| {
                     // パスの順なので、始まりのディレクトリの中のものは続いている。
                     let base = glob.base();
