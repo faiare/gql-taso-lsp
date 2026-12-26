@@ -53,6 +53,9 @@ and the validation rules are compared with the reference implementation, `graphq
 TypeScript parser by `embedded.mjs`, and formatting with Prettier by `format.mjs` and
 `format_embedded.mjs`.
 
+`tools/fuzz/fuzz.py` drives the server with random edits and requests, and checks that every request is
+answered once, that edits keep documents valid, and that incremental answers match fresh ones.
+
 ## License
 
 [MIT](LICENSE). The licenses of the included software are in

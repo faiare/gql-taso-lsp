@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use gql_taso_lsp::config::{Config, Content};
 use gql_taso_lsp::diagnostics::{MAX_FOUND, Target, diagnose};
+use gql_taso_lsp::folders::Folders;
 use gql_taso_lsp::locale::Locale;
+use gql_taso_lsp::project::load;
 use gql_taso_lsp::references::find;
 use gql_taso_lsp::resolve::at;
 use support::{Files, Project, index, parse, parse_as, path};
@@ -195,4 +197,34 @@ fn pipes_are_not_opened() {
     let (sender, receiver) = channel();
     std::thread::spawn(move || sender.send(gql_taso_lsp::project::read(&pipe)));
     assert_eq!(receiver.recv_timeout(LIMIT), Ok(None));
+}
+
+#[cfg(unix)]
+#[test]
+fn strange_files_do_not_hide_the_others() {
+    use std::os::unix::fs::symlink;
+
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("strange");
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::create_dir_all(root.join("directory.graphql")).unwrap();
+    symlink(&root, root.join("loop")).unwrap();
+    symlink(root.join("self.graphql"), root.join("self.graphql")).unwrap();
+    for (name, source) in [
+        ("bom.graphql", "\u{feff}type Bom { a: Int }".as_bytes()),
+        ("crlf.graphql", b"type Crlf {\r\n  a: Int\r\n}\r\n"),
+        ("cr.graphql", b"# a\rtype Cr {\r  a: Int\r}\r"),
+        ("invalid.graphql", b"# \xff\xfe\ntype Invalid { a: Int }"),
+        ("nul.graphql", b"\0\0\ntype Nul { a: Int }"),
+        (
+            ".graphqlrc",
+            b"schema: [\"*.graphql\", \"loop/loop/*.graphql\"]",
+        ),
+    ] {
+        std::fs::write(root.join(name), source).unwrap();
+    }
+    let index = within("strange", || load(Folders::new([&root]), |_, _| {}));
+    let schema = index.schema(&root.join("bom.graphql"));
+    for name in ["Bom", "Crlf", "Cr", "Invalid", "Nul"] {
+        assert!(schema.ty(name).is_some(), "{name}");
+    }
 }
