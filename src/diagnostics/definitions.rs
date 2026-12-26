@@ -42,11 +42,13 @@ pub fn check(checker: &Checker) {
             )
         },
     );
-    let mut parts: HashMap<&str, Vec<&[Directive]>> = HashMap::default();
+    let mut parts: HashMap<(u32, &str), Vec<&[Directive]>> = HashMap::default();
     for node in directives {
         arguments(checker, &node.arguments);
         if let Some(name) = node.name {
-            let parts = parts.entry(checker.tree.text(name)).or_default();
+            let section = checker.section(name.range).range.start;
+            let key = (section, checker.tree.text(name));
+            let parts = parts.entry(key).or_default();
             // 重複した定義は、別のもの。
             if node.extend.is_some() || parts.is_empty() {
                 parts.push(&node.directives);
@@ -56,17 +58,25 @@ pub fn check(checker: &Checker) {
     for parts in parts.values() {
         repeated(checker, parts);
     }
-    schemas(checker);
+    let mut sections: Vec<Vec<&SchemaDefinition>> = Vec::new();
+    for definition in checker.sound() {
+        if let Definition::Schema(node) = definition {
+            let here = checker.section(node.range).range;
+            match sections.last_mut() {
+                Some(last) if checker.section(last[0].range).range == here => last.push(node),
+                _ => sections.push(vec![node]),
+            }
+        }
+    }
+    for schemas in &sections {
+        check_schemas(checker, schemas);
+    }
     types(checker);
 }
 
-fn schemas(checker: &Checker) {
+/// 1 つの文書の `schema`。
+fn check_schemas(checker: &Checker, schemas: &[&SchemaDefinition]) {
     let locale = checker.locale;
-    let schemas = checker.sound().filter_map(|definition| match definition {
-        Definition::Schema(node) => Some(node),
-        _ => None,
-    });
-    let schemas: Vec<_> = schemas.collect();
     let mut definitions = schemas.iter().filter(|node| node.extend.is_none());
     if let Some(first) = definitions.next() {
         for node in definitions {
@@ -97,19 +107,20 @@ fn schemas(checker: &Checker) {
 fn types(checker: &Checker) {
     let mut groups: Vec<Vec<&TypeDefinition>> = Vec::new();
     // 同じ名前の定義がまた現れたら、別の組にする。型の重複として、もう知らせている。
-    let mut numbers: HashMap<&str, (usize, bool)> = HashMap::default();
+    let mut numbers: HashMap<(u32, &str), (usize, bool)> = HashMap::default();
     for (node, name) in checker.types() {
         arguments_of_fields(checker, node);
         extension(checker, node, name);
         let is_definition = node.extend.is_none();
-        let number = numbers.get(name).copied();
+        let key = (checker.section(node.range).range.start, name);
+        let number = numbers.get(&key).copied();
         match number {
             Some((number, has_definition)) if !(is_definition && has_definition) => {
                 groups[number].push(node);
-                numbers.insert(name, (number, has_definition || is_definition));
+                numbers.insert(key, (number, has_definition || is_definition));
             }
             _ => {
-                numbers.entry(name).or_insert((groups.len(), is_definition));
+                numbers.entry(key).or_insert((groups.len(), is_definition));
                 groups.push(vec![node]);
             }
         }

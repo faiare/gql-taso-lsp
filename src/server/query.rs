@@ -9,24 +9,41 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use lsp_server::{ErrorCode, ResponseError};
-use lsp_types::request::{CodeActionRequest, DocumentDiagnosticRequest, GotoDefinition, Request};
-use lsp_types::{DiagnosticTag, Position, TextDocumentPositionParams, Uri};
+use lsp_types::request::{
+    CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
+    DocumentSymbolRequest, FoldingRangeRequest, Formatting, GotoDefinition, GotoImplementation,
+    GotoTypeDefinition, HoverRequest, PrepareRenameRequest, RangeFormatting, References, Rename,
+    Request, ResolveCompletionItem, SelectionRangeRequest, SemanticTokensFullRequest,
+    SemanticTokensRangeRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
+};
+use lsp_types::{
+    DiagnosticTag, FormattingOptions, Position, Range, TextDocumentPositionParams, Uri,
+};
 use serde_json::{Value, json};
 
+use super::folding::{self, Folding};
+use super::pointed::Pointed;
 use super::position::Encoding;
-use super::{actions, definition, diagnostics, uri};
+use super::symbols::{self, Support};
+use super::tokens::{self, Legend};
+use super::{
+    actions, completion, definition, diagnostics, formatting, hover, references, selection,
+    signature, uri,
+};
 use crate::folders::Folders;
 use crate::index::{BUILTIN, BUILTIN_SOURCE, Index};
 use crate::locale::Locale;
 use crate::project;
 use crate::sources::Sources;
-use crate::syntax::Tree;
+use crate::syntax::{Language, Tree};
 
 /// 開いているファイル。
 #[derive(Clone)]
 pub struct Document {
     /// 相手の書いたままの URI。
     pub uri: Uri,
+    /// 相手の付けた版。
+    pub version: i32,
     pub tree: Arc<Tree>,
 }
 
@@ -65,6 +82,26 @@ impl Snapshot {
         project::is_source(&path).then_some(path)
     }
 
+    /// 開いている文書 `path` に、GraphQL があるか。開いていなければ、読むまで分からないので真。
+    fn has_graphql(&self, path: &Path) -> bool {
+        let document = self.documents.get(path);
+        document.is_none_or(|document| document.tree.has_graphql())
+    }
+
+    /// 開いている文書の、GraphQL の外の位置か。
+    fn is_outside(&self, uri: &Uri, position: Position, encoding: Encoding) -> bool {
+        let path = self.path(uri);
+        // `.graphql` は、全体が GraphQL。
+        let path = path.filter(|path| Language::of(path) != Some(Language::GraphQl));
+        let Some(document) = path.and_then(|path| self.documents.get(&path)) else {
+            return false;
+        };
+        let tree = &document.tree;
+        let offset = encoding.offset(&tree.source, position);
+        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        tree.section_at(offset).is_none()
+    }
+
     /// 文書の、相手に伝える URI。開いていれば、相手の書いたままのもの。
     pub fn uri(&self, path: &Path) -> Option<Uri> {
         match self.documents.get(path) {
@@ -90,6 +127,21 @@ pub struct Client {
     pub related_information: bool,
     pub deprecated_tag: bool,
     pub unnecessary_tag: bool,
+    pub completion: completion::Support,
+    pub signature: signature::Support,
+    pub type_definition_links: bool,
+    pub implementation_links: bool,
+    /// ホバーを Markdown で受け取る。
+    pub markdown: bool,
+    /// `prepareRename` を使う。
+    pub prepares_rename: bool,
+    /// 編集を `documentChanges` で受け取る。
+    pub document_changes: bool,
+    pub folding: Folding,
+    /// 色分けに使える種類と修飾。
+    pub legend: Option<Legend>,
+    pub outline: Support,
+    pub search: Support,
 }
 
 impl Client {
@@ -97,6 +149,7 @@ impl Client {
     pub fn new(params: &Value) -> Self {
         let capabilities = &params["capabilities"];
         let document = &capabilities["textDocument"];
+        let edit = &capabilities["workspace"]["workspaceEdit"];
         // 3.17 には `diagnostic` の下の宣言がなく、`publishDiagnostics` の下だけにある。
         let diagnostics = [&document["diagnostic"], &document["publishDiagnostics"]];
         let accepts_tag = |tag: DiagnosticTag| {
@@ -114,6 +167,18 @@ impl Client {
                 .any(|one| one["relatedInformation"] == true),
             deprecated_tag: accepts_tag(DiagnosticTag::DEPRECATED),
             unnecessary_tag: accepts_tag(DiagnosticTag::UNNECESSARY),
+            type_definition_links: document["typeDefinition"]["linkSupport"] == true,
+            implementation_links: document["implementation"]["linkSupport"] == true,
+            // 形式は、相手の望む順に並んでいる。
+            markdown: document["hover"]["contentFormat"][0] == "markdown",
+            prepares_rename: document["rename"]["prepareSupport"] == true,
+            document_changes: edit["documentChanges"] == true,
+            completion: completion::Support::new(&document["completion"]),
+            signature: signature::Support::new(&document["signatureHelp"]),
+            folding: Folding::new(&document["foldingRange"]),
+            legend: Legend::new(&document["semanticTokens"]),
+            outline: Support::new(&document["documentSymbol"]),
+            search: Support::new(&capabilities["workspace"]["symbol"]),
         }
     }
 }
@@ -137,6 +202,32 @@ pub enum Kind {
     Actions(actions::Asked),
     Diagnostics,
     Definition(Position),
+    Completion {
+        position: Position,
+        /// 空白を打って尋ねられたか。
+        after_space: bool,
+    },
+    /// 相手の送り返した候補。
+    ResolveCompletion(Value),
+    Signature(Position),
+    TypeDefinition(Position),
+    Implementation(Position),
+    Hover(Position),
+    Highlight(Position),
+    /// 宣言も含めるか。
+    References(Position, bool),
+    PrepareRename(Position),
+    /// 新しい名前。
+    Rename(Position, String),
+    Folding,
+    /// 範囲がなければ、文書の全体。
+    Format(Option<Range>, FormattingOptions),
+    Outline,
+    /// 名前による、プロジェクト全体の宣言の検索。
+    Search(String),
+    Selection(Vec<Position>),
+    /// 範囲がなければ、文書の全体。
+    Tokens(Option<Range>),
 }
 
 #[derive(Clone)]
@@ -158,18 +249,25 @@ pub fn read(
     method: &str,
     params: Value,
     snapshot: &Snapshot,
+    encoding: Encoding,
 ) -> Option<Result<Asked, ResponseError>> {
-    // 文書 `uri` について尋ねる。扱わない文書なら `unknown` と答える。
+    // 文書 `uri` について尋ねる。扱わない文書と、GraphQL のない TypeScript などなら `unknown` と答える。
+    // ほかの言語サーバーと一緒に使われるので、索引ができるまで待たせない。
     let about = |uri: &Uri, kind: Kind, unknown: Value| match snapshot.path(uri) {
-        Some(path) => Asked::Query(Query { kind, path }),
-        None => Asked::Known(unknown),
+        Some(path) if snapshot.has_graphql(&path) => Asked::Query(Query { kind, path }),
+        _ => Asked::Known(unknown),
+    };
+    // 位置を尋ねる要求は、必ずこれを通す。GraphQL の外では `null` と答える。
+    let placed = |uri: &Uri, position: Position, kind: Kind| {
+        if snapshot.is_outside(uri, position, encoding) {
+            Asked::Known(Value::Null)
+        } else {
+            about(uri, kind, Value::Null)
+        }
     };
     let at = |params: TextDocumentPositionParams, kind: fn(Position) -> Kind| {
-        about(
-            &params.text_document.uri,
-            kind(params.position),
-            Value::Null,
-        )
+        let position = params.position;
+        placed(&params.text_document.uri, position, kind(position))
     };
     Some(match method {
         CodeActionRequest::METHOD => match actions::Asked::read(&params) {
@@ -178,6 +276,50 @@ pub fn read(
         },
         GotoDefinition::METHOD => parsed::<GotoDefinition>(params)
             .map(|params| at(params.text_document_position_params, Kind::Definition)),
+        Completion::METHOD => parsed::<Completion>(params).map(|params| {
+            let typed = params.context.and_then(|context| context.trigger_character);
+            let kind = Kind::Completion {
+                position: params.text_document_position.position,
+                after_space: typed.as_deref() == Some(" "),
+            };
+            let TextDocumentPositionParams {
+                text_document,
+                position,
+            } = &params.text_document_position;
+            placed(&text_document.uri, *position, kind)
+        }),
+        // 相手の候補をそのまま返すので、読めるかだけを確かめる。
+        ResolveCompletionItem::METHOD => {
+            parsed::<ResolveCompletionItem>(params.clone()).map(|_| {
+                Asked::Query(Query {
+                    kind: Kind::ResolveCompletion(params),
+                    path: PathBuf::new(),
+                })
+            })
+        }
+        SignatureHelpRequest::METHOD => parsed::<SignatureHelpRequest>(params)
+            .map(|params| at(params.text_document_position_params, Kind::Signature)),
+        GotoTypeDefinition::METHOD => parsed::<GotoTypeDefinition>(params)
+            .map(|params| at(params.text_document_position_params, Kind::TypeDefinition)),
+        GotoImplementation::METHOD => parsed::<GotoImplementation>(params)
+            .map(|params| at(params.text_document_position_params, Kind::Implementation)),
+        HoverRequest::METHOD => parsed::<HoverRequest>(params)
+            .map(|params| at(params.text_document_position_params, Kind::Hover)),
+        DocumentHighlightRequest::METHOD => parsed::<DocumentHighlightRequest>(params)
+            .map(|params| at(params.text_document_position_params, Kind::Highlight)),
+        References::METHOD => parsed::<References>(params).map(|params| {
+            let place = params.text_document_position;
+            let kind = Kind::References(place.position, params.context.include_declaration);
+            placed(&place.text_document.uri, place.position, kind)
+        }),
+        PrepareRenameRequest::METHOD => {
+            parsed::<PrepareRenameRequest>(params).map(|params| at(params, Kind::PrepareRename))
+        }
+        Rename::METHOD => parsed::<Rename>(params).map(|params| {
+            let place = params.text_document_position;
+            let kind = Kind::Rename(place.position, params.new_name);
+            placed(&place.text_document.uri, place.position, kind)
+        }),
         DocumentDiagnosticRequest::METHOD => {
             parsed::<DocumentDiagnosticRequest>(params).map(|params| {
                 // `null` では応えられない。
@@ -185,6 +327,36 @@ pub fn read(
                 about(&params.text_document.uri, Kind::Diagnostics, nothing)
             })
         }
+        DocumentSymbolRequest::METHOD => parsed::<DocumentSymbolRequest>(params)
+            .map(|params| about(&params.text_document.uri, Kind::Outline, Value::Null)),
+        FoldingRangeRequest::METHOD => parsed::<FoldingRangeRequest>(params)
+            .map(|params| about(&params.text_document.uri, Kind::Folding, Value::Null)),
+        Formatting::METHOD => parsed::<Formatting>(params).map(|params| {
+            let kind = Kind::Format(None, params.options);
+            about(&params.text_document.uri, kind, Value::Null)
+        }),
+        RangeFormatting::METHOD => parsed::<RangeFormatting>(params).map(|params| {
+            let kind = Kind::Format(Some(params.range), params.options);
+            about(&params.text_document.uri, kind, Value::Null)
+        }),
+        SelectionRangeRequest::METHOD => parsed::<SelectionRangeRequest>(params).map(|params| {
+            let kind = Kind::Selection(params.positions);
+            about(&params.text_document.uri, kind, Value::Null)
+        }),
+        SemanticTokensFullRequest::METHOD => parsed::<SemanticTokensFullRequest>(params)
+            .map(|params| about(&params.text_document.uri, Kind::Tokens(None), Value::Null)),
+        SemanticTokensRangeRequest::METHOD => {
+            parsed::<SemanticTokensRangeRequest>(params).map(|params| {
+                let kind = Kind::Tokens(Some(params.range));
+                about(&params.text_document.uri, kind, Value::Null)
+            })
+        }
+        WorkspaceSymbolRequest::METHOD => parsed::<WorkspaceSymbolRequest>(params).map(|params| {
+            Asked::Query(Query {
+                kind: Kind::Search(params.query),
+                path: PathBuf::new(),
+            })
+        }),
         _ => return None,
     })
 }
@@ -221,15 +393,49 @@ impl Query {
     /// 多くのファイルを読むので、時間がかかりうるか。
     pub fn is_slow(&self) -> bool {
         match self.kind {
-            Kind::Actions(_) | Kind::Diagnostics | Kind::Definition(_) => false,
+            Kind::References(..) | Kind::Rename(..) | Kind::Search(_) => true,
+            Kind::Actions(_)
+            | Kind::Diagnostics
+            | Kind::Definition(_)
+            | Kind::Completion { .. }
+            | Kind::ResolveCompletion(_)
+            | Kind::Signature(_)
+            | Kind::TypeDefinition(_)
+            | Kind::Implementation(_)
+            | Kind::Hover(_)
+            | Kind::Highlight(_)
+            | Kind::PrepareRename(_)
+            | Kind::Folding
+            | Kind::Format(..)
+            | Kind::Outline
+            | Kind::Selection(_)
+            | Kind::Tokens(_) => false,
         }
     }
 
     /// 文書の内容が変わっても、いまの内容で答え直せるか。位置を尋ねるものは、前の内容の位置なので、できない。
     pub fn survives_edits(&self) -> bool {
         match self.kind {
-            Kind::Diagnostics => true,
-            Kind::Actions(_) | Kind::Definition(_) => false,
+            Kind::Diagnostics
+            | Kind::ResolveCompletion(_)
+            | Kind::Folding
+            | Kind::Outline
+            | Kind::Search(_)
+            | Kind::Tokens(None) => true,
+            Kind::Actions(_)
+            | Kind::Definition(_)
+            | Kind::Completion { .. }
+            | Kind::Signature(_)
+            | Kind::TypeDefinition(_)
+            | Kind::Implementation(_)
+            | Kind::Hover(_)
+            | Kind::Highlight(_)
+            | Kind::References(..)
+            | Kind::PrepareRename(_)
+            | Kind::Rename(..)
+            | Kind::Format(..)
+            | Kind::Selection(_)
+            | Kind::Tokens(Some(_)) => false,
         }
     }
 
@@ -240,16 +446,45 @@ impl Query {
         client: Client,
         cancelled: &AtomicBool,
     ) -> Result<Answer, ResponseError> {
-        match &self.kind {
+        let pointed = |position| Pointed::new(snapshot, &self.path, position, client);
+        Ok(match &self.kind {
             Kind::Actions(asked) => {
-                Ok(actions::answer(snapshot, &self.path, client, asked, cancelled).into())
+                actions::answer(snapshot, &self.path, client, asked, cancelled).into()
             }
             Kind::Diagnostics => {
-                Ok(diagnostics::report(snapshot, &self.path, client, cancelled).into())
+                diagnostics::report(snapshot, &self.path, client, cancelled).into()
             }
-            Kind::Definition(position) => {
-                Ok(definition::answer(snapshot, &self.path, *position, client).into())
+            Kind::Definition(position) => definition::declared(&pointed(*position)).into(),
+            Kind::TypeDefinition(position) => definition::typed(&pointed(*position)).into(),
+            Kind::Implementation(position) => definition::implemented(&pointed(*position)).into(),
+            Kind::Hover(position) => hover::answer(&pointed(*position)).into(),
+            Kind::Highlight(position) => references::highlights(&pointed(*position)).into(),
+            Kind::References(position, include_declaration) => {
+                references::list(&pointed(*position), *include_declaration, cancelled).into()
             }
-        }
+            Kind::Completion {
+                position,
+                after_space,
+            } => {
+                let path = &self.path;
+                completion::answer(snapshot, path, *position, *after_space, client).into()
+            }
+            Kind::ResolveCompletion(item) => completion::resolve(snapshot, item, client).into(),
+            Kind::Signature(position) => {
+                signature::answer(snapshot, &self.path, *position, client).into()
+            }
+            Kind::PrepareRename(position) => references::prepare(&pointed(*position))?.into(),
+            Kind::Rename(position, new) => references::rename(&pointed(*position), new, cancelled)?,
+            Kind::Folding => folding::answer(snapshot, &self.path, client).into(),
+            Kind::Format(range, options) => {
+                formatting::edits(snapshot, &self.path, *range, options, client).into()
+            }
+            Kind::Outline => symbols::document(snapshot, &self.path, client).into(),
+            Kind::Search(query) => symbols::search(snapshot, query, client, cancelled).into(),
+            Kind::Selection(positions) => {
+                selection::answer(snapshot, &self.path, positions, client).into()
+            }
+            Kind::Tokens(range) => tokens::answer(snapshot, &self.path, *range, client).into(),
+        })
     }
 }

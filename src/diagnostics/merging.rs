@@ -13,8 +13,9 @@ use crate::declarations::Place;
 use crate::index::TypeRef;
 use crate::locale::localized;
 use crate::resolve::{certain_field_type, is_hidden, possible_roots};
+use crate::responses::has_same_shape;
+use crate::syntax::Tree;
 use crate::syntax::ast::*;
-use crate::syntax::{Tree, strings};
 use crate::text::TextRange;
 
 /// 1 つのファイルで見るフィールドの、延べの数の上限。悪意のある入力でも終わるようにする。
@@ -236,6 +237,10 @@ impl<'a> Merger<'_, 'a> {
                     let (Some(name), Some(source)) = (name, source) else {
                         continue;
                     };
+                    // `${…}` の所に、引数や別名があるかもしれない。
+                    if source.has_holes() {
+                        continue;
+                    }
                     if !fragments.insert(source.node) {
                         continue;
                     }
@@ -360,9 +365,7 @@ impl<'a> Merger<'_, 'a> {
                 first = Some((one, ty, is_leaf));
                 continue;
             };
-            let is_same = ty.wrappers == expected.wrappers
-                && is_leaf == is_expected_leaf
-                && (!is_leaf || ty.name == expected.name);
+            let is_same = has_same_shape((ty, is_leaf), (expected, is_expected_leaf));
             if !is_same {
                 self.report(other, one, |locale, response| {
                     localized!(
@@ -479,7 +482,7 @@ fn write_fields(tree: &Tree, fields: &[Argument], text: &mut String) {
 fn write_value(tree: &Tree, value: &Value, text: &mut String) {
     match value {
         Value::String(string) => {
-            text.push_str(&format!("{:?}", strings::value(&tree.source, *string)));
+            text.push_str(&format!("{:?}", tree.string(*string)));
         }
         Value::List(list) => {
             text.push('[');

@@ -228,3 +228,91 @@ fn documents_and_folders_come_and_go() {
     assert_eq!(client.diagnostics(&root.join("b/b.graphql")).len(), 1);
     assert_eq!(client.diagnostics(unsaved).len(), 1);
 }
+
+const SCHEMA: &str = "type Query { user(id: ID!): User }
+type User { id: ID! name: String old: Int @deprecated }
+";
+
+/// 印と関連する場所は、受け取れると宣言した相手にだけ送る。
+#[test]
+fn diagnostics_carry_what_the_client_declared() {
+    let query = "query A { user(id: 1) { old } }\nquery A { user(id: 1) { id } }\n";
+    let root = project("tags", &[("schema.graphql", SCHEMA), ("a.graphql", query)]);
+    let path = root.join("a.graphql");
+    let document = json!({"textDocument": {"uri": uri(&path)}});
+    let own = json!({"relatedInformation": true, "tagSupport": {"valueSet": [1, 2]}});
+    for (declared, is_accepted) in [
+        (json!({}), false),
+        (json!({"textDocument": {"diagnostic": own}}), true),
+        // 3.17 の相手は、こちらに宣言する。
+        (json!({"textDocument": {"publishDiagnostics": own}}), true),
+    ] {
+        let mut client = Client::open(&root, &declared);
+        let report = client.request("textDocument/diagnostic", &document);
+        let items = report["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{items:?}");
+        let (deprecated, duplicate) = (&items[0], &items[1]);
+        assert_eq!(deprecated["code"], "deprecated");
+        assert_eq!(deprecated["severity"], 4);
+        assert_eq!(duplicate["code"], "duplicate-operation");
+        assert_eq!(duplicate["severity"], 1);
+        if is_accepted {
+            assert_eq!(deprecated["tags"], json!([2]));
+            let related = &duplicate["relatedInformation"][0]["location"];
+            assert_eq!(related["uri"], uri(&path));
+            assert_eq!(
+                related["range"]["start"],
+                json!({"line": 0, "character": 6})
+            );
+        } else {
+            assert!(deprecated.get("tags").is_none());
+            assert!(duplicate.get("relatedInformation").is_none());
+        }
+    }
+}
+
+#[test]
+fn quick_fixes_are_offered_to_clients_that_accept_them() {
+    let text = "{ user(id: 1) { nam } }";
+    let root = project("fixes", &[("schema.graphql", SCHEMA), ("a.graphql", text)]);
+    let path = root.join("a.graphql");
+    let document = json!({"uri": uri(&path)});
+    let kinds = json!({"codeActionKind": {"valueSet": ["quickfix"]}});
+    let declared = json!({"textDocument": {
+        "codeAction": {"codeActionLiteralSupport": kinds, "isPreferredSupport": true},
+    }});
+    let mut client = Client::start();
+    let result = client.initialize(&root, &declared);
+    let announced = &result["capabilities"]["codeActionProvider"];
+    assert_eq!(announced["codeActionKinds"], json!(["quickfix"]));
+    let report = client.request(
+        "textDocument/diagnostic",
+        &json!({"textDocument": document}),
+    );
+    let known = &report["items"];
+    let range = &known[0]["range"];
+    let mut ask = |only: Value| {
+        let mut context = json!({"diagnostics": known});
+        if !only.is_null() {
+            context["only"] = only;
+        }
+        client.request(
+            "textDocument/codeAction",
+            &json!({"textDocument": document, "range": range, "context": context}),
+        )
+    };
+    let found = ask(Value::Null);
+    let action = &found[0];
+    assert_eq!(action["title"], "`name` に置き換える");
+    assert_eq!(action["isPreferred"], true);
+    assert_eq!(action["diagnostics"], *known);
+    let edits = &action["edit"]["changes"][uri(&path)];
+    assert_eq!(*edits, json!([{"range": range, "newText": "name"}]));
+    assert_eq!(ask(json!(["quickfix"])), found);
+    assert_eq!(ask(json!(["refactor", "quickfix.other"])), json!([]));
+
+    let mut client = Client::start();
+    let result = client.initialize(&root, &json!({}));
+    let announced = &result["capabilities"];
+    assert!(announced.get("codeActionProvider").is_none());
+}

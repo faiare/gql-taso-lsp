@@ -61,7 +61,7 @@ fn related(
     }
     let found = related.into_iter().filter_map(|related| {
         Some(DiagnosticRelatedInformation {
-            location: places.location(&related.place)?,
+            location: places.locations(&[related.place]).pop()?,
             message: related.message,
         })
     });

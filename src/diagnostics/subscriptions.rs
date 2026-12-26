@@ -105,6 +105,7 @@ fn check_operation(checker: &Checker, node: &Operation) {
                     is_known = false;
                     continue;
                 };
+                is_known &= !source.has_holes();
                 if !visited.insert(source.node) {
                     continue;
                 }

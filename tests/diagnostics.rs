@@ -74,16 +74,14 @@ fn check_query(files: &[(&str, &str)], expected: &[&str]) {
 
 #[test]
 fn the_fixtures_have_no_errors() {
-    for name in ["blog", "lighthouse"] {
+    for name in ["blog", "lighthouse", "typescript"] {
         let index = support::fixture(name);
         let mut count = 0;
         for (path, _) in index.files() {
-            assert_eq!(
-                diagnose_file(&index, &support::Disk, path, Locale::English),
-                [],
-                "{}",
-                path.display()
-            );
+            let mut found = diagnose_file(&index, &support::Disk, path, Locale::English);
+            // `typescript` には、どこでも広げていないフラグメントが 1 つある。
+            found.retain(|one| one.code != "unused-fragment");
+            assert_eq!(found, [], "{}", path.display());
             assert!(read_tree(path).is_some());
             count += 1;
         }
@@ -403,4 +401,63 @@ fn hostile_documents_finish_quickly() {
         println!("{name}: {taken:?}");
         assert!(taken < Duration::from_secs(limit), "{name}: {taken:?}");
     }
+}
+
+/// TypeScript などでは、1 つの文書ごとに調べる。
+#[test]
+fn embedded_documents_are_checked_one_by_one() {
+    check_query(
+        &[(
+            "a.ts",
+            "const a = gql`query A { node { id } }`;
+const b = gql`query A { node { id } }`;
+const c = gql`{ node { id } }`;
+const d = gql`{ node { «idd» } }`;
+const e = gql`query E { node { id } } query «E» { node { id } }`;
+const f = gql`query F { ...«Missing» }`;
+",
+        )],
+        &["unknown-field", "duplicate-operation", "unknown-fragment"],
+    );
+    // 型も、文書ごと。
+    check(
+        &[(
+            "a.ts",
+            "const a = gql`type A { a: Int } schema { query: A }`;
+const b = gql`type A { a: Int } schema { query: A }`;
+const c = gql`type B { a: Int «a»: Int }`;
+",
+        )],
+        &["duplicate-field"],
+    );
+}
+
+/// `${…}` に何が入るかは分からないので、足りないものや余るものを誤りと言わない。
+#[test]
+fn holes_hide_what_is_missing() {
+    check_query(
+        &[(
+            "a.ts",
+            "const a = gql`query A($id: ID!) { user(${args}) { id } node ${selection} }`;
+const b = gql`query B($id: ID!) { user(id: $other) { id ${more} } }`;
+const c = gql`query C { user(id: ${id}) { id } user(id: 2) { id } }`;
+const d = gql`query D { ...Unknown } ${UNKNOWN}`;
+const e = gql`query ${name} { node { id } } query E { node { id } }`;
+const f = gql`query F { user(id: 1) { «nam» ${more} } }`;
+const g = gql`query G($id: ID!) { user(id: $id) { ...Holed } }`;
+const h = gql`query H { node { id } ...«Late» user { id } ${more} } ${LATE}`;
+const i = gql`fragment Holed on User { friend { ${more} } }`;
+const j = gql`fragment Late on User { id }`;
+",
+        )],
+        &["unknown-field", "impossible-fragment"],
+    );
+    // 埋めた所がなければ、同じ誤りを言う。
+    check_query(
+        &[(
+            "a.ts",
+            "const a = gql`query A(«$id»: ID!) { «user» { id } «node» }`;",
+        )],
+        &["unused-variable", "missing-argument", "missing-selection"],
+    );
 }

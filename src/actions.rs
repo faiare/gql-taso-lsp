@@ -40,7 +40,28 @@ pub fn find(
     let found = found.filter(|one| one.range.start <= range.end && range.start <= one.range.end);
     found
         .flat_map(|diagnostic| actions(target.tree, diagnostic, locale))
+        .filter(|action| fits(target.tree, &action.edit))
         .collect()
+}
+
+/// 1 つの文書の中だけを、囲みを壊さずに変えるか。
+fn fits(tree: &Tree, edit: &Edit) -> bool {
+    let mut sections = tree.sections.iter();
+    let Some(section) = sections.find(|section| section.owns(edit.range)) else {
+        return false;
+    };
+    let mut holes = section.holes.iter();
+    if holes.any(|hole| edit.range.contains_range(*hole)) {
+        return false;
+    }
+    // TypeScript などの文字列を終わらせるか、別の意味になる文字。
+    let special: &[char] = if section.is_template {
+        &['`', '\\']
+    } else {
+        &['"', '\'', '\\', '\n']
+    };
+    // `$` は、変数の名前にも使う。
+    !tree.is_embedded() || !(edit.text.contains(special) || edit.text.contains("${"))
 }
 
 fn actions(tree: &Tree, diagnostic: Diagnostic, locale: Locale) -> Vec<Action> {

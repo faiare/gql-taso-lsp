@@ -9,7 +9,7 @@ use foldhash::HashMap;
 use crate::index::{FieldSummary, InputSummary};
 use crate::sources::Sources;
 use crate::syntax::ast::StringValue;
-use crate::syntax::strings;
+use crate::syntax::{Language, strings};
 use crate::text::TextRange;
 
 /// 要約は、説明と既定の値の範囲だけを持つ。それをソースから読む。同じファイルは、1 度だけ読む。
@@ -43,7 +43,10 @@ impl<'a> Describer<'a> {
             range: TextRange::at(0, quoted.len()),
             is_block: quoted.starts_with("\"\"\""),
         };
-        let value = strings::value(&quoted, string);
+        let value = match Language::of(path) {
+            Some(Language::Embedded(_)) => strings::embedded_value(&quoted, string.is_block).into(),
+            _ => strings::value(&quoted, string),
+        };
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
     }

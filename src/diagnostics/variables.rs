@@ -17,9 +17,11 @@ use crate::declarations::Place;
 use crate::frameworks::is_implicit_type;
 use crate::index::{Schema, TypeRef, TypeView, Wrapper, type_ref};
 use crate::locale::localized;
+use crate::resolve::Slot;
 use crate::syntax::Tree;
 use crate::syntax::ast::*;
 use crate::text::TextRange;
+use crate::variables::{Users, is_usage_allowed};
 
 /// たどるフラグメントの数の上限。互いに広げ合う多くの操作とフラグメントでも、終わるようにする。
 const LIMIT: usize = 2_000_000;
@@ -277,6 +279,7 @@ fn check_operation<'a>(
                 is_complete = false;
                 continue;
             };
+            is_complete &= !source.has_holes();
             if !visited.insert(source.node) {
                 continue;
             }
@@ -410,39 +413,27 @@ impl Defined<'_> {
     }
 }
 
-/// 仕様の「IsVariableUsageAllowed」。
+/// 変数の型が `expected` に合うか。分からなければ `true`。
 fn is_allowed(schema: &Schema, ty: TypeView, has_default: bool, expected: &Expected) -> bool {
     // 宣言のない型は、ほかの規則が知らせる。書き換えられる型は、比べられない。
     let is_known = |name| schema.ty(name).is_some() && !is_implicit_type(name);
     if !is_known(ty.name) || !is_known(expected.ty.name) {
         return true;
     }
-    let needs_value = expected.ty.is_non_null() || expected.in_one_of;
-    if needs_value && !ty.is_non_null() {
-        return (has_default || expected.has_default) && is_compatible(ty, expected.ty.nullable());
-    }
-    is_compatible(ty, expected.ty)
-}
-
-/// 仕様の「AreTypesCompatible」。
-fn is_compatible(ty: TypeView, expected: TypeView) -> bool {
-    if expected.is_non_null() && !ty.is_non_null() {
-        return false;
-    }
-    let (ty, expected) = (ty.nullable(), expected.nullable());
-    match (ty.item(), expected.item()) {
-        (Some(ty), Some(expected)) => is_compatible(ty, expected),
-        (None, None) => ty.name == expected.name,
-        _ => false,
-    }
+    let slot = Slot {
+        name: expected.ty.name,
+        wrappers: expected.ty.wrappers.into(),
+        has_default: expected.has_default,
+        is_one_of: expected.in_one_of,
+    };
+    is_usage_allowed(ty, has_default, &slot)
 }
 
 /// 使う操作が、ほかのファイルにだけあるフラグメント。
 fn check_fragments(usages: &Usages, undefined: &HashSet<TextRange>) {
     let checker = usages.checker;
     let schema = checker.schema;
-    // 名前ごとの、それを直接に広げるフラグメント。
-    let mut users: Option<HashMap<&str, Vec<&str>>> = None;
+    let mut users: Option<Users> = None;
     let mut files: HashMap<Arc<Path>, Option<Arc<Tree>>> = HashMap::default();
     for node in checker.own_fragments() {
         let Some(name) = node.name.map(|name| checker.tree.text(name)) else {
@@ -459,24 +450,8 @@ fn check_fragments(usages: &Usages, undefined: &HashSet<TextRange>) {
         if uses.variables.is_empty() || uses.has_own_variables {
             continue;
         }
-        let users = users.get_or_insert_with(|| {
-            let mut users: HashMap<&str, Vec<&str>> = HashMap::default();
-            for one in schema.fragments().flatten() {
-                for spread in &one.item.spreads {
-                    users.entry(spread).or_default().push(&one.item.name);
-                }
-            }
-            users
-        });
-        let mut reaching: HashSet<&str> = HashSet::from_iter([name]);
-        let mut left = vec![name];
-        while let Some(name) = left.pop() {
-            for user in users.get(name).into_iter().flatten() {
-                if reaching.insert(user) {
-                    left.push(user);
-                }
-            }
-        }
+        let users = users.get_or_insert_with(|| Users::of(schema));
+        let reaching = users.reaching(name);
         // どの操作でも誤りになるものを残していく。
         let mut wrong: Vec<(&Usage, bool, Option<TypeRef>)> =
             uses.variables.iter().map(|one| (one, true, None)).collect();
@@ -502,7 +477,9 @@ fn check_fragments(usages: &Usages, undefined: &HashSet<TextRange>) {
                 let mut all = all.filter(|(_, is_sound)| *is_sound);
                 let range = operation.item.range;
                 all.find_map(|(definition, _)| match definition {
-                    Definition::Operation(node) if node.range == range => Some((tree, node)),
+                    Definition::Operation(node) if node.range == range => {
+                        (!tree.has_holes(range)).then_some((tree, node))
+                    }
                     _ => None,
                 })
             });

@@ -9,6 +9,7 @@ use foldhash::{HashMap, HashSet};
 
 use super::{Diagnostic, Target};
 use crate::declarations::Place;
+use crate::embedded::Section;
 use crate::index::{InputSummary, Schema, TypeEntry, TypeSummary};
 use crate::locale::{Locale, localized};
 use crate::resolve::possible_roots;
@@ -97,6 +98,27 @@ pub struct Source<'a> {
     /// 構文の誤りがないか。
     pub is_sound: bool,
 }
+
+impl Source<'_> {
+    /// `${…}` の所に、読めないものがあるか。
+    pub fn has_holes(&self) -> bool {
+        self.tree.has_holes(self.node.range)
+    }
+}
+
+/// 足りないものか、全体を見て言う誤り。`${…}` のある定義では言えない。
+const NEEDS_ALL: [&str; 10] = [
+    "conflicting-fields",
+    "lone-anonymous-operation",
+    "mismatched-variable",
+    "missing-argument",
+    "missing-input-field",
+    "missing-selection",
+    "one-of",
+    "subscription-root",
+    "undefined-variable",
+    "unused-variable",
+];
 
 pub struct Checker<'a> {
     pub path: &'a Path,
@@ -245,23 +267,32 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// 前にも書いた名前。`message` は、2 つ目からの誤りの文。
+    /// `range` のある文書。`.graphql` では、全体が 1 つ。
+    pub fn section(&self, range: TextRange) -> &'a Section {
+        let sections = &self.tree.sections;
+        let mut inner = sections.iter().rev();
+        let found = inner.find(|section| section.owns(range));
+        found.unwrap_or(&sections[0])
+    }
+
+    /// 同じ文書の中で、前にも書いた名前。`message` は、2 つ目からの誤りの文。
     pub fn duplicates(
         &self,
         names: impl IntoIterator<Item = Name>,
         code: &'static str,
         message: impl Fn(&str) -> String,
     ) {
-        let mut known: HashMap<&str, Name> = HashMap::default();
+        let mut known: HashMap<(u32, &str), Name> = HashMap::default();
         for name in names {
             let text = self.tree.text(name);
-            match known.get(text) {
+            let key = (self.section(name.range).range.start, text);
+            match known.get(&key) {
                 Some(first) => self.add(
                     Diagnostic::error(name.range, code, message(text))
                         .related(self.here(first.range), self.first_text()),
                 ),
                 None => {
-                    known.insert(text, name);
+                    known.insert(key, name);
                 }
             }
         }
@@ -294,7 +325,21 @@ impl<'a> Checker<'a> {
 
     /// 見つけた誤り。位置の順で、同じものは 1 つにする。
     pub fn finish(self) -> Vec<Diagnostic> {
-        let mut found = self.found.into_inner();
+        let mut found = self.found.take();
+        let definitions = self.tree.document.definitions.iter();
+        let holed = definitions.filter(|one| self.tree.has_holes(one.range()));
+        let holed: Vec<TextRange> = holed.map(Definition::range).collect();
+        if !holed.is_empty() {
+            // `${…}` の中の文書は、別のもの。
+            found.retain(|one| {
+                let mut around = holed.iter();
+                !NEEDS_ALL.contains(&one.code)
+                    || !around.any(|definition| {
+                        definition.contains_range(one.range)
+                            && self.section(one.range).owns(*definition)
+                    })
+            });
+        }
         fn key(found: &Diagnostic) -> (u32, u32, &str, &str) {
             (
                 found.range.start,
@@ -309,7 +354,7 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// 定義と、その中に構文の誤りがないか。
+/// 定義と、書かれたとおりに読めているか。
 ///
 /// 閉じ忘れの誤りは、次の定義の始まりまでに出る。
 pub fn judged(tree: &Tree) -> Vec<(&Definition, bool)> {
@@ -321,7 +366,19 @@ pub fn judged(tree: &Tree) -> Vec<(&Definition, bool)> {
         let next = definitions.get(at + 1);
         let end = next.map_or(u32::MAX, |next| next.range().start);
         while errors.next_if(|error| *error < start).is_some() {}
-        found.push((definition, errors.next_if(|error| *error < end).is_none()));
+        let mut is_sound = errors.next_if(|error| *error < end).is_none();
+        // `${…}` の中の文書は、外側の途中に入る。
+        if tree.sections.len() > 1 {
+            let mut errors = tree.errors.iter();
+            is_sound &= !errors.any(|error| definition.range().contains_range(error.range));
+        }
+        // 宣言は、`${…}` で書かれたものを知らずに調べられない。
+        let is_query = matches!(
+            definition,
+            Definition::Operation(_) | Definition::Fragment(_)
+        );
+        is_sound &= is_query || !tree.has_holes(definition.range());
+        found.push((definition, is_sound));
     }
     found
 }

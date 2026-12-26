@@ -20,11 +20,15 @@ input Input { name: String! role: Role! count: Int }
 
 /// `$0` にある誤りの直し方と、直した後の文。
 fn actions(source: &str, locale: Locale) -> Vec<(Action, String)> {
+    actions_in("a.graphql", source, locale)
+}
+
+fn actions_in(name: &str, source: &str, locale: Locale) -> Vec<(Action, String)> {
     let (text, offset) = support::cursor(source);
-    let files = [("a.graphql", &*text), ("schema.graphql", SCHEMA)];
+    let files = [(name, &*text), ("schema.graphql", SCHEMA)];
     let index = support::index(&files);
     let sources = support::Files::new(&files);
-    let path = support::path("a.graphql");
+    let path = support::path(name);
     let tree = sources.tree(&path).unwrap();
     let target = Target {
         path: &path,
@@ -134,4 +138,37 @@ fn a_choice_is_not_preferred() {
     );
     assert_eq!(found.len(), 2);
     assert!(found.iter().all(|(action, _)| !action.is_only));
+}
+
+/// TypeScript などの文字列を壊す編集は、しない。
+#[test]
+fn repairs_stay_inside_embedded_documents() {
+    let edited = |source: &str| -> Vec<String> {
+        let found = actions_in("a.ts", source, Locale::English).into_iter();
+        found.map(|(_, edited)| edited).collect()
+    };
+    assert_eq!(
+        edited("const a = gql`{ us$0r(id: 1) { id } }`;"),
+        ["const a = gql`{ user(id: 1) { id } }`;"]
+    );
+    assert_eq!(
+        edited("const a = gql`query A($id: ID!) { user(id: $i$0dd) { id } }`;"),
+        ["const a = gql`query A($id: ID!) { user(id: $id) { id } }`;"]
+    );
+    // テンプレートなら、引用符を書ける。
+    assert_eq!(
+        edited("const a = gql`{ us$0er { id } }`;"),
+        ["const a = gql`{ user(id: \"\") { id } }`;"]
+    );
+    assert_eq!(
+        edited("const a = gql(\"{ us$0er { id } }\");"),
+        [] as [String; 0]
+    );
+    // 閉じる囲みと同じ行。
+    assert_eq!(
+        edited("const a = gql`\n  type Post implements No$0de {\n    id: ID! }`;"),
+        [
+            "const a = gql`\n  type Post implements Node {\n    id: ID!\n    name(short: Boolean = true): String }`;"
+        ]
+    );
 }

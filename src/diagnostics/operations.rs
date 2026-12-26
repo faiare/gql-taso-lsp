@@ -1,5 +1,7 @@
 //! 操作の名前と種類。
 
+use foldhash::HashMap;
+
 use super::Diagnostic;
 use super::checker::Checker;
 use crate::locale::localized;
@@ -17,12 +19,15 @@ pub fn check(checker: &Checker) {
             "操作 `{name}` が、このファイルにもう 1 つある"
         )
     });
-    let definitions = checker.tree.document.definitions.iter();
-    let count = definitions
-        .filter(|definition| matches!(definition, Definition::Operation(_)))
-        .count();
+    // 1 つの `.tsx` にも、別々の文書がいくつも書かれる。
+    let mut counts: HashMap<TextRange, usize> = HashMap::default();
+    for definition in &checker.tree.document.definitions {
+        if let Definition::Operation(node) = definition {
+            *counts.entry(checker.section(node.range).range).or_default() += 1;
+        }
+    }
     for node in checker.operations() {
-        if node.name.is_none() && count > 1 {
+        if node.name.is_none() && counts[&checker.section(node.range).range] > 1 {
             let message = localized!(
                 locale,
                 "An operation without a name must be the only one in the file",

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use foldhash::{HashSet, HashSetExt as _};
 
 use crate::frameworks::rewrites_field;
+use crate::syntax::Tree;
 use crate::syntax::ast::{self, Definition, DirectiveLocation, OperationKind, TypeKind};
-use crate::syntax::{Tree, strings};
 use crate::text::TextRange;
 
 /// 名前。1 つのファイルの中では、同じ文字列を共有する。
@@ -24,10 +24,12 @@ pub struct FileSummary {
     pub fragments: Vec<Arc<FragmentSummary>>,
     /// スキーマの側で使っているディレクティブの名前。重ならない。
     pub applied: Vec<Name>,
-    /// 構文の誤りがあり、読めていない宣言があるかもしれない。
+    /// 構文の誤りか、スキーマの中の `${…}` があり、読めていない宣言があるかもしれない。
     pub is_broken: bool,
     /// 読めなかった所に、スキーマの宣言があるかもしれないか。
     pub hides_declarations: bool,
+    /// 操作かフラグメントの中に `${…}` があり、使っているフラグメントを読めていないかもしれないか。
+    pub hides_uses: bool,
 }
 
 /// 書かれた名前。
@@ -245,8 +247,9 @@ pub fn summarize(tree: &Tree) -> FileSummary {
         known: HashSet::new(),
     };
     let mut file = FileSummary {
-        is_broken: !tree.errors.is_empty(),
-        hides_declarations: hides_declarations(tree),
+        is_broken: !tree.errors.is_empty() || has_hidden_declarations(tree),
+        hides_declarations: hides_declarations(tree) || has_hidden_declarations(tree),
+        hides_uses: hides_uses(tree),
         ..FileSummary::default()
     };
     let mut applied = HashSet::new();
@@ -335,8 +338,43 @@ pub fn type_ref(tree: &Tree, ty: &ast::Type) -> Option<TypeRef> {
     names.type_ref(Some(ty))
 }
 
+/// スキーマの文書に、`${…}` があるか。クエリの側のものは、フラグメントなので関わらない。
+fn has_hidden_declarations(tree: &Tree) -> bool {
+    let mut sections = tree.sections.iter();
+    sections.any(|section| {
+        let mut definitions = tree.document.definitions.iter();
+        !section.holes.is_empty()
+            && definitions.any(|definition| {
+                section.range.contains_range(definition.range())
+                    && !matches!(
+                        definition,
+                        Definition::Operation(_) | Definition::Fragment(_)
+                    )
+            })
+    })
+}
+
 fn description(string: Option<ast::StringValue>) -> Option<TextRange> {
     string.map(|string| string.range)
+}
+
+/// 型の、いちばん内側の名前と、外側から順のリストと `!`。書きかけなら `None`。
+#[must_use]
+pub fn unwrapped(mut ty: &ast::Type) -> Option<(ast::Name, Vec<Wrapper>)> {
+    let mut wrappers = Vec::new();
+    loop {
+        match ty {
+            ast::Type::Named(name) => return Some((*name, wrappers)),
+            ast::Type::List { item, .. } => {
+                wrappers.push(Wrapper::List);
+                ty = item.as_ref()?;
+            }
+            ast::Type::NonNull { item, .. } => {
+                wrappers.push(Wrapper::NonNull);
+                ty = item;
+            }
+        }
+    }
 }
 
 struct Names<'a> {
@@ -371,21 +409,7 @@ impl Names<'_> {
     }
 
     fn type_ref(&mut self, ty: Option<&ast::Type>) -> Option<TypeRef> {
-        let mut wrappers = Vec::new();
-        let mut ty = ty?;
-        let name = loop {
-            match ty {
-                ast::Type::Named(name) => break *name,
-                ast::Type::List { item, .. } => {
-                    wrappers.push(Wrapper::List);
-                    ty = item.as_ref()?;
-                }
-                ast::Type::NonNull { item, .. } => {
-                    wrappers.push(Wrapper::NonNull);
-                    ty = item;
-                }
-            }
-        };
+        let (name, wrappers) = unwrapped(ty?)?;
         Some(TypeRef {
             name: self.get(name),
             name_range: name.range,
@@ -410,7 +434,7 @@ impl Names<'_> {
         let reason = arguments.find(|argument| tree.text(argument.name) == "reason");
         Some(match reason.and_then(|reason| reason.value.as_ref()) {
             Some(ast::Value::String(string)) => {
-                let reason = strings::value(&tree.source, *string);
+                let reason = tree.string(*string);
                 self.share(&reason)
             }
             _ => self.share(""),
@@ -524,5 +548,15 @@ fn hides_declarations(tree: &Tree) -> bool {
             current,
             Some(Definition::Operation(_) | Definition::Fragment(_))
         )
+    })
+}
+
+fn hides_uses(tree: &Tree) -> bool {
+    let mut definitions = tree.document.definitions.iter();
+    definitions.any(|definition| {
+        matches!(
+            definition,
+            Definition::Operation(_) | Definition::Fragment(_)
+        ) && tree.has_holes(definition.range())
     })
 }

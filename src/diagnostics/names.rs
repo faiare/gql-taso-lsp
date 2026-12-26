@@ -162,7 +162,8 @@ fn unknown(checker: &Checker, occurrence: Occurrence, knows: bool) -> Option<Dia
         }
         Symbol::Fragment(name) => {
             // 型と違い、スキーマがなくても言える。
-            if !schema.is_readable() || !schema.fragment(name).is_empty() {
+            let is_whole = checker.section(occurrence.range).holes.is_empty();
+            if !is_whole || !schema.is_readable() || !schema.fragment(name).is_empty() {
                 return None;
             }
             let names = schema.fragments().filter_map(|all| all.first());

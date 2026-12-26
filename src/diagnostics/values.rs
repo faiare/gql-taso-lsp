@@ -9,7 +9,6 @@ use super::{Diagnostic, Repair};
 use crate::index::{TypeEntry, TypeView, type_ref};
 use crate::locale::localized;
 use crate::syntax::ast::*;
-use crate::syntax::strings;
 
 /// 食い違う宣言のそれぞれを試す、入れ子の深さ。1 段ごとに、試す数が掛け算で増える。
 const CHOICES: u32 = 3;
@@ -165,7 +164,7 @@ fn mismatches(
             if !matches!(value, Value::Enum(_)) {
                 // 引用符で囲んだだけなら、外せばよい。
                 let inner = match value {
-                    Value::String(string) => Some(strings::value(&checker.tree.source, *string)),
+                    Value::String(string) => Some(checker.tree.string(*string)),
                     _ => None,
                 };
                 let inner = inner.filter(|name| entry.values().any(|(_, v)| *v.name == **name));
