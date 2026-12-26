@@ -64,13 +64,16 @@ impl<'a> Places<'a> {
         files.collect()
     }
 
-    /// [`Self::files`] の、1 つずつの場所。
+    /// `places` の場所。[`Self::files`] と同じものを除く。
     pub fn locations(&mut self, places: &[Place]) -> Vec<Location> {
-        let files = self.files(places).into_iter();
-        let locations = files.flat_map(|(uri, ranges)| {
-            let ranges = ranges.into_iter();
-            ranges.map(move |range| Location::new(uri.clone(), range))
-        });
-        locations.collect()
+        locations(&self.files(places)).collect()
     }
+}
+
+/// [`Places::files`] の、1 つずつの場所。
+pub fn locations(files: &[(Uri, Vec<Range>)]) -> impl Iterator<Item = Location> + Clone {
+    files.iter().flat_map(|(uri, ranges)| {
+        let ranges = ranges.iter();
+        ranges.map(|range| Location::new(uri.clone(), *range))
+    })
 }

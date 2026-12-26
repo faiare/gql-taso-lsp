@@ -514,15 +514,9 @@ impl Query {
                 let found = diagnostics::report(snapshot, path, client, cancelled);
                 Answer::new(found, locale)
             }
-            Kind::Definition(position) => {
-                Answer::new(definition::declared(&pointed(*position)), locale)
-            }
-            Kind::TypeDefinition(position) => {
-                Answer::new(definition::typed(&pointed(*position)), locale)
-            }
-            Kind::Implementation(position) => {
-                Answer::new(definition::implemented(&pointed(*position)), locale)
-            }
+            Kind::Definition(position) => definition::declared(&pointed(*position)),
+            Kind::TypeDefinition(position) => definition::typed(&pointed(*position)),
+            Kind::Implementation(position) => definition::implemented(&pointed(*position)),
             Kind::Hover(position) => Answer::new(hover::answer(&pointed(*position)), locale),
             Kind::Highlight(position) => {
                 Answer::new(references::highlights(&pointed(*position)), locale)

@@ -3,10 +3,10 @@
 use std::sync::atomic::AtomicBool;
 
 use lsp_server::{ErrorCode, ResponseError};
-use lsp_types::{DocumentHighlight, DocumentHighlightKind, Location, PrepareRenameResponse};
+use lsp_types::{DocumentHighlight, DocumentHighlightKind, PrepareRenameResponse};
 use serde_json::{Value, json};
 
-use super::places::Places;
+use super::places::{Places, locations};
 use super::pointed::Pointed;
 use super::query::{Answer, Each, error};
 use super::writer::Writer;
@@ -34,11 +34,7 @@ pub fn list(
         places.sort_unstable();
     }
     let files = Places::new(pointed.snapshot, pointed.client).files(&places);
-    let locations = files.iter().flat_map(|(uri, ranges)| {
-        let ranges = ranges.iter();
-        ranges.map(|range| Location::new(uri.clone(), *range))
-    });
-    Answer::new(Each(locations), locale)
+    Answer::new(Each(locations(&files)), locale)
 }
 
 pub fn highlights(pointed: &Pointed) -> Option<Vec<DocumentHighlight>> {
