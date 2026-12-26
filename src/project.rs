@@ -4,7 +4,8 @@
 //!
 //! TypeScript などは、GraphQL を埋め込んだものだけを索引に入れる。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::mem::take;
@@ -16,7 +17,7 @@ use std::sync::{Mutex, PoisonError};
 use rayon::Scope;
 use rayon::prelude::*;
 
-use crate::config::{self, Config, Content};
+use crate::config::{self, Config, Content, Total};
 use crate::folders::{Folders, is_skipped};
 use crate::index::{FileSummary, Index, Layout, is_introspection, summarize};
 use crate::introspection;
@@ -25,10 +26,34 @@ use crate::syntax::{Language, Tree};
 /// 索引に入れるファイルの大きさの上限。公開されている大きなスキーマは、数 MB ある。
 const MAX_SIZE: u64 = 16 * 1024 * 1024;
 
-/// 設定のパターンのために、作業フォルダーの外で見るディレクトリの数の上限。
+/// 設定のパターンのために、作業フォルダーの外で調べる量の上限。
+#[derive(Clone, Copy)]
+struct Limits {
+    /// 1 つの始まりの下で見る量。`../**/*.graphql` が、ホームディレクトリなどを指すこともある。
+    each: usize,
+    /// すべての始まりを合わせた量。
+    all: usize,
+    /// 設定と照合するファイルの数。同じ所を指すリンクがいくつもあれば、その数だけ数える。
+    files: usize,
+}
+
+/// 量は、中のものの数。ディレクトリごとに、[`STEP`] の倍数に切り上げる。
 ///
-/// `../**/*.graphql` が、ホームディレクトリなどを指すこともある。
-const MAX_OUTSIDE: usize = 20_000;
+/// 数万のファイルと、数千のディレクトリのあるモノレポの全体を指しても、当たらない。中身の少ないディレクトリばかり
+/// でも、合わせて 6 万個ほどで、数秒のうちに諦める。
+const LIMITS: Limits = Limits {
+    each: 250_000,
+    all: 1_000_000,
+    files: 500_000,
+};
+
+const STEP: usize = 16;
+
+/// 同じファイルを指すいくつもの名前のために写す、要約の大きさの合計の上限。1 つで 8 バイト。
+const MAX_COPIED: usize = 3_000_000;
+
+/// 一度に読む設定の数。どれも大きくても、合計を確かめる前にメモリを使い切らない。
+const CONFIGS_AT_ONCE: usize = 32;
 
 /// `path` の変更が、索引に関わらないか。
 ///
@@ -46,11 +71,9 @@ pub fn is_ignored(layout: &Layout, path: &Path) -> bool {
     if !is_skipped && !(is_code && !folders.collects(path)) {
         return false;
     }
-    let bases = layout.outside().map(|pattern| pattern.base());
-    let mut named = layout.named_files().chain(bases);
     // 作業フォルダーそのものが、見ないディレクトリの中にあることもある。
     !folders.iter().any(|folder| folder.starts_with(path))
-        && !named.any(|named| named.starts_with(path) || path.starts_with(named))
+        && !layout.points_to(path)
         && !layout.wants(path)
 }
 
@@ -97,7 +120,7 @@ impl Found {
 fn find_in(folders: &Folders) -> Found {
     let mut found = Found::default();
     for folder in folders.iter() {
-        found.append(find_below(folder, usize::MAX).unwrap_or_default());
+        found.append(find_below(folder, usize::MAX).0.unwrap_or_default());
     }
     found.sort();
     found
@@ -105,7 +128,7 @@ fn find_in(folders: &Folders) -> Found {
 
 fn find_under(folders: &Folders, path: &Path) -> Found {
     let mut found = Found::default();
-    let mut add_below = |path| found.append(find_below(path, usize::MAX).unwrap_or_default());
+    let mut add_below = |path| found.append(find_below(path, usize::MAX).0.unwrap_or_default());
     // 外側のフォルダーの中の、見ないディレクトリにあっても、作業フォルダーそのものは見る。
     let inner = folders.iter().filter(|folder| folder.starts_with(path));
     inner.for_each(&mut add_below);
@@ -124,8 +147,8 @@ fn find_under(folders: &Folders, path: &Path) -> Found {
 
 /// `directory` の下のファイル。シンボリックリンクはたどらない。読めないディレクトリは飛ばす。
 ///
-/// ディレクトリが `limit` より多ければ `None`。
-fn find_below(directory: &Path, limit: usize) -> Option<Found> {
+/// 見た量も返す。`limit` を超えたら、途中でやめて `None`。
+fn find_below(directory: &Path, limit: usize) -> (Option<Found>, usize) {
     let found = Mutex::new(Found::default());
     let count = AtomicUsize::new(0);
     let walk = Walk {
@@ -135,20 +158,22 @@ fn find_below(directory: &Path, limit: usize) -> Option<Found> {
     };
     rayon::scope(|scope| walk.collect(directory, scope));
     let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
-    (count.into_inner() <= limit).then_some(found)
+    let count = count.into_inner();
+    ((count <= limit).then_some(found), count)
 }
 
 #[derive(Clone, Copy)]
 struct Walk<'a> {
     found: &'a Mutex<Found>,
-    /// 見たディレクトリの数。
+    /// 見た量。[`Limits`] を参照。
     count: &'a AtomicUsize,
     limit: usize,
 }
 
 impl<'scope> Walk<'scope> {
     fn collect(self, directory: &Path, scope: &Scope<'scope>) {
-        if self.count.fetch_add(1, Ordering::Relaxed) >= self.limit {
+        let is_over = || self.count.fetch_add(STEP, Ordering::Relaxed) + STEP > self.limit;
+        if is_over() {
             return;
         }
         let entries = match fs::read_dir(directory) {
@@ -159,7 +184,10 @@ impl<'scope> Walk<'scope> {
             }
         };
         let mut files = Found::default();
-        for entry in entries.flatten() {
+        for (at, entry) in entries.flatten().enumerate() {
+            if at > 0 && at % STEP == 0 && is_over() {
+                return;
+            }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
@@ -219,13 +247,38 @@ pub fn indexed(tree: &Tree) -> Option<FileSummary> {
     tree.has_graphql().then(|| summarize(tree))
 }
 
-/// ファイルを並列に読んで、宣言を集める。
+/// 索引に入れるファイル。
+#[derive(Default)]
+struct Wanted {
+    files: Vec<PathBuf>,
+    /// リンクをたどって届いたファイルの、実際の場所。いくつもの名前が、同じファイルを指すことがある。
+    real: HashMap<PathBuf, PathBuf>,
+}
+
+/// ファイルを並列に読んで、宣言を集める。同じファイルは、名前がいくつあっても 1 度だけ読む。
 ///
 /// 読めないファイルと、大きすぎるファイルは、中身の分からない（`is_broken`）ものとして入れる。もうないものと、
 /// GraphQL のないものは除く。読めない TypeScript なども、GraphQL があるとは限らないので除く。
 /// `done` は、1 つ終わるごとに呼ぶ。
-fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
-    let read = files.into_par_iter().map(|path| {
+fn summarize_files(
+    Wanted { files, real }: Wanted,
+    done: impl Fn() + Sync,
+) -> Vec<(PathBuf, FileSummary)> {
+    // 読み方は、名前の方の拡張子で決まる。
+    let mut names: HashMap<(&Path, Option<&OsStr>), Vec<&Path>> = HashMap::new();
+    for (path, real) in &real {
+        let known = names.entry((real, path.extension())).or_default();
+        known.push(path);
+    }
+    let mut copies: HashMap<&Path, Vec<&Path>> = HashMap::new();
+    for mut names in names.into_values() {
+        names.sort_unstable();
+        copies.insert(names[0], names.split_off(1));
+    }
+    let copied = AtomicUsize::new(0);
+    let is_first = |path: &PathBuf| !real.contains_key(path) || copies.contains_key(&**path);
+    let files = files.into_par_iter().filter(is_first);
+    let read = files.map(|path| {
         // 読めなければ、外側が `None`。
         let summary = || {
             if is_introspection(&path) {
@@ -235,23 +288,35 @@ fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf,
             }
         };
         let summary = catch_unwind(AssertUnwindSafe(summary)).ok().flatten();
-        done();
+        let copies = copies.get(&*path).map_or(&[][..], Vec::as_slice);
+        (0..=copies.len()).for_each(|_| done());
+        let unknown = || FileSummary {
+            is_broken: true,
+            hides_declarations: true,
+            ..FileSummary::default()
+        };
         let summary = match summary {
             Some(summary) => summary?,
             None if !matches!(Language::of(&path), Some(Language::Embedded(_)))
                 && path.exists() =>
             {
-                FileSummary {
-                    is_broken: true,
-                    hides_declarations: true,
-                    ..FileSummary::default()
-                }
+                unknown()
             }
             None => return None,
         };
-        Some((path, summary))
+        let (declared, queries) = summary.sizes();
+        let copy = |path: &&Path| {
+            // 中身がなくても、ファイルごとに要る分がある。
+            let size = 20 + declared + queries;
+            let is_over = copied.fetch_add(size, Ordering::Relaxed) + size > MAX_COPIED;
+            let summary = if is_over { unknown() } else { summary.clone() };
+            (path.to_path_buf(), summary)
+        };
+        let mut found: Vec<_> = copies.iter().map(copy).collect();
+        found.push((path, summary));
+        Some(found)
     });
-    read.flatten().collect()
+    read.flatten().flatten_iter().collect()
 }
 
 /// [`summarize_files`] のうち、`layout` の索引に入れるもの。
@@ -259,7 +324,7 @@ fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf,
 /// 決まった名前なだけの JSON は、introspection の結果でなければ除く。
 fn read_wanted(
     layout: &Layout,
-    files: Vec<PathBuf>,
+    files: Wanted,
     done: impl Fn() + Sync,
 ) -> Vec<(PathBuf, FileSummary)> {
     let mut files = summarize_files(files, done);
@@ -269,14 +334,21 @@ fn read_wanted(
     files
 }
 
-/// 設定を読む。GraphQL の設定でないものは除く。
-fn read_configs(paths: Vec<PathBuf>) -> Vec<Config> {
-    let read = paths.into_par_iter().map(|path| {
-        let source = read(&path)?;
-        let config = AssertUnwindSafe(|| Config::read(&path, &source));
-        catch_unwind(config).ok().flatten()
-    });
-    read.flatten().collect()
+/// `configs` に、読んだ設定を加える。GraphQL の設定でないものは除く。
+fn read_configs(mut configs: Vec<Config>, paths: &[PathBuf]) -> Vec<Config> {
+    let mut total = Total::default();
+    configs.iter_mut().for_each(|config| total.add(config));
+    for paths in paths.chunks(CONFIGS_AT_ONCE) {
+        let read = paths.par_iter().map(|path| {
+            let source = read(path)?;
+            let config = AssertUnwindSafe(|| Config::read(path, &source));
+            catch_unwind(config).ok().flatten()
+        });
+        let mut read: Vec<Config> = read.flatten().collect();
+        read.iter_mut().for_each(|config| total.add(config));
+        configs.append(&mut read);
+    }
+    configs
 }
 
 /// 使えない設定を、記録に残す。
@@ -287,55 +359,127 @@ fn report(layout: &Layout) {
             Content::Code => {
                 eprintln!("ignored {path}: only JSON and YAML configurations are read")
             }
+            // 数が多いので、まとめて記録する。
+            Content::Excess => {}
             _ => eprintln!("ignored {path}: cannot read the configuration"),
         }
+    }
+    let excess = layout.configs().iter();
+    let excess = excess.filter(|config| config.content == Content::Excess);
+    let (configs, projects) = (excess.count(), layout.crowded());
+    if configs + projects > 0 {
+        eprintln!(
+            "ignored {configs} configurations and {projects} projects: too many projects or patterns"
+        );
     }
 }
 
 /// `layout` の索引に入れるファイルすべて。`found` は、作業フォルダーの中で見つけたもの。
-fn wanted(layout: &Layout, found: Found) -> Vec<PathBuf> {
-    let mut files = found.files;
-    files.retain(|path| layout.wants(path));
-    files.extend(named(layout, |_| true));
-    files.sort_unstable();
-    files.dedup();
+///
+/// 広すぎて調べなかった、パターンの始まりも返す。
+fn wanted(layout: &Layout, found: Found) -> (Wanted, Vec<PathBuf>) {
+    let (mut wanted, skipped) = named(layout, |_| true, LIMITS);
+    wanted.add(only_wanted(layout, found.files));
+    (wanted, skipped)
+}
+
+/// `files` のうち、`layout` の索引に入れるもの。
+fn only_wanted(layout: &Layout, mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let wants: Vec<bool> = files.par_iter().map(|path| layout.wants(path)).collect();
+    let mut wants = wants.into_iter();
+    files.retain(|_| wants.next().unwrap_or_default());
     files
+}
+
+impl Wanted {
+    fn add(&mut self, mut files: Vec<PathBuf>) {
+        self.files.append(&mut files);
+        self.files.par_sort_unstable();
+        self.files.dedup();
+    }
 }
 
 /// 設定が指すファイルのうち、作業フォルダーを順に見ても見つからないかもしれないもの。
 ///
-/// `is_relevant` は、パターンの始まりのディレクトリか、名前で指されたファイルを調べるか。
-fn named(layout: &Layout, is_relevant: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+/// `is_relevant` は、パターンの始まりのディレクトリか、名前で指されたファイルを調べるか。広すぎて調べなかった
+/// 始まりも返す。
+fn named(
+    layout: &Layout,
+    is_relevant: impl Fn(&Path) -> bool,
+    limits: Limits,
+) -> (Wanted, Vec<PathBuf>) {
+    let mut wanted = Wanted::default();
+    let mut left = limits.files;
+    let mut add = |path: PathBuf, real: PathBuf| {
+        if path != real {
+            wanted.real.insert(path.clone(), real);
+        }
+        wanted.files.push(path);
+    };
     // シンボリックリンクでも、名前で指されていれば読む。
     let files = layout.named_files().filter(|path| is_relevant(path));
-    let files = files.filter(|path| layout.wants(path) && path.is_file());
-    let mut files: Vec<PathBuf> = files.map(Path::to_owned).collect();
-    let outside = layout.outside().map(|pattern| pattern.base());
-    let mut outside: Vec<&Path> = outside.filter(|base| is_relevant(base)).collect();
-    outside.sort_unstable();
-    outside.dedup();
-    for base in outside.into_iter().filter(|base| base.is_dir()) {
-        let Some(found) = find_below(base, MAX_OUTSIDE) else {
-            eprintln!("ignored {}: too many directories", base.display());
+    let files = files.filter(|path| path.is_file()).map(Path::to_owned);
+    for path in only_wanted(layout, files.collect()) {
+        let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+        add(path, real);
+    }
+
+    // 同じ場所を指すリンクが、いくつあっても 1 度だけ見る。
+    let bases: HashSet<&Path> = layout.outside().filter(|base| is_relevant(base)).collect();
+    let mut places: BTreeMap<PathBuf, Vec<&Path>> = BTreeMap::new();
+    for base in bases.into_iter().filter(|base| base.is_dir()) {
+        let place = base.canonicalize().unwrap_or_else(|_| base.to_owned());
+        places.entry(place).or_default().push(base);
+    }
+    let mut unseen = limits.all;
+    let mut skipped = Vec::new();
+    for (place, bases) in places {
+        let (found, seen) = find_below(&place, limits.each.min(unseen));
+        unseen = unseen.saturating_sub(seen);
+        let Some(found) = found else {
+            skipped.extend(bases.into_iter().map(Path::to_owned));
             continue;
         };
-        files.extend(found.files.into_iter().filter(|path| layout.wants(path)));
+        let renamed = |file: &Path, from: &Path, to: &Path| {
+            file.strip_prefix(from)
+                .map_or_else(|_| file.to_owned(), |inner| to.join(inner))
+        };
+        for base in bases {
+            let Some(rest) = left.checked_sub(found.files.len()) else {
+                skipped.push(base.to_owned());
+                continue;
+            };
+            left = rest;
+            let files = found.files.iter().map(|file| renamed(file, &place, base));
+            for path in only_wanted(layout, files.collect()) {
+                let real = renamed(&path, base, &place);
+                add(path, real);
+            }
+        }
     }
-    files
+    skipped.sort_unstable();
+    if let Some(first) = skipped.first() {
+        let (first, others) = (first.display(), skipped.len() - 1);
+        eprintln!("ignored {first} and {others} other directories: too many files");
+    }
+    wanted.add(Vec::new());
+    (wanted, skipped)
 }
 
 /// 作業フォルダーの索引を作る。`progress` は、1 つ読むごとに、読んだ数とすべての数を渡して呼ぶ。
 #[must_use]
 pub fn load(folders: Folders, progress: impl Fn(usize, usize) + Sync) -> Index {
     let mut found = find_in(&folders);
-    let layout = Layout::new(folders, read_configs(take(&mut found.configs)));
+    let layout = Layout::new(folders, read_configs(Vec::new(), &take(&mut found.configs)));
     report(&layout);
-    let files = wanted(&layout, found);
-    let (total, done) = (files.len(), AtomicUsize::new(0));
+    let (files, skipped) = wanted(&layout, found);
+    let (total, done) = (files.files.len(), AtomicUsize::new(0));
     let files = read_wanted(&layout, files, || {
         progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
     });
-    Index::arranged(layout, files)
+    let mut index = Index::arranged(layout, files);
+    index.skip(&skipped);
+    index
 }
 
 /// 読み直した結果。
@@ -345,6 +489,8 @@ pub struct Reloaded {
     pub configs: Option<Vec<Config>>,
     /// もうないものは `None`。
     pub files: Vec<(PathBuf, Option<FileSummary>)>,
+    /// 広すぎて調べなかった、設定のパターンの始まり。[`Index::skip`] に渡す。
+    pub skipped: Vec<PathBuf>,
 }
 
 /// `paths` を読み直す。消えたディレクトリの下のものも、除くものに入れる。
@@ -358,41 +504,46 @@ pub fn reload(index: &Index, paths: &HashSet<PathBuf>) -> Reloaded {
     for path in paths {
         found.append(find_under(layout.folders(), path));
     }
-    found.sort();
-    let known = layout.configs().iter();
-    let mut configs: Vec<Config> = known
+    // 多すぎて使わなかった設定は、ほかの設定が減れば使える。
+    let (excess, known): (Vec<&Config>, Vec<&Config>) = layout
+        .configs()
+        .iter()
         .filter(|config| !is_changed(&config.path))
-        .cloned()
-        .collect();
-    configs.extend(read_configs(take(&mut found.configs)));
+        .partition(|config| config.content == Content::Excess);
+    let excess = excess.into_iter().map(|config| config.path.clone());
+    found.configs.extend(excess);
+    found.sort();
+    let known = known.into_iter().cloned().collect();
+    let mut configs = read_configs(known, &take(&mut found.configs));
     configs.sort_by(|a, b| a.path.cmp(&b.path));
     if configs == layout.configs() {
-        let mut files = found.files;
-        files.retain(|path| layout.wants(path));
-        let is_relevant =
-            |base: &Path| is_changed(base) || paths.iter().any(|path| path.starts_with(base));
-        let named = named(layout, is_relevant).into_iter();
-        files.extend(named.filter(|path| is_changed(path)));
-        files.sort_unstable();
-        files.dedup();
+        let files = only_wanted(layout, found.files);
+        let above: HashSet<&Path> = paths.iter().flat_map(|path| path.ancestors()).collect();
+        let is_relevant = |base: &Path| is_changed(base) || above.contains(base);
+        let (mut wanted, skipped) = named(layout, is_relevant, LIMITS);
+        wanted.files.retain(|path| is_changed(path));
+        wanted.real.retain(|path, _| is_changed(path));
+        wanted.add(files);
         return Reloaded {
             configs: None,
-            files: changes(index, read_wanted(layout, files, || {}), is_changed),
+            files: changes(index, read_wanted(layout, wanted, || {}), is_changed),
+            skipped,
         };
     }
     let layout = Layout::new(layout.folders().clone(), configs.clone());
     report(&layout);
-    let files = wanted(&layout, find_in(layout.folders()));
-    let (kept, files): (HashSet<PathBuf>, Vec<PathBuf>) = {
-        let is_kept = |path: &PathBuf| !is_changed(path) && index.file(path).is_some();
-        let (kept, files): (Vec<_>, Vec<_>) = files.into_iter().partition(is_kept);
-        (kept.into_iter().collect(), files)
-    };
+    let (mut files, skipped) = wanted(&layout, find_in(layout.folders()));
+    let is_kept = |path: &PathBuf| !is_changed(path) && index.file(path).is_some();
+    let (kept, new): (Vec<_>, Vec<_>) = take(&mut files.files).into_iter().partition(is_kept);
+    let kept: HashSet<PathBuf> = kept.into_iter().collect();
+    files.files = new;
+    files.real.retain(|path, _| !kept.contains(path));
     Reloaded {
         configs: Some(configs),
         files: changes(index, read_wanted(&layout, files, || {}), |path| {
             !kept.contains(path)
         }),
+        skipped,
     }
 }
 
@@ -408,4 +559,49 @@ fn changes(
     let gone: Vec<_> = gone.map(|path| (path.to_owned(), None)).collect();
     let read = read.into_iter().map(|(path, file)| (path, Some(file)));
     read.chain(gone).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 作業フォルダーの外が広すぎれば、途中でやめて、どの名前で指したものも調べなかったことにする。
+    #[test]
+    fn wide_directories_outside_the_folder_are_given_up() {
+        // `cargo test` が単体テストに渡すのは、マニフェストのディレクトリだけ。
+        let root = std::env::temp_dir().join(format!("gql-taso-lsp-wide-{}", std::process::id()));
+        for name in ["repo", "wide/a", "wide/b", "small"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        for at in 0..STEP * 4 {
+            fs::write(root.join(format!("wide/a/{at}.graphql")), "{ a }").unwrap();
+        }
+        fs::write(root.join("small/s.graphql"), "type Query { a: Int }").unwrap();
+        let repo = root.join("repo");
+        let source = "schema: ../small/*.graphql\ndocuments: ['../wide/**/*.graphql', '../wide/a/*.graphql']";
+        let config = Config::read(&repo.join(".graphqlrc"), source).unwrap();
+        let layout = Layout::new(Folders::new([&repo]), vec![config]);
+        let named = |each, all, files| named(&layout, |_| true, Limits { each, all, files });
+        let count = STEP * 4;
+        let (wanted, skipped) = named(usize::MAX, usize::MAX, usize::MAX);
+        assert_eq!((wanted.files.len(), skipped.len()), (count + 1, 0));
+        // `wide` は `wide/a` を含むので、先に諦める。
+        let (wide, narrow) = (root.join("wide"), root.join("wide/a"));
+        let both = vec![wide.clone(), narrow];
+        assert_eq!(named(count, usize::MAX, usize::MAX).1, [&*wide]);
+        assert_eq!(named(STEP, usize::MAX, usize::MAX).1, both);
+        assert_eq!(named(usize::MAX, STEP * 3, usize::MAX).1, both);
+        assert_eq!(named(usize::MAX, usize::MAX, count).1.len(), 2);
+
+        let (files, skipped) = named(STEP, usize::MAX, usize::MAX);
+        let mut index = Index::arranged(layout.clone(), read_wanted(&layout, files, || {}));
+        let query = repo.join("q.graphql");
+        assert!(index.schema(&query).is_closed() && index.schema(&query).has_all_fragments());
+        index.skip(&skipped);
+        let schema = index.schema(&query);
+        assert!(schema.ty("Query").is_some());
+        assert!(!schema.is_closed() && !schema.has_all_fragments() && !schema.has_all_uses());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

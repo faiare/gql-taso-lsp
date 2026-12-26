@@ -491,7 +491,8 @@ pub fn find(origin: &Origin, occurrence: Occurrence, cancelled: &AtomicBool) -> 
                     let mut targets = targets.iter();
                     targets.any(|target| is_same(target.schema, view.schema))
                 });
-                is_used.then_some((path, views))
+                let is_partial = !is_used && origin.index.is_partial(path);
+                (is_used || is_partial).then_some((path, views, is_partial))
             });
             let files: Vec<_> = files.collect();
             for target in &targets {
@@ -500,7 +501,7 @@ pub fn find(origin: &Origin, occurrence: Occurrence, cancelled: &AtomicBool) -> 
                 let places = places.filter(|place| is_introspection(&place.path));
                 found.declarations.extend(places);
             }
-            let files = files.par_iter().map(|(path, views)| {
+            let files = files.par_iter().map(|(path, views, is_partial)| {
                 if cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -508,6 +509,8 @@ pub fn find(origin: &Origin, occurrence: Occurrence, cancelled: &AtomicBool) -> 
                     Some(source) if !has_word(&source, symbol.name()) => {
                         return Some(References::default());
                     }
+                    // 同じものを使っていても、スキーマが揃っていないので分からない。
+                    Some(_) if *is_partial => None,
                     Some(_) => origin.sources.tree(path),
                     None => None,
                 };

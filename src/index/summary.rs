@@ -41,6 +41,18 @@ impl FileSummary {
         !(self.types.is_empty() && self.directives.is_empty() && self.schemas.is_empty())
     }
 
+    /// スキーマの側と、クエリの側の、重ねるものの数。
+    #[must_use]
+    pub fn sizes(&self) -> (usize, usize) {
+        let interfaces = self.types.iter().map(|ty| ty.interfaces.len());
+        let roots = self.schemas.iter().map(|schema| 1 + schema.roots.len());
+        let named = self.types.len() + self.directives.len() + self.applied.len();
+        (
+            named + interfaces.sum::<usize>() + roots.sum::<usize>(),
+            self.operations.len() + self.fragments.len(),
+        )
+    }
+
     /// クエリの側の定義があるか。
     #[must_use]
     pub fn queries(&self) -> bool {

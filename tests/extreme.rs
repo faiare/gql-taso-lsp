@@ -2,18 +2,23 @@
 //!
 //! 時間の上限は、長さの 2 乗の計算を見つけるためのもので、速さの目標ではない。
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use gql_taso_lsp::config::{Config, Content};
+use gql_taso_lsp::declarations::Origin;
 use gql_taso_lsp::diagnostics::{MAX_FOUND, Target, diagnose};
 use gql_taso_lsp::folders::Folders;
+use gql_taso_lsp::index::{FileSummary, Index, Role, summarize};
 use gql_taso_lsp::locale::Locale;
-use gql_taso_lsp::project::load;
+use gql_taso_lsp::project::{load, reload};
 use gql_taso_lsp::references::find;
 use gql_taso_lsp::resolve::at;
-use support::{Files, Project, index, parse, parse_as, path};
+use gql_taso_lsp::sources::Sources;
+use support::{Disk, Files, Project, index, parse, parse_as, path};
 
 mod support;
 
@@ -229,6 +234,23 @@ fn strange_files_do_not_hide_the_others() {
     }
 }
 
+/// `files` の書かれた、新しいディレクトリ。
+fn written(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extreme-files");
+    let root = root.join(name);
+    fs::remove_dir_all(&root).ok();
+    for (name, text) in files {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    root
+}
+
+fn open(name: &str, root: &Path) -> Index {
+    within(name, || load(Folders::new([root]), |_, _| {}))
+}
+
 /// `documents` はどの出力にも共通なので、出力ごとに読むと、数が掛け合わさる。
 #[test]
 fn shared_documents_of_codegen_are_read_once() {
@@ -258,4 +280,264 @@ fn long_patterns_do_not_exhaust_memory() {
     let source = format!("projects:\n{projects}");
     let config = within("long patterns", || Config::read(path, &source)).unwrap();
     assert_eq!(config.content, Content::Unreadable);
+}
+
+/// 同じスキーマを指すプロジェクトは、宣言を共有する。共有しなければ、4000 万個になる。
+#[test]
+fn projects_share_the_schemas_they_have_in_common() {
+    let schema = format!(
+        "type Query {{ a: Int }}\n{}",
+        many("type T# { a: Int }\n", 40_000)
+    );
+    let projects = many(
+        "  p#:\n    schema: s.graphql\n    documents: d#/*.graphql\n",
+        1000,
+    );
+    let root = written(
+        "shared",
+        &[
+            (".graphqlrc", &format!("projects:\n{projects}")),
+            ("s.graphql", &schema),
+            ("d1/q.graphql", "fragment F on T1 { a }"),
+            ("d2/q.graphql", "fragment F on T2 { a }"),
+        ],
+    );
+    let index = open("shared", &root);
+    let (one, two) = (root.join("d1/q.graphql"), root.join("d2/q.graphql"));
+    for path in [&one, &two] {
+        let schema = index.schema(path);
+        assert!(schema.is_closed() && schema.is_configured());
+        assert!(schema.ty("T39999").is_some());
+        assert_eq!(schema.fragment("F").len(), 1);
+    }
+    // クエリの側は、混ざらない。
+    let fragment = |path: &Path| index.schema(path).fragment("F")[0].path.clone();
+    assert_eq!((&*fragment(&one), &*fragment(&two)), (&*one, &*two));
+}
+
+/// 組がどれも違えば共有できない。入らないプロジェクトは、宣言が揃っていないものとする。
+#[test]
+fn schemas_of_different_projects_are_limited_together() {
+    let schema = format!(
+        "type Query {{ a: Int }}\n{}",
+        many("type T# { a: Int }\n", 20_000)
+    );
+    let projects = many("  p#:\n    schema: [s.graphql, d#/s.graphql]\n", 1000);
+    let config = format!("projects:\n{projects}");
+    let mut files = vec![
+        (".graphqlrc".to_owned(), config),
+        ("s.graphql".to_owned(), schema),
+    ];
+    let own = |at: usize| {
+        (
+            format!("d{at}/s.graphql"),
+            format!("type Own{at} {{ a: T0 }}"),
+        )
+    };
+    files.extend((0..1000).map(own));
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let root = written("different", &files);
+    let mut index = open("different", &root);
+    let path = |at: usize| root.join(format!("d{at}/s.graphql"));
+    let is_whole = |index: &Index, at: usize| {
+        let schema = index.schema(&path(at));
+        assert_eq!(schema.is_closed(), schema.ty("T0").is_some(), "{at}");
+        assert_eq!(schema.has_all_fragments(), schema.is_closed(), "{at}");
+        assert_eq!(
+            index.role(&path(at)) == Role::Schema,
+            schema.is_closed(),
+            "{at}"
+        );
+        schema.is_closed()
+    };
+    let whole = (0..1000).filter(|at| is_whole(&index, *at)).count();
+    // 普通の大きさでは当たらない。
+    assert!((100..500).contains(&whole), "{whole}");
+    // 入らなかったものの中の使用箇所は、分からないことを知らせる。
+    let first = root.join("s.graphql");
+    let tree = Disk.tree(&first).unwrap();
+    let origin = Origin {
+        index: &index,
+        sources: &Disk,
+        path: &first,
+        tree: &tree,
+    };
+    let offset = u32::try_from(tree.source.find("T0 ").unwrap()).unwrap();
+    let occurrence = at(&tree, origin.schema(), offset).unwrap();
+    let found = find(&origin, occurrence, &AtomicBool::new(false)).unwrap();
+    assert_eq!(found.unreadable.len(), 1000 - whole);
+    // 編集を続けても、増えない。
+    for text in ["type Query { a: Int b: Int }", "type Query { a: Int }"] {
+        let extended = schema_of(text, 20_000);
+        within("edit", || index.set(&root.join("s.graphql"), extended));
+        let whole = (0..1000).filter(|at| is_whole(&index, *at)).count();
+        assert!((100..500).contains(&whole), "{whole}");
+    }
+    // 小さくなれば、すべてが入る。
+    index.set(
+        &root.join("s.graphql"),
+        schema_of("type Query { a: Int }", 1),
+    );
+    assert!((0..1000).all(|at| is_whole(&index, at)));
+}
+
+fn schema_of(query: &str, count: usize) -> FileSummary {
+    summarize(&parse(&format!(
+        "{query}\n{}",
+        many("type T# { a: Int }\n", count)
+    )))
+}
+
+/// プロジェクトとファイルの数を、掛け合わせない。
+#[test]
+fn many_projects_and_files_are_arranged_quickly() {
+    let projects = many(
+        "  p#:\n    schema: s.graphql\n    documents: ['z#/*.graphql']\n",
+        1000,
+    );
+    let config = format!("projects:\n{projects}");
+    let mut files: Vec<_> = (0..20)
+        .map(|at| (format!("c{at:02}/.graphqlrc"), config.clone()))
+        .collect();
+    files.extend((0..20).map(|at| {
+        (
+            format!("c{at:02}/s.graphql"),
+            format!("type T{at} {{ a: Int }}"),
+        )
+    }));
+    files.extend((0..2000).map(|at| (format!("f/q{at}.graphql"), "{ a }".to_owned())));
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let root = written("projects", &files);
+    let mut index = open("projects", &root);
+    // 初めの設定は使い、入らないものは、ないのでなく、揃っていないものとする。
+    assert!(index.schema(&root.join("c00/s.graphql")).is_closed());
+    let last = index.schema(&root.join("c19/s.graphql"));
+    assert!(!last.is_closed() && !last.has_all_fragments());
+    // ほかの設定が減れば、使える。
+    let removed = (0..16).map(|at| root.join(format!("c{at:02}/.graphqlrc")));
+    let removed: HashSet<PathBuf> = removed.collect();
+    removed
+        .iter()
+        .for_each(|path| fs::remove_file(path).unwrap());
+    let reloaded = reload(&index, &removed);
+    index.set_configs(reloaded.configs.unwrap(), reloaded.files);
+    assert!(index.schema(&root.join("c19/s.graphql")).is_closed());
+}
+
+/// どのファイルにも、すべてのパターンが当たる。
+#[test]
+fn patterns_that_name_every_file_are_matched_quickly() {
+    let projects = many("  p#:\n    schema: ['**/*.graphql', '**/*x#*']\n", 1000);
+    let config = format!("projects:\n{projects}");
+    let mut files = vec![(".graphqlrc".to_owned(), config)];
+    files.extend((0..3000).map(|at| {
+        (
+            format!("f/q{at}.graphql"),
+            format!("type T{at} {{ a: Int }}"),
+        )
+    }));
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let root = written("every", &files);
+    let index = open("every", &root);
+    assert!(
+        index
+            .schema(&root.join("f/q0.graphql"))
+            .ty("T2999")
+            .is_some()
+    );
+}
+
+/// どの所からも、途中まで当たる。
+#[test]
+fn patterns_that_almost_match_are_given_up_quickly() {
+    let glob = format!("    - '*{}#*'\n", "a".repeat(120));
+    let config = format!("schema:\n{}", many(&glob, 1000));
+    let mut files = vec![(".graphqlrc".to_owned(), config)];
+    files.extend((0..300).map(|at| (format!("{}{at}.graphql", "a".repeat(230)), String::new())));
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    open("almost", &written("almost", &files));
+}
+
+#[test]
+fn many_types_of_one_interface_are_declared_quickly() {
+    let types = "type T# implements I { a: Int }\nextend type T# implements I { b: Int }\n";
+    let source = format!("interface I {{ a: Int }}\n{}", many(types, 40_000));
+    let summary = summarize(&parse(&source));
+    let files = vec![(path("s.graphql"), summary)];
+    let index = within("interface", || Index::new(Folders::new(["/p"]), files));
+    assert_eq!(
+        index.schema(&path("s.graphql")).implementers("I").len(),
+        40_000
+    );
+}
+
+/// 近くのスキーマを探すのも、プロジェクトとファイルの数を掛け合わせない。
+#[test]
+fn nearby_schemas_are_found_quickly() {
+    let projects = many("  p#:\n    schema: http://localhost/#\n", 1000);
+    let config = format!("projects:\n{projects}");
+    let mut files = vec![(".graphqlrc".to_owned(), config)];
+    files.extend((0..3000).map(|at| {
+        (
+            format!("f/q{at}.graphql"),
+            format!("type T{at} {{ a: Int }}"),
+        )
+    }));
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let root = written("nearby", &files);
+    let mut index = open("nearby", &root);
+    let path = root.join("f/q0.graphql");
+    assert!(index.schema(&path).ty("T2999").is_some());
+    within("edit", || {
+        index.set(&path, summarize(&parse("type New { a: Int }")))
+    });
+    assert!(index.schema(&path).ty("New").is_some());
+}
+
+/// 始まりがどれも同じディレクトリへのリンクなら、1 度だけ見る。どの名前で指したものも読む。
+#[cfg(unix)]
+#[test]
+fn links_to_one_directory_are_walked_once() {
+    use std::os::unix::fs::symlink;
+
+    let globs = many("- node_modules/l#/**/*.graphql\n", 1000);
+    let config = format!("schema:\n{globs}");
+    let root = written(
+        "links",
+        &[("repo/.graphqlrc", &config), ("repo/q.graphql", "{ a }")],
+    );
+    let shared = root.join("shared");
+    for at in 0..300 {
+        fs::create_dir_all(shared.join(format!("{at}/a/b"))).unwrap();
+    }
+    fs::write(shared.join("7/s.graphql"), "type Query { a: Int }").unwrap();
+    fs::create_dir_all(root.join("repo/node_modules")).unwrap();
+    for at in 0..1000 {
+        symlink(&shared, root.join(format!("repo/node_modules/l{at}"))).unwrap();
+    }
+    let repo = root.join("repo");
+    let index = open("links", &repo);
+    for at in [0, 999] {
+        assert!(
+            index
+                .file(&repo.join(format!("node_modules/l{at}/7/s.graphql")))
+                .is_some()
+        );
+    }
+    assert!(index.schema(&repo.join("q.graphql")).is_closed());
 }
