@@ -239,7 +239,7 @@ impl Patterns {
 
     fn schema(directory: &Path, nodes: &[Option<&Node>]) -> Self {
         let mut patterns = Self::files(directory, nodes);
-        // スキーマは、TypeScript などのコードにも書ける。当たりうるなら、読めない宣言があるかもしれない。
+        // TypeScript などでは、埋め込んだものは読めるが、プログラムで組み立てたものは分からない。
         let is_known = |name: &str| ["graphql", "graphqls", "gql", "json"].contains(&name);
         let files = patterns.files.iter().map(|path| path.extension());
         let files = files.map(|name| name.map(|name| name.to_string_lossy()));

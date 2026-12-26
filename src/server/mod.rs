@@ -56,7 +56,7 @@ use serde_json::{Value, json};
 use crate::config;
 use crate::index::{Index, Watched};
 use crate::locale::{Locale, localized};
-use crate::project::{Reloaded, indexed, load, reload};
+use crate::project::{Reloaded, indexed, is_ignored, load, reload};
 use crate::syntax::{Language, Tree};
 use query::{Answer, Asked, Client, Document, Query, Snapshot, error};
 
@@ -71,6 +71,9 @@ const REFRESHED: [(&str, &str); 2] = [
     ("diagnostics", WorkspaceDiagnosticRefresh::METHOD),
     ("semanticTokens", SemanticTokensRefresh::METHOD),
 ];
+
+/// GraphQL を埋め込めるファイルの拡張子。
+const CODE: &str = "ts,tsx,mts,cts,js,jsx,mjs,cjs,vue,svelte";
 
 /// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
 const INDEXING: &str = "gql-taso-lsp/indexing";
@@ -393,14 +396,15 @@ impl Server {
                 self.shut_down = true;
                 Ok(Asked::Known(Value::Null))
             }
-            _ => query::read(method, request.params, &self.snapshot).unwrap_or_else(|| {
-                let message = localized!(
-                    self.client.locale,
-                    "Unsupported request: {method}",
-                    "扱わない要求: {method}"
-                );
-                Err(error(ErrorCode::MethodNotFound, &message))
-            }),
+            _ => query::read(method, request.params, &self.snapshot, self.client.encoding)
+                .unwrap_or_else(|| {
+                    let message = localized!(
+                        self.client.locale,
+                        "Unsupported request: {method}",
+                        "扱わない要求: {method}"
+                    );
+                    Err(error(ErrorCode::MethodNotFound, &message))
+                }),
         };
         match asked {
             Ok(Asked::Query(query)) => self.start(id, query),
@@ -558,11 +562,13 @@ impl Server {
             }
             DidChangeWatchedFiles::METHOD => {
                 let changes = params::<DidChangeWatchedFiles>(sent)?.changes;
-                self.reload(
-                    changes
-                        .iter()
-                        .filter_map(|change| uri::to_path(&change.uri)),
-                );
+                let paths = changes
+                    .iter()
+                    .filter_map(|change| uri::to_path(&change.uri));
+                let index = self.snapshot.index.clone();
+                // 読んでいる途中なら、設定も変わるかもしれないので、まだ決められない。
+                let is_settled = self.reading.is_none();
+                self.reload(paths.filter(|path| !(is_settled && is_ignored(index.layout(), path))));
             }
             DidChangeWorkspaceFolders::METHOD => {
                 let event = params::<DidChangeWorkspaceFolders>(sent)?.event;
@@ -588,6 +594,7 @@ impl Server {
             return;
         };
         let before = self.snapshot.documents.get(&path);
+        let had_graphql = before.is_none_or(|document| document.tree.has_graphql());
         let before = before.map(|document| &*document.tree.source);
         let Some(text) = edit(before) else {
             return;
@@ -602,14 +609,22 @@ impl Server {
         let Some(tree) = parse(&path, text) else {
             return;
         };
-        Arc::make_mut(&mut self.snapshot.index).apply([(path.clone(), indexed(&tree))]);
+        let summary = indexed(&tree);
+        let has_graphql = had_graphql || summary.is_some();
+        // 答えを作っている間は、書き換えるときに索引が複製される。GraphQL のないファイルでは触れない。
+        if summary.is_some() || self.snapshot.index.file(&path).is_some() {
+            Arc::make_mut(&mut self.snapshot.index).apply([(path.clone(), summary)]);
+        }
         let document = Document {
             uri: uri.clone(),
             version,
             tree: Arc::new(tree),
         };
         Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);
-        self.content_changed(&path);
+        // TypeScript だけの編集で、ほかの答えを作り直さない。
+        if has_graphql {
+            self.content_changed(&path);
+        }
     }
 
     /// 開いているファイルの内容が変わった。前の内容の位置を尋ねた要求には、もう答えられない。
@@ -691,6 +706,7 @@ impl Server {
             WATCHING.into(),
             vec![
                 watcher("**/*.{graphql,graphqls,gql}", None),
+                watcher(&format!("**/*.{{{CODE}}}"), None),
                 watcher(config::GLOB, None),
                 watcher(
                     "**/{schema,introspection,*.schema,*.introspection}.json",
@@ -731,7 +747,7 @@ impl Server {
             Some(FileSystemWatcher {
                 glob_pattern: GlobPattern::Relative(RelativePattern {
                     base_uri: OneOf::Right(uri::from_path(&watched.directory)?),
-                    pattern: format!("{glob}*.{{graphql,graphqls,gql,json}}"),
+                    pattern: format!("{glob}*.{{graphql,graphqls,gql,json,{CODE}}}"),
                 }),
                 kind: None,
             })

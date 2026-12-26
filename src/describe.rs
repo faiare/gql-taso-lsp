@@ -9,7 +9,7 @@ use foldhash::HashMap;
 use crate::index::{FieldSummary, InputSummary, is_introspection};
 use crate::sources::Sources;
 use crate::syntax::ast::StringValue;
-use crate::syntax::strings;
+use crate::syntax::{Language, strings};
 use crate::text::TextRange;
 
 /// 要約は、説明と既定の値の範囲だけを持つ。それをソースから読む。同じファイルは、1 度だけ読む。
@@ -47,7 +47,13 @@ impl<'a> Describer<'a> {
     /// `path` の `range` に書かれた説明。書かれていないか、空なら `None`。
     #[must_use]
     pub fn description(&self, path: &Arc<Path>, range: Option<TextRange>) -> Option<String> {
-        let value = string(&self.text(path, range?));
+        let quoted = self.text(path, range?);
+        let value = match Language::of(path) {
+            Some(Language::Embedded(_)) => {
+                strings::embedded_value(&quoted, quoted.starts_with("\"\"\""))
+            }
+            _ => string(&quoted),
+        };
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
     }

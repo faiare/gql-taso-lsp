@@ -350,3 +350,52 @@ fn files_named_by_the_config_are_watched() {
     ready(&mut client, &query);
     assert_eq!(client.others.len(), 1);
 }
+
+/// 埋め込んだクエリも、設定の指すスキーマで答える。設定が指すものは、`node_modules` の中でも追う。
+#[test]
+fn embedded_documents_follow_the_config() {
+    let source = "const me = gql`{ me { id } }`;\n";
+    let schema = "type Query { me: User }\ntype User { id: ID }\n";
+    let root = project(
+        "config_embedded",
+        &[
+            ("other.graphql", ADMIN),
+            (
+                "app/.graphqlrc.yml",
+                "schema: src/**/*.ts\ndocuments: src/**/*.tsx",
+            ),
+            (
+                "app/src/schema.ts",
+                &format!("export const typeDefs = gql`\n{schema}`;\n"),
+            ),
+            ("app/src/Me.tsx", source),
+        ],
+    );
+    let query = root.join("app/src/Me.tsx");
+    let mut client = Client::open(&root, &json!({}));
+    let field = source.find("me {").unwrap();
+    let found = [("schema.ts".to_owned(), 1)];
+    assert_eq!(client.defined(&query, (0, field)), found);
+    client.did_open_as("typescriptreact", &query, source);
+    assert_eq!(client.defined(&query, (0, field)), found);
+
+    let named = root.join("app/node_modules/api/schema.graphql");
+    write_file(&named, schema);
+    let config = root.join("app/.graphqlrc.yml");
+    write_file(
+        &config,
+        "schema: node_modules/api/schema.graphql\ndocuments: src/**/*.tsx",
+    );
+    client.file_changed(&config, 2);
+    assert_eq!(
+        client.defined(&query, (0, field)),
+        [("schema.graphql".to_owned(), 0)]
+    );
+    write_file(&named, &format!("\n{schema}"));
+    client.file_changed(&named, 2);
+    assert_eq!(
+        client.defined(&query, (0, field)),
+        [("schema.graphql".to_owned(), 1)]
+    );
+    client.finish();
+}

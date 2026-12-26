@@ -10,7 +10,6 @@ use crate::locale::{Locale, localized};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol};
 use crate::syntax::Tree;
 use crate::syntax::ast::{Definition, Operation, StringValue, TypeKind, VariableDefinition};
-use crate::syntax::strings;
 use crate::text::TextRange;
 use crate::variables;
 
@@ -155,7 +154,7 @@ impl Found<'_> {
         if self.description.is_none()
             && let Some(string) = description
         {
-            let value = strings::value(&tree.source, string);
+            let value = tree.string(string);
             let value = value.trim();
             self.description = (!value.is_empty()).then(|| value.to_owned());
         }

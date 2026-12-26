@@ -328,7 +328,9 @@ impl Layout {
         watched
     }
 
-    /// 索引に入れるファイルか。
+    /// 索引に入れるファイルか。TypeScript などは、GraphQL があるときだけ入れるが、それは読むまで分からない。
+    ///
+    /// 設定が指していれば、ビルドの結果を置くディレクトリなどの中のものも入れる。
     ///
     /// introspection の JSON は、設定がスキーマとして指すか、決まった名前のものだけ。後のものは、中を見るまで
     /// 分からない。設定の近くにあっても、設定が手元のスキーマを指していなければ使う。
@@ -339,7 +341,7 @@ impl Layout {
         }
         let is_document = |project: &Arc<Project>| project.documents.names(path);
         Language::of(path).is_some()
-            && (self.folders.shows(path)
+            && (self.folders.collects(path)
                 || self.is_schema(path)
                 || self.projects.iter().any(is_document))
     }

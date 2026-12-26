@@ -28,8 +28,16 @@ pub fn from_path(path: &Path) -> Option<Uri> {
     uri.parse().ok()
 }
 
-/// `file:` でない文書の名前の終わり。
-const GRAPHQL: &str = "\0.graphql";
+/// `languageId` と、その言語で開いた `file:` でない文書の名前の終わり。
+const LANGUAGES: [(&str, &str); 7] = [
+    ("graphql", "\0.graphql"),
+    ("typescript", "\0.ts"),
+    ("typescriptreact", "\0.tsx"),
+    ("javascript", "\0.js"),
+    ("javascriptreact", "\0.jsx"),
+    ("vue", "\0.vue"),
+    ("svelte", "\0.svelte"),
+];
 
 /// `language` の文書として開いたものの名前。扱わないものは `None`。
 ///
@@ -38,10 +46,9 @@ pub fn opened(uri: &Uri, language: &str) -> Option<PathBuf> {
     if is_file(uri) {
         return to_path(uri);
     }
-    match language {
-        "graphql" => Some(named(uri, GRAPHQL)),
-        _ => None,
-    }
+    let mut languages = LANGUAGES.iter();
+    let (_, end) = languages.find(|(known, _)| *known == language)?;
+    Some(named(uri, end))
 }
 
 /// `uri` の指す文書の名前。`file:` でないものは、開いている（`is_open`）ときだけ。
@@ -49,8 +56,8 @@ pub fn name(uri: &Uri, is_open: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     if is_file(uri) {
         return to_path(uri);
     }
-    let name = named(uri, GRAPHQL);
-    is_open(&name).then_some(name)
+    let mut names = LANGUAGES.iter().map(|(_, end)| named(uri, end));
+    names.find(|name| is_open(name))
 }
 
 fn is_file(uri: &Uri) -> bool {
@@ -65,7 +72,13 @@ fn named(uri: &Uri, end: &str) -> PathBuf {
 
 /// 利用者に見せる文の中の名前を、もとの URI に戻したもの。
 pub fn readable(text: &str) -> String {
-    let text = text.replace(GRAPHQL, "");
+    let ends = LANGUAGES.iter().map(|(_, end)| end);
+    // `\0.ts` は `\0.tsx` の一部。長い方を先に除く。
+    let mut ends: Vec<_> = ends.collect();
+    ends.sort_by_key(|end| std::cmp::Reverse(end.len()));
+    let text = ends
+        .into_iter()
+        .fold(text.to_owned(), |text, end| text.replace(end, ""));
     text.replace('\0', "/")
 }
 
@@ -116,14 +129,17 @@ mod tests {
             "git:/p/a.graphql?ref=~#1",
         ] {
             let uri = parsed(uri);
-            let name = opened(&uri, "graphql").unwrap();
-            assert!(name.is_relative() && name.iter().count() == 1, "{name:?}");
-            assert!(std::fs::read(&name).is_err());
-            assert_eq!(Language::of(&name), Some(Language::GraphQl));
-            assert_eq!(super::name(&uri, |open| open == name).as_ref(), Some(&name));
-            let shown = readable(&format!("{} を読めない", name.display()));
-            assert_eq!(shown, format!("{} を読めない", uri.as_str()));
-            names.push(name);
+            for (language, _) in LANGUAGES {
+                let name = opened(&uri, language).unwrap();
+                assert!(name.is_relative() && name.iter().count() == 1, "{name:?}");
+                assert!(std::fs::read(&name).is_err());
+                let is_graphql = Language::of(&name).unwrap() == Language::GraphQl;
+                assert_eq!(is_graphql, language == "graphql");
+                assert_eq!(super::name(&uri, |open| open == name).as_ref(), Some(&name));
+                let shown = readable(&format!("{} を読めない", name.display()));
+                assert_eq!(shown, format!("{} を読めない", uri.as_str()));
+                names.push(name);
+            }
             assert_eq!(opened(&uri, "plaintext"), None);
             assert_eq!(super::name(&uri, |_| false), None);
         }

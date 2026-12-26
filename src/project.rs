@@ -1,6 +1,8 @@
 //! 作業フォルダーのファイルと設定を集めて、索引を作る。
 //!
 //! `.gitignore` には従わない。Lighthouse などの書き出すスキーマは、入れるよう勧められている。
+//!
+//! TypeScript などは、GraphQL を埋め込んだものだけを索引に入れる。
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -28,27 +30,54 @@ const MAX_SIZE: u64 = 16 * 1024 * 1024;
 /// `../**/*.graphql` が、ホームディレクトリなどを指すこともある。
 const MAX_OUTSIDE: usize = 20_000;
 
-/// 索引に入れる、GraphQL のファイルか。
+/// `path` の変更が、索引に関わらないか。
+///
+/// ビルドや依存の更新は、一度に多くのファイルを変える。設定が指すものは、どこにあっても関わる。
+#[must_use]
+pub fn is_ignored(layout: &Layout, path: &Path) -> bool {
+    let folders = layout.folders();
+    let Some((_, inner)) = folders.split(path) else {
+        return false;
+    };
+    // 設定の名前は、`.` で始まることがある。
+    let is_skipped = !folders.shows(path)
+        || inner.file_name().is_some_and(is_skipped) && !config::is_config(path);
+    let is_code = matches!(Language::of(path), Some(Language::Embedded(_)));
+    if !is_skipped && !(is_code && !folders.collects(path)) {
+        return false;
+    }
+    let bases = layout.outside().map(|pattern| pattern.base());
+    let mut named = layout.named_files().chain(bases);
+    // 作業フォルダーそのものが、見ないディレクトリの中にあることもある。
+    !folders.iter().any(|folder| folder.starts_with(path))
+        && !named.any(|named| named.starts_with(path) || path.starts_with(named))
+        && !layout.wants(path)
+}
+
+/// 扱うファイルか。開けば、どこにあっても答える。
 #[must_use]
 pub fn is_source(path: &Path) -> bool {
     Language::of(path).is_some()
 }
 
-/// `folders` の下の、GraphQL のファイルすべて。順に並べ、重なる所のものは 1 度だけ入れる。
+/// `folders` の下の、索引に入れるファイルすべて。設定は見ない。順に並べ、重なる所のものは 1 度だけ入れる。
 #[must_use]
 pub fn source_files_in(folders: &Folders) -> Vec<PathBuf> {
-    find_in(folders).sources
+    let files = find_in(folders).sources.into_iter();
+    files.filter(|path| folders.collects(path)).collect()
 }
 
-/// `path` の指すファイルのうち、`folders` の下の、GraphQL のもの。ディレクトリなら、その下のすべて。
+/// `path` の指すファイルのうち、`folders` の下の、索引に入れるもの。ディレクトリなら、その下のすべて。
 #[must_use]
 pub fn source_files_under(folders: &Folders, path: &Path) -> Vec<PathBuf> {
-    find_under(folders, path).sources
+    let files = find_under(folders, path).sources.into_iter();
+    files.filter(|path| folders.collects(path)).collect()
 }
 
 /// 見つけたファイル。それぞれ、パスの順。
 #[derive(Default)]
 struct Found {
+    /// GraphQL を書けるもの。ビルドの結果も含む。
     sources: Vec<PathBuf>,
     /// 設定のほかの JSON。introspection かどうかは、まだ分からない。
     json: Vec<PathBuf>,
@@ -58,10 +87,13 @@ struct Found {
 
 impl Found {
     fn add(&mut self, path: PathBuf) {
+        // `codegen.ts` は、GraphQL を埋め込めるファイルでもある。
+        if config::is_config(&path) {
+            self.configs.push(path.clone());
+        }
         if is_source(&path) {
             self.sources.push(path);
         } else if config::is_config(&path) {
-            self.configs.push(path);
         } else if is_introspection(&path) {
             self.json.push(path);
         }
@@ -194,17 +226,18 @@ pub fn read_tree(path: &Path) -> Option<Tree> {
     catch_unwind(AssertUnwindSafe(|| Tree::parse(source, language))).ok()
 }
 
-/// 索引に入れる要約。入れるもののないファイルなら `None`。
+/// 索引に入れる要約。GraphQL のない TypeScript などなら `None`。
 ///
 /// 開いている文書も、ディスクのファイルも、これで決める。
 #[must_use]
 pub fn indexed(tree: &Tree) -> Option<FileSummary> {
-    Some(summarize(tree))
+    tree.has_graphql().then(|| summarize(tree))
 }
 
 /// ファイルを並列に読んで、宣言を集める。
 ///
-/// 読めないファイルと、大きすぎるファイルは、中身の分からない（`is_broken`）ものとして入れる。もうないものは除く。
+/// 読めないファイルと、大きすぎるファイルは、中身の分からない（`is_broken`）ものとして入れる。もうないものと、
+/// GraphQL のないものは除く。読めない TypeScript なども、GraphQL があるとは限らないので除く。
 /// `done` は、1 つ終わるごとに呼ぶ。
 pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
     let read = files.into_par_iter().map(|path| {
@@ -221,10 +254,14 @@ pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(Path
         done();
         let summary = match summary {
             Some(summary) => summary?,
-            None if path.exists() => FileSummary {
-                is_broken: true,
-                ..FileSummary::default()
-            },
+            None if !matches!(Language::of(&path), Some(Language::Embedded(_)))
+                && path.exists() =>
+            {
+                FileSummary {
+                    is_broken: true,
+                    ..FileSummary::default()
+                }
+            }
             None => return None,
         };
         Some((path, summary))
@@ -272,8 +309,8 @@ fn report(layout: &Layout) {
 
 /// `layout` の索引に入れるファイルすべて。`found` は、作業フォルダーの中で見つけたもの。
 fn wanted(layout: &Layout, found: Found) -> Vec<PathBuf> {
-    let mut files = found.sources;
-    files.extend(found.json.into_iter().filter(|path| layout.wants(path)));
+    let found = found.sources.into_iter().chain(found.json);
+    let mut files: Vec<PathBuf> = found.filter(|path| layout.wants(path)).collect();
     files.extend(named(layout, |_| true));
     files.sort_unstable();
     files.dedup();
@@ -346,8 +383,8 @@ pub fn reload(index: &Index, paths: &HashSet<PathBuf>) -> Reloaded {
     configs.extend(read_configs(take(&mut found.configs)));
     configs.sort_by(|a, b| a.path.cmp(&b.path));
     if configs == layout.configs() {
-        let files = found.json.into_iter().filter(|path| layout.wants(path));
-        let mut files: Vec<PathBuf> = found.sources.into_iter().chain(files).collect();
+        let found = found.sources.into_iter().chain(found.json);
+        let mut files: Vec<PathBuf> = found.filter(|path| layout.wants(path)).collect();
         let is_relevant =
             |base: &Path| is_changed(base) || paths.iter().any(|path| path.starts_with(base));
         let named = named(layout, is_relevant).into_iter();

@@ -9,9 +9,6 @@ use std::borrow::Cow;
 use super::Options;
 use super::width::width;
 
-/// 1 行に収める幅。
-const LIMIT: usize = 80;
-
 #[derive(Debug)]
 pub enum Doc<'a> {
     Text(Cow<'a, str>),
@@ -141,8 +138,8 @@ impl Output {
     }
 }
 
-/// `doc` を文字列にする。改行は `\n`。
-pub fn print(doc: &Doc, options: Options) -> String {
+/// `doc` を、幅 `limit` に収めた文字列にする。改行は `\n`。
+pub fn print(doc: &Doc, options: Options, limit: usize) -> String {
     let mut output = Output {
         text: String::new(),
         column: 0,
@@ -162,7 +159,7 @@ pub fn print(doc: &Doc, options: Options) -> String {
             Doc::Indent(seq) => push(&mut commands, indent + 1, is_broken, seq),
             Doc::Group(seq) => {
                 let is_flat = !seq.is_broken
-                    && (!is_broken || fits(seq, &commands, LIMIT.checked_sub(output.column)));
+                    && (!is_broken || fits(seq, &commands, limit.checked_sub(output.column)));
                 push(&mut commands, indent, !is_flat, seq);
             }
             Doc::IfBroken { broken, .. } if is_broken => {

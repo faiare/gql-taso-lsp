@@ -480,3 +480,48 @@ fn the_server_answers_from_introspection_results() {
     }
     client.finish();
 }
+
+/// 埋め込んだクエリも、宣言を共通に使うプロジェクトにまたがって変える。
+#[test]
+fn embedded_documents_are_renamed_across_projects() {
+    let config = "schema: [s.graphql, ../common.ts]\ndocuments: '*.tsx'";
+    let opened = Opened::new(project(
+        "projects_embedded",
+        &[
+            (
+                "common.ts",
+                "const typeDefs = gql`\n  interface Node { id: ID }\n`;\n",
+            ),
+            ("a/.graphqlrc", config),
+            (
+                "a/s.graphql",
+                "type Query { me: User }\ntype User implements Node { id: ID a: Int }\n",
+            ),
+            ("a/q.tsx", "const id = 1;\ngql`{ me { id a } }`;\n"),
+            ("b/.graphqlrc", config),
+            (
+                "b/s.graphql",
+                "type Query { me: User }\ntype User implements Node { id: ID b: Int }\n",
+            ),
+            ("b/q.tsx", "gql`{ me { id b } }`;\n"),
+        ],
+    ));
+    let expected = [
+        "a/q.tsx:2",
+        "a/s.graphql:2",
+        "b/q.tsx:1",
+        "b/s.graphql:2",
+        "common.ts:2",
+    ];
+    for (path, needle) in [
+        ("a/q.tsx", "id a"),
+        ("common.ts", "id:"),
+        ("b/s.graphql", "id:"),
+    ] {
+        let renamed = opened.rename(path, needle, "key").unwrap();
+        assert_eq!(opened.shown(&renamed.edits), expected);
+        assert!(renamed.maybe.is_empty() && renamed.shared.is_empty());
+    }
+    let renamed = opened.rename("a/q.tsx", "me ", "viewer").unwrap();
+    assert_eq!(opened.shown(&renamed.edits), ["a/q.tsx:2", "a/s.graphql:1"]);
+}

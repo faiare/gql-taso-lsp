@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gql_taso_lsp::folders::Folders;
 use gql_taso_lsp::index::{Index, Role, summarize};
-use gql_taso_lsp::project::{load, reload};
+use gql_taso_lsp::project::{is_ignored, load, reload};
 
 mod support;
 use support::{fixture, parse};
@@ -615,4 +615,180 @@ fn nearby_schemas_of_other_projects_are_not_used() {
         let query = root.join(path).join("src/q.graphql");
         assert_eq!(fields(&index, &query, "User"), expected);
     }
+}
+
+fn indexed(index: &Index, root: &Path) -> Vec<String> {
+    let names = index
+        .files()
+        .map(|(path, _)| path.strip_prefix(root).unwrap_or(path));
+    names
+        .map(|name| name.to_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `documents` の指すコードの中のクエリは、そのプロジェクトのスキーマで読む。
+#[test]
+fn embedded_documents_belong_to_their_project() {
+    let documents = |schema: &str| format!("schema: {schema}\ndocuments: 'src/**/*.{{ts,tsx}}'");
+    let (shop, admin) = (documents("shop.graphql"), documents("admin.graphql"));
+    let root = root(
+        "embedded_documents",
+        &[
+            ("apps/shop/.graphqlrc.yml", &shop),
+            ("apps/shop/shop.graphql", "type Query { cart: Int }"),
+            (
+                "apps/shop/src/Cart.tsx",
+                "const q = gql`query Cart { cart }`;",
+            ),
+            ("apps/shop/src/plain.ts", "export const gql = 1;"),
+            ("apps/shop/src/util.tsx", "export const a = <p>a</p>;"),
+            ("apps/admin/codegen.yml", &admin),
+            ("apps/admin/admin.graphql", "type Query { users: Int }"),
+            (
+                "apps/admin/src/Users.tsx",
+                "const q = gql(`query Users { users }`);",
+            ),
+            // 見る決まりの外でも、設定が指していれば読む。
+            ("apps/admin/src/build/Page.tsx", "gql`query Page { users }`"),
+            ("apps/admin/build/out.js", "gql`query Out { users }`"),
+        ],
+    );
+    let mut index = open(&root);
+    assert_eq!(
+        indexed(&index, &root),
+        [
+            "apps/admin/admin.graphql",
+            "apps/admin/src/Users.tsx",
+            "apps/admin/src/build/Page.tsx",
+            "apps/shop/shop.graphql",
+            "apps/shop/src/Cart.tsx",
+        ]
+    );
+    let (cart, users) = (
+        root.join("apps/shop/src/Cart.tsx"),
+        root.join("apps/admin/src/Users.tsx"),
+    );
+    for (path, field, operations) in [(&cart, "cart", 1), (&users, "users", 2)] {
+        assert_eq!(fields(&index, path, "Query"), [field]);
+        assert_eq!(index.role(path), Role::Document);
+        let schema = index.schema(path);
+        assert!(schema.is_configured() && schema.is_closed());
+        assert_eq!(schema.operations().len(), operations);
+    }
+    // GraphQL が書かれれば入り、消えれば除く。
+    let plain = root.join("apps/shop/src/plain.ts");
+    write(&plain, "gql`query Plain { cart }`");
+    assert!(update(&mut index, std::slice::from_ref(&plain)));
+    assert_eq!(index.schema(&cart).operations().len(), 2);
+    write(&plain, "gql");
+    assert!(update(&mut index, std::slice::from_ref(&plain)));
+    assert!(index.file(&plain).is_none());
+}
+
+/// コードの中のスキーマ。プログラムで足した宣言は分からないので、揃っているとはみなさない。
+#[test]
+fn schemas_can_be_written_in_code() {
+    let root = root(
+        "embedded_schema",
+        &[
+            (
+                ".graphqlrc",
+                "schema: 'src/**/*.ts'\ndocuments: 'web/**/*.tsx'",
+            ),
+            (
+                "src/user.ts",
+                "export const typeDefs = gql`type Query { me: User } type User { id: ID }`;",
+            ),
+            (
+                "src/post.ts",
+                "export const typeDefs = /* GraphQL */ `extend type User { posts: Int }`;",
+            ),
+            ("src/resolvers.ts", "export const resolvers = {};"),
+            ("web/me.tsx", "gql`{ me { id posts } }`"),
+            // クエリの側のコードに書いた型は、スキーマに入らない。
+            ("web/mock.tsx", "gql`type User { mock: Int }`"),
+        ],
+    );
+    let mut index = open(&root);
+    assert_eq!(
+        indexed(&index, &root),
+        ["src/post.ts", "src/user.ts", "web/me.tsx", "web/mock.tsx"]
+    );
+    let query = root.join("web/me.tsx");
+    assert_eq!(fields(&index, &query, "User"), ["posts", "id"]);
+    let schema = index.schema(&query);
+    assert!(schema.is_configured() && !schema.is_closed());
+    let post = root.join("src/post.ts");
+    assert_eq!(index.role(&post), Role::Schema);
+    write(&post, "export {};");
+    assert!(update(&mut index, std::slice::from_ref(&post)));
+    assert_eq!(fields(&index, &query, "User"), ["id"]);
+
+    // コードに GraphQL が 1 つもなければ、手元のスキーマを指していないのと同じ。
+    write(&root.join(".graphqlrc"), "schema: src/resolvers.ts");
+    write(&root.join("near.graphql"), "type User { near: Int }");
+    let index = open(&root);
+    assert!(fields(&index, &query, "User").contains(&"near".to_owned()));
+    assert!(!index.schema(&query).is_configured());
+}
+
+/// コードの設定は読まないが、中に書いた GraphQL は読む。
+#[test]
+fn configs_in_code_can_embed_documents() {
+    let root = root(
+        "embedded_config",
+        &[
+            ("schema.graphql", "type Query { a: Int }"),
+            (
+                "codegen.ts",
+                "export default { generates: {}, x: gql`query Inside { a }` };",
+            ),
+            ("huge.js", &format!("// gql\n{}", " ".repeat(17 << 20))),
+        ],
+    );
+    let index = open(&root);
+    assert_eq!(index.layout().configs().len(), 1);
+    // 大きすぎて読めないコードがあっても、宣言が欠けているとはみなさない。
+    assert_eq!(indexed(&index, &root), ["codegen.ts", "schema.graphql"]);
+    assert!(index.schema(&root.join("schema.graphql")).is_closed());
+}
+
+#[test]
+fn changes_of_unseen_files_are_ignored_unless_named() {
+    let root = root(
+        "ignored",
+        &[(
+            ".graphqlrc.yml",
+            "schema: [node_modules/api/schema.graphql, node_modules/lib/**/*.graphql]
+documents: gen/dist/*.js",
+        )],
+    );
+    let index = open(&root);
+    for (path, expected) in [
+        (".graphqlrc.yml", false),
+        ("a.ts", false),
+        ("dist", false),
+        ("dist/s.graphql", false),
+        ("dist/a.js", true),
+        ("a.min.js", true),
+        ("gen/dist/a.js", false),
+        (".git/index", true),
+        (".git", true),
+        ("node_modules", false),
+        ("node_modules/api", false),
+        ("node_modules/api/schema.graphql", false),
+        ("node_modules/lib/deep", false),
+        ("node_modules/other", true),
+        ("node_modules/other/a.graphql", true),
+        ("node_modules/other/.graphqlrc", true),
+    ] {
+        assert_eq!(
+            is_ignored(index.layout(), &root.join(path)),
+            expected,
+            "{path}"
+        );
+    }
+    let plain = Index::new(Folders::new([&root]), Vec::new());
+    assert!(is_ignored(plain.layout(), &root.join("node_modules")));
+    assert!(!is_ignored(plain.layout(), Path::new("/elsewhere/a.ts")));
 }

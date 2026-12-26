@@ -32,7 +32,7 @@ use crate::index::{BUILTIN, BUILTIN_SOURCE, Index};
 use crate::locale::Locale;
 use crate::project;
 use crate::sources::Sources;
-use crate::syntax::Tree;
+use crate::syntax::{Language, Tree};
 
 /// 開いているファイル。
 #[derive(Clone)]
@@ -77,6 +77,26 @@ impl Snapshot {
     pub fn path(&self, uri: &Uri) -> Option<PathBuf> {
         let path = uri::name(uri, |name| self.documents.contains_key(name))?;
         project::is_source(&path).then_some(path)
+    }
+
+    /// 開いている文書 `path` に、GraphQL があるか。開いていなければ、読むまで分からないので真。
+    fn has_graphql(&self, path: &Path) -> bool {
+        let document = self.documents.get(path);
+        document.is_none_or(|document| document.tree.has_graphql())
+    }
+
+    /// 開いている文書の、GraphQL の外の位置か。
+    fn is_outside(&self, uri: &Uri, position: Position, encoding: Encoding) -> bool {
+        let path = self.path(uri);
+        // `.graphql` は、全体が GraphQL。
+        let path = path.filter(|path| Language::of(path) != Some(Language::GraphQl));
+        let Some(document) = path.and_then(|path| self.documents.get(&path)) else {
+            return false;
+        };
+        let tree = &document.tree;
+        let offset = encoding.offset(&tree.source, position);
+        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        tree.section_at(offset).is_none()
     }
 
     /// 文書の、相手に伝える URI。開いていれば、相手の書いたままのもの。
@@ -204,18 +224,25 @@ pub fn read(
     method: &str,
     params: Value,
     snapshot: &Snapshot,
+    encoding: Encoding,
 ) -> Option<Result<Asked, ResponseError>> {
-    // 文書 `uri` について尋ねる。扱わない文書なら `unknown` と答える。
+    // 文書 `uri` について尋ねる。扱わない文書と、GraphQL のない TypeScript などなら `unknown` と答える。
+    // ほかの言語サーバーと一緒に使われるので、索引ができるまで待たせない。
     let about = |uri: &Uri, kind: Kind, unknown: Value| match snapshot.path(uri) {
-        Some(path) => Asked::Query(Query { kind, path }),
-        None => Asked::Known(unknown),
+        Some(path) if snapshot.has_graphql(&path) => Asked::Query(Query { kind, path }),
+        _ => Asked::Known(unknown),
+    };
+    // 位置を尋ねる要求は、必ずこれを通す。GraphQL の外では `null` と答える。
+    let placed = |uri: &Uri, position: Position, kind: Kind| {
+        if snapshot.is_outside(uri, position, encoding) {
+            Asked::Known(Value::Null)
+        } else {
+            about(uri, kind, Value::Null)
+        }
     };
     let at = |params: TextDocumentPositionParams, kind: fn(Position) -> Kind| {
-        about(
-            &params.text_document.uri,
-            kind(params.position),
-            Value::Null,
-        )
+        let position = params.position;
+        placed(&params.text_document.uri, position, kind(position))
     };
     Some(match method {
         GotoDefinition::METHOD => parsed::<GotoDefinition>(params)
@@ -226,8 +253,11 @@ pub fn read(
                 position: params.text_document_position.position,
                 after_space: typed.as_deref() == Some(" "),
             };
-            let uri = &params.text_document_position.text_document.uri;
-            about(uri, kind, Value::Null)
+            let TextDocumentPositionParams {
+                text_document,
+                position,
+            } = &params.text_document_position;
+            placed(&text_document.uri, *position, kind)
         }),
         // 相手の候補をそのまま返すので、読めるかだけを確かめる。
         ResolveCompletionItem::METHOD => {
@@ -251,7 +281,7 @@ pub fn read(
         References::METHOD => parsed::<References>(params).map(|params| {
             let place = params.text_document_position;
             let kind = Kind::References(place.position, params.context.include_declaration);
-            about(&place.text_document.uri, kind, Value::Null)
+            placed(&place.text_document.uri, place.position, kind)
         }),
         PrepareRenameRequest::METHOD => {
             parsed::<PrepareRenameRequest>(params).map(|params| at(params, Kind::PrepareRename))
@@ -259,7 +289,7 @@ pub fn read(
         Rename::METHOD => parsed::<Rename>(params).map(|params| {
             let place = params.text_document_position;
             let kind = Kind::Rename(place.position, params.new_name);
-            about(&place.text_document.uri, kind, Value::Null)
+            placed(&place.text_document.uri, place.position, kind)
         }),
         DocumentDiagnosticRequest::METHOD => {
             parsed::<DocumentDiagnosticRequest>(params).map(|params| {

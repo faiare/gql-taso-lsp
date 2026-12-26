@@ -4,8 +4,15 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::syntax::Language;
+
 /// 中を見ないディレクトリ。依存パッケージと、作り直せるもの。ほかに、`.` で始まるものも見ない。
 const SKIPPED: [&str; 3] = ["node_modules", "vendor", "target"];
+
+/// ビルドの結果を置くディレクトリ。中の `.js` は、束ねたものか、元のファイルの写し。
+///
+/// 元と同じ操作が重なるうえ、大きいので見ない。スキーマはここにだけ書き出すこともあるので、`.graphql` は見る。
+const OUTPUTS: [&str; 4] = ["build", "coverage", "dist", "out"];
 
 /// 設定で名指ししない限り、中を見ないディレクトリの名前か。
 #[must_use]
@@ -53,6 +60,25 @@ impl Folders {
             let mut above = inner.parent().into_iter().flatten();
             !above.any(is_skipped)
         })
+    }
+
+    /// `path` が、設定になくても索引に入れるファイルか。
+    #[must_use]
+    pub fn collects(&self, path: &Path) -> bool {
+        let is_shown = || self.shows(path);
+        match Language::of(path) {
+            Some(Language::GraphQl) => is_shown(),
+            Some(Language::Embedded(_)) => {
+                // `a.min.js` は、縮めた写し。
+                let stem = path.file_stem().map(Path::new);
+                let is_minified = stem.and_then(Path::extension) == Some(OsStr::new("min"));
+                let inner = self.split(path).and_then(|(_, inner)| inner.parent());
+                let mut above = inner.into_iter().flatten();
+                let is_output = above.any(|name| OUTPUTS.iter().any(|output| name == *output));
+                !is_minified && !is_output && is_shown()
+            }
+            None => false,
+        }
     }
 
     /// `removed` を除いて、`added` を加えたもの。
