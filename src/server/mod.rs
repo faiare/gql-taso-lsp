@@ -160,10 +160,7 @@ fn serve(
         return Ok(ExitCode::FAILURE);
     };
     let mut server = Server::new(&params, events, outgoing)?;
-    let result = serde_json::to_value(capabilities::initialize_result(
-        server.client,
-        server.has_folders,
-    ))?;
+    let result = capabilities::initialize_result(server.client, server.has_folders);
     server.respond(id, Ok(result));
     server.start_indexing();
     for event in incoming {

@@ -17,10 +17,8 @@ pub fn answer(snapshot: &Snapshot, path: &Path, asked: &[Position], client: Clie
     let Some(tree) = snapshot.tree(path) else {
         return Value::Null;
     };
-    let offsets = asked.iter().map(|position| {
-        let offset = client.encoding.offset(&tree.source, *position);
-        u32::try_from(offset).unwrap_or(u32::MAX)
-    });
+    let offsets = asked.iter();
+    let offsets = offsets.map(|position| client.encoding.at(&tree.source, *position));
     let found: Vec<_> = offsets.map(|offset| ranges(&tree, offset)).collect();
     if found.iter().all(Vec::is_empty) {
         return Value::Null;

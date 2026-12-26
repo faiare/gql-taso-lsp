@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use foldhash::HashMap;
 
-use crate::index::{FieldSummary, InputSummary, is_introspection};
+use crate::declarations::find;
+use crate::index::{FieldSummary, InputSummary, Schema, is_introspection};
+use crate::resolve::Symbol;
 use crate::sources::Sources;
 use crate::syntax::ast::StringValue;
 use crate::syntax::{Language, strings};
@@ -56,6 +58,13 @@ impl<'a> Describer<'a> {
         };
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// `symbol` の宣言の説明。重なった宣言では、説明のある初めの 1 つ。
+    #[must_use]
+    pub fn symbol(&self, symbol: Symbol, schema: &Schema) -> Option<String> {
+        let mut found = find(symbol, schema);
+        found.find_map(|(path, item)| self.description(path, item.description()))
     }
 
     /// `name: Type = default`。

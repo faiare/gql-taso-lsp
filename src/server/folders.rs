@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use lsp_types::{OneOf, WorkspaceFolder, WorkspaceFoldersServerCapabilities};
-use serde_json::Value;
+use lsp_types::WorkspaceFolder;
+use serde_json::{Value, json};
 
 use super::uri;
 use crate::folders::Folders;
@@ -29,17 +29,12 @@ pub fn paths(folders: &[WorkspaceFolder]) -> Vec<PathBuf> {
 }
 
 /// 足し引きを知らせてほしいこと。作業フォルダーを扱う相手（`is_supported`）だけに書く。
-pub fn capabilities(is_supported: bool) -> Option<WorkspaceFoldersServerCapabilities> {
-    is_supported.then_some(WorkspaceFoldersServerCapabilities {
-        supported: Some(true),
-        change_notifications: Some(OneOf::Left(true)),
-    })
+pub fn options() -> Value {
+    json!({ "supported": true, "changeNotifications": true })
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]

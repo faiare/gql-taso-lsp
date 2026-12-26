@@ -3,7 +3,7 @@
 //! 名前が何を指すかは [`crate::resolve`] が読む。ここでは、値や選択の全体を、それを受け取る宣言と組にする。
 
 use crate::index::{FieldSummary, Schema, TypeView};
-use crate::resolve::{certain_field_type, is_hidden, possible_roots};
+use crate::resolve::{certain_field_type, certain_root, is_hidden};
 use crate::syntax::Tree;
 use crate::syntax::ast::*;
 
@@ -131,10 +131,7 @@ impl<'a> Visitor<'a, '_> {
             self.directives(&variable.directives, DirectiveLocation::VariableDefinition);
         }
         self.directives(&node.directives, DirectiveLocation::of_operation(node.kind));
-        let root = match *possible_roots(self.schema, node.kind) {
-            [root] => Some(root),
-            _ => None,
-        };
+        let root = certain_root(self.schema, node.kind);
         self.selections(node.selection_set.as_ref(), root);
     }
 

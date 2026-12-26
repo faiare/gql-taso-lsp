@@ -62,6 +62,21 @@ impl<'a> Symbol<'a> {
             | Self::Variable { name, .. } => name,
         }
     }
+
+    /// 持ち主の型。引数では、フィールドの持ち主。
+    #[must_use]
+    pub fn owner(self) -> Option<&'a str> {
+        match self {
+            Self::Field { owner, .. }
+            | Self::InputField { owner, .. }
+            | Self::EnumValue { owner, .. }
+            | Self::Argument {
+                owner: ArgumentOwner::Field { owner, .. },
+                ..
+            } => owner,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -180,16 +195,11 @@ pub fn walk_certain<'a>(tree: &'a Tree, schema: &'a Schema, found: impl FnMut(Oc
 }
 
 /// `tree` に書かれたすべてのものを、書かれた順に `found` に渡す。
-pub fn visit<'a>(tree: &'a Tree, schema: &'a Schema, found: &mut impl Visitor<'a>) {
+pub fn visit<'a>(tree: &'a Tree, schema: &'a Schema, found: &mut dyn Visitor<'a>) {
     visit_as(Reading::First, tree, schema, found);
 }
 
-fn visit_as<'a>(
-    reading: Reading,
-    tree: &'a Tree,
-    schema: &'a Schema,
-    found: &mut impl Visitor<'a>,
-) {
+fn visit_as<'a>(reading: Reading, tree: &'a Tree, schema: &'a Schema, found: &mut dyn Visitor<'a>) {
     let mut walker = Walker {
         reading,
         tree,
@@ -220,7 +230,16 @@ pub fn agreed<'a>(types: impl IntoIterator<Item = Option<&'a TypeRef>>) -> Optio
     types.all(|other| other == Some(first)).then_some(first)
 }
 
-/// 操作のルートの型になりうるものの名前。1 つなら確か。
+/// 操作のルートの型。1 つに決まらなければ `None`。
+#[must_use]
+pub fn certain_root(schema: &Schema, kind: OperationKind) -> Option<&str> {
+    match *possible_roots(schema, kind) {
+        [root] => Some(root),
+        _ => None,
+    }
+}
+
+/// 操作のルートの型になりうるものの名前。
 ///
 /// `schema` に書いていなくても、決まった名前の型があれば含める。別のスキーマのものかもしれない。
 #[must_use]
@@ -272,15 +291,16 @@ pub fn at<'a>(tree: &'a Tree, schema: &'a Schema, offset: u32) -> Option<Occurre
     hit
 }
 
-struct Walker<'a, 'v, V> {
+/// 訪ねる側は `dyn` で受ける。型引数にすると、呼ぶ所の数だけ全体が複製される。
+struct Walker<'a, 'v> {
     reading: Reading,
     tree: &'a Tree,
     schema: &'a Schema,
-    found: &'v mut V,
+    found: &'v mut dyn Visitor<'a>,
     definition: u32,
 }
 
-impl<'a, V: Visitor<'a>> Walker<'a, '_, V> {
+impl<'a> Walker<'a, '_> {
     fn emit(&mut self, name: Name, symbol: Symbol<'a>, is_definition: bool) {
         self.found.name(Occurrence {
             range: name.range,
@@ -320,10 +340,7 @@ impl<'a, V: Visitor<'a>> Walker<'a, '_, V> {
                 self.directives(&node.directives, location);
                 let root = match self.reading {
                     Reading::First => self.schema.root(node.kind).map(|name| &**name),
-                    Reading::Certain => match *possible_roots(self.schema, node.kind) {
-                        [root] => Some(root),
-                        _ => None,
-                    },
+                    Reading::Certain => certain_root(self.schema, node.kind),
                 };
                 self.selection_set(node.selection_set.as_ref(), root);
             }

@@ -243,7 +243,7 @@ fn extension(checker: &Checker, node: &TypeDefinition, name: &str) {
             return;
         }
         let defined = checker.schema.types();
-        let defined = defined.filter(|entry| entry.definitions().next().is_some());
+        let defined = defined.filter(|entry| entry.is_defined());
         let names = defined.map(|entry| &**entry.name());
         let (hint, names) = checker.suggest(name, names.filter(|name| !name.starts_with("__")));
         let message = localized!(

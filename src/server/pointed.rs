@@ -34,14 +34,14 @@ impl<'a> Pointed<'a> {
     /// 尋ねられたファイルと、カーソルの位置。
     pub fn origin(&self) -> Option<(Origin<'_>, u32)> {
         let tree = self.tree.as_deref()?;
-        let offset = self.client.encoding.offset(&tree.source, self.position);
+        let offset = self.client.encoding.at(&tree.source, self.position);
         let origin = Origin {
             index: &self.snapshot.index,
             sources: self.snapshot,
             path: self.path,
             tree,
         };
-        Some((origin, u32::try_from(offset).unwrap_or(u32::MAX)))
+        Some((origin, offset))
     }
 
     /// 尋ねられたファイルの中の範囲。

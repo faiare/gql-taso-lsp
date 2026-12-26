@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use lsp_types::{Position, SignatureHelpOptions};
+use lsp_types::Position;
 use serde_json::{Value, json};
 
 use super::completion::{markup, prefers_markdown};
@@ -37,12 +37,8 @@ impl Support {
     }
 }
 
-pub fn options() -> SignatureHelpOptions {
-    let characters = ["(", ",", ":"];
-    SignatureHelpOptions {
-        trigger_characters: Some(characters.map(str::to_owned).to_vec()),
-        ..SignatureHelpOptions::default()
-    }
+pub fn options() -> Value {
+    json!({ "triggerCharacters": ["(", ",", ":"] })
 }
 
 /// `lsp-types` は `null` の `activeParameter` を書けないので、JSON を組み立てる。
@@ -50,13 +46,12 @@ pub fn answer(snapshot: &Snapshot, path: &Path, position: Position, client: Clie
     let Some(tree) = snapshot.tree(path) else {
         return Value::Null;
     };
-    let offset = client.encoding.offset(&tree.source, position);
     let found = signature(&Request {
         schema: snapshot.index.schema(path),
         sources: snapshot,
         path,
         tree: &tree,
-        offset: u32::try_from(offset).unwrap_or(u32::MAX),
+        offset: client.encoding.at(&tree.source, position),
     });
     let Some(found) = found else {
         return Value::Null;

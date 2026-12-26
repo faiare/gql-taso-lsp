@@ -64,6 +64,11 @@ impl Encoding {
         start + line.len()
     }
 
+    /// [`Self::offset`] を、構文木の範囲と比べられる形にしたもの。
+    pub fn at(self, text: &str, position: Position) -> u32 {
+        u32::try_from(self.offset(text, position)).unwrap_or(u32::MAX)
+    }
+
     /// ディスクのファイルは UTF-8 とは限らないので、バイトのまま受け取る。
     pub fn position(self, source: &[u8], offset: usize) -> Position {
         let before = &source[..offset.min(source.len())];
@@ -77,6 +82,9 @@ impl Encoding {
 
     /// 1 行の中の `text` の長さ。
     fn length(self, text: &[u8]) -> usize {
+        if text.is_ascii() {
+            return text.len();
+        }
         let text = String::from_utf8_lossy(text);
         text.chars().map(|character| self.units(character)).sum()
     }

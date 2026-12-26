@@ -317,9 +317,7 @@ struct Reading {
 /// `symbol` が、`schema` にあるか。`extend` だけの型は、ないものとする。
 fn is_declared(symbol: Symbol, schema: &Schema) -> bool {
     match symbol {
-        Symbol::Type(name) => schema
-            .ty(name)
-            .is_some_and(|entry| entry.definitions().next().is_some()),
+        Symbol::Type(name) => schema.ty(name).is_some_and(|entry| entry.is_defined()),
         symbol => !written(symbol, schema).is_empty(),
     }
 }
