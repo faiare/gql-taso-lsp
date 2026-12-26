@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::declarations::{Origin, aliased, arguments};
+use crate::declarations::{Origin, aliased, arguments, shown};
 use crate::describe::Describer;
 use crate::index::{BUILTIN, InputSummary, Name, Schema, TypeEntry};
 use crate::locale::{Locale, localized};
@@ -174,7 +174,7 @@ impl Found<'_> {
                     let fields = schema.fields_named(owner, name);
                     fields.map(move |part| (owner, part))
                 });
-                for (owner, (path, field)) in fields {
+                for (owner, (path, field)) in shown(fields, |(_, (path, _))| path) {
                     let arguments = field.arguments.iter();
                     let arguments = arguments.map(|input| self.describer.input(path, input));
                     let arguments: Vec<_> = arguments.collect();
@@ -191,7 +191,7 @@ impl Found<'_> {
                     }
                     ArgumentOwner::Directive(directive) => format!("@{directive}"),
                 };
-                for (path, input) in arguments(schema, owner, name) {
+                for (path, input) in shown(arguments(schema, owner, name), |(path, _)| path) {
                     let argument = self.describer.input(path, input);
                     self.code(format!("{head}({argument})"));
                     self.declared(path, input.description, input.deprecated.as_ref());
@@ -200,7 +200,8 @@ impl Found<'_> {
             Symbol::InputField { owner, name } => {
                 let entry = owner.and_then(|owner| schema.ty(owner));
                 let inputs = entry.into_iter().flat_map(TypeEntry::inputs);
-                for (path, input) in inputs.filter(|(_, input)| *input.name == *name) {
+                let inputs = inputs.filter(|(_, input)| *input.name == *name);
+                for (path, input) in shown(inputs, |(path, _)| path) {
                     let field = self.describer.input(path, input);
                     self.code(format!("{}.{field}", owner.unwrap_or_default()));
                     self.declared(path, input.description, input.deprecated.as_ref());
@@ -209,7 +210,8 @@ impl Found<'_> {
             Symbol::EnumValue { owner, name } => {
                 let entry = owner.and_then(|owner| schema.ty(owner));
                 let values = entry.into_iter().flat_map(TypeEntry::values);
-                for (path, value) in values.filter(|(_, value)| *value.name == *name) {
+                let values = values.filter(|(_, value)| *value.name == *name);
+                for (path, value) in shown(values, |(path, _)| path) {
                     self.code(format!("{}.{name}", owner.unwrap_or_default()));
                     self.declared(path, value.description, value.deprecated.as_ref());
                 }
@@ -256,7 +258,7 @@ impl Found<'_> {
     }
 
     fn directive(&mut self, schema: &Schema, name: &str) {
-        for declared in schema.directive(name) {
+        for declared in shown(schema.directive(name).iter(), |declared| &declared.path) {
             let (path, item) = (&declared.path, &declared.item);
             let arguments = item.arguments.iter();
             let arguments = arguments.map(|input| self.describer.input(path, input));
@@ -361,8 +363,9 @@ impl Found<'_> {
         }
         self.code(code);
         // 拡張より、定義の説明を選ぶ。
-        let parts = entry.definitions().chain(entry.parts());
-        for part in parts {
+        let definitions = shown(entry.definitions(), |part| &part.path);
+        let parts = entry.parts().iter().filter(|part| part.item.is_extension);
+        for part in definitions.into_iter().chain(parts) {
             self.declared(&part.path, part.item.description, None);
         }
     }

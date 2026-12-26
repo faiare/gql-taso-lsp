@@ -1,5 +1,6 @@
 //! 宣言の要約と、重ねたスキーマ。
 
+use gql_taso_lsp::folders::Folders;
 use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, Index, META_SOURCE, TypeEntry};
 use gql_taso_lsp::syntax::ast::{OperationKind, TypeKind};
 
@@ -122,6 +123,10 @@ fn changes_reach_only_their_project() {
     assert!(before.ty("A").is_some());
     assert_eq!(index.neighbors(&path("x")).count(), 1);
     assert!(Index::default().schema("/a".as_ref()).is_empty());
+    // 相対パスの作業フォルダー。
+    let relative = Index::new(Folders::new(["p"]), Vec::new());
+    assert!(relative.schema("p/a.graphql".as_ref()).is_empty());
+    assert!(relative.schema("untitled".as_ref()).is_empty());
 }
 
 #[test]

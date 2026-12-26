@@ -1,0 +1,14 @@
+query Cart {
+  me {
+    id
+    cart {
+      ...ProductItem
+    }
+  }
+}
+
+fragment ProductItem on Product {
+  id
+  title
+  soldAt
+}

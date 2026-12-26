@@ -228,3 +228,176 @@ fn documents_and_folders_come_and_go() {
     assert_eq!(client.diagnostics(&root.join("b/b.graphql")).len(), 1);
     assert_eq!(client.diagnostics(unsaved).len(), 1);
 }
+
+const SHOP: &str = "type Query { me: User }\ntype User { cart: Int }\n";
+const ADMIN: &str = "type Query { me: User }\n\ntype User { role: Int }\n";
+
+/// 設定を書き換えると、答えが変わる。
+#[test]
+fn changes_of_the_config_change_the_answers() {
+    let root = project(
+        "config",
+        &[
+            ("app/.graphqlrc.yml", "schema: ../shop.graphql"),
+            ("app/q.graphql", "{ me { cart role } }"),
+            ("shop.graphql", SHOP),
+            ("admin.graphql", ADMIN),
+        ],
+    );
+    let query = root.join("app/q.graphql");
+    let config = root.join("app/.graphqlrc.yml");
+    let mut client = Client::open(&root, &json!({}));
+    let user = |client: &mut Client| client.defined(&query, (0, 3));
+    let shop = [("shop.graphql".to_owned(), 0)];
+    assert_eq!(user(&mut client), shop);
+    write_file(&config, "schema: ../admin.graphql");
+    client.file_changed(&config, 2);
+    assert_eq!(user(&mut client), [("admin.graphql".to_owned(), 0)]);
+    // 開いている文書は、割り当てが変わっても、ディスクより優先する。
+    client.did_open(&root.join("shop.graphql"), &format!("\n{SHOP}"));
+    write_file(&config, "schema: [../shop.graphql");
+    client.file_changed(&config, 2);
+    assert_eq!(user(&mut client).len(), 2);
+    write_file(&config, "schema: ../shop.graphql");
+    client.file_changed(&config, 2);
+    assert_eq!(user(&mut client), [("shop.graphql".to_owned(), 1)]);
+    let errors = client.finish();
+    assert!(errors.contains("cannot read the configuration"), "{errors}");
+}
+
+/// 定義へ移動すると、JSON の中の名前が開く。
+#[test]
+fn definitions_are_found_in_introspection_results() {
+    let ty = |name: &str, field: &str, ty: &str| {
+        format!(
+            r#"{{"kind": "OBJECT", "name": "{name}", "fields": [
+  {{"name": "{field}", "args": [], "type": {{"kind": "OBJECT", "name": "{ty}"}}}}]}}"#
+        )
+    };
+    let types = [ty("Query", "me", "User"), ty("User", "friend", "User")].join(",\n");
+    let json = format!(
+        r#"{{"data": {{"__schema": {{"queryType": {{"name": "Query"}}, "types": [
+{types}]}}}}}}"#
+    );
+    let files = [("schema.json", &*json), ("q.graphql", "{ me { friend } }")];
+    let root = project("introspection", &files);
+    let mut client = Client::open(&root, &json!({}));
+    let found = client.definition(&root.join("q.graphql"), (0, 8));
+    let expected = json!([{
+        "uri": uri(&root.join("schema.json")),
+        "range": {"start": {"line": 4, "character": 12}, "end": {"line": 4, "character": 18}},
+    }]);
+    assert_eq!(found, expected);
+    write_file(&root.join("schema.json"), "{}");
+    client.file_changed(&root.join("schema.json"), 2);
+    assert_eq!(
+        client.definition(&root.join("q.graphql"), (0, 8)),
+        json!([])
+    );
+}
+
+/// 設定の指す、いつもの見張りに当たらないファイルも、知らせてもらう。
+#[test]
+fn files_named_by_the_config_are_watched() {
+    let root = project(
+        "watch_named",
+        &[
+            ("shop.graphql", SHOP),
+            ("app/q.graphql", "{ me }"),
+            ("app/codegen.ts", "export default { generates: {} }"),
+        ],
+    );
+    let (query, config) = (root.join("app/q.graphql"), root.join("app/.graphqlrc"));
+    let watching = |supports: bool| {
+        json!({"workspace": {"didChangeWatchedFiles": {
+            "dynamicRegistration": true, "relativePatternSupport": supports,
+        }}})
+    };
+    let mut client = Client::open(&root.join("app"), &watching(true));
+    // 設定のない索引ができてから書く。索引作りの途中に書くと、初めから設定を読むことがある。
+    ready(&mut client, &query);
+    let started = std::mem::take(&mut client.others);
+    assert_eq!(started.len(), 1);
+    let mut change = |schema: &str| {
+        write_file(&config, &format!("schema: {schema}"));
+        client.file_changed(&config, 2);
+        ready(&mut client, &query);
+        let sent = std::mem::take(&mut client.others);
+        let sent = sent.iter().map(|sent| {
+            let params = &sent["params"];
+            let options = &params["registrations"][0]["registerOptions"];
+            let id = &params["registrations"][0]["id"];
+            let removed = &params["unregisterations"][0]["id"];
+            json!([
+                id,
+                removed,
+                options["watchers"][0]["globPattern"]["baseUri"]
+            ])
+        });
+        sent.collect::<Vec<_>>()
+    };
+    let id = |times: u32| json!(format!("gql-taso-lsp/watching-named/{times}"));
+    let outside = uri(&root);
+    assert_eq!(change("../shop.graphql"), [json!([id(1), null, outside])]);
+    assert!(change("../shop.graphql # x").is_empty());
+    let modules = uri(&root.join("app/node_modules/a"));
+    let expected = [json!([null, id(1), null]), json!([id(2), null, modules])];
+    assert_eq!(change("node_modules/a/*.graphql"), expected);
+    assert_eq!(change("a.graphql"), [json!([null, id(2), null])]);
+    let errors = client.finish();
+    assert!(errors.contains("only JSON and YAML"), "{errors}");
+
+    write_file(&config, "schema: ../shop.graphql");
+    let mut client = Client::open(&root.join("app"), &watching(false));
+    ready(&mut client, &query);
+    assert_eq!(client.others.len(), 1);
+}
+
+/// 埋め込んだクエリも、設定の指すスキーマで答える。設定が指すものは、`node_modules` の中でも追う。
+#[test]
+fn embedded_documents_follow_the_config() {
+    let source = "const me = gql`{ me { id } }`;\n";
+    let schema = "type Query { me: User }\ntype User { id: ID }\n";
+    let root = project(
+        "config_embedded",
+        &[
+            ("other.graphql", ADMIN),
+            (
+                "app/.graphqlrc.yml",
+                "schema: src/**/*.ts\ndocuments: src/**/*.tsx",
+            ),
+            (
+                "app/src/schema.ts",
+                &format!("export const typeDefs = gql`\n{schema}`;\n"),
+            ),
+            ("app/src/Me.tsx", source),
+        ],
+    );
+    let query = root.join("app/src/Me.tsx");
+    let mut client = Client::open(&root, &json!({}));
+    let field = source.find("me {").unwrap();
+    let found = [("schema.ts".to_owned(), 1)];
+    assert_eq!(client.defined(&query, (0, field)), found);
+    client.did_open_as("typescriptreact", &query, source);
+    assert_eq!(client.defined(&query, (0, field)), found);
+
+    let named = root.join("app/node_modules/api/schema.graphql");
+    write_file(&named, schema);
+    let config = root.join("app/.graphqlrc.yml");
+    write_file(
+        &config,
+        "schema: node_modules/api/schema.graphql\ndocuments: src/**/*.tsx",
+    );
+    client.file_changed(&config, 2);
+    assert_eq!(
+        client.defined(&query, (0, field)),
+        [("schema.graphql".to_owned(), 0)]
+    );
+    write_file(&named, &format!("\n{schema}"));
+    client.file_changed(&named, 2);
+    assert_eq!(
+        client.defined(&query, (0, field)),
+        [("schema.graphql".to_owned(), 1)]
+    );
+    client.finish();
+}

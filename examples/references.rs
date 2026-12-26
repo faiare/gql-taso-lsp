@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use gql_taso_lsp::declarations::Origin;
 use gql_taso_lsp::folders::Folders;
-use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, Index};
-use gql_taso_lsp::project::{read, read_tree, source_files_in, summarize_files};
+use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE};
+use gql_taso_lsp::project::{load, read, read_tree};
 use gql_taso_lsp::references::find;
 use gql_taso_lsp::resolve::walk;
 use gql_taso_lsp::sources::Sources;
@@ -41,8 +41,7 @@ fn main() {
     let mut arguments = env::args().skip(1);
     let folders = Folders::new([PathBuf::from(arguments.next().expect("ディレクトリがない"))]);
     let names: Vec<String> = arguments.collect();
-    let files = summarize_files(source_files_in(&folders), || {});
-    let index = Index::new(folders, files);
+    let index = load(folders, |_, _| {});
     let cancelled = AtomicBool::new(false);
     let start = Instant::now();
     let mut results = Vec::new();

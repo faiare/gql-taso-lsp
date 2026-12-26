@@ -182,38 +182,48 @@ impl TypeEntry {
 /// 重ねた宣言。
 #[derive(Debug, Default)]
 pub struct Schema {
+    declared: Arc<Declarations>,
+    fragments: HashMap<Name, Vec<Declared<FragmentSummary>>>,
+    operations: Vec<Declared<OperationSummary>>,
+    is_configured: bool,
+    has_all_fragments: bool,
+}
+
+/// スキーマの側の宣言。クエリを編集する間は、作り直さずに使い続ける。
+#[derive(Debug, Default)]
+pub(super) struct Declarations {
     types: HashMap<Name, TypeEntry>,
     directives: HashMap<Name, Vec<Declared<DirectiveSummary>>>,
     schemas: Vec<(Arc<Path>, SchemaSummary)>,
     implementers: HashMap<Name, Vec<Name>>,
-    fragments: HashMap<Name, Vec<Declared<FragmentSummary>>>,
-    operations: Vec<Declared<OperationSummary>>,
     is_closed: bool,
 }
 
-impl Schema {
-    /// `files` は、ファイルの順。
-    pub(super) fn build<'a>(
+fn declared<T>(path: &Arc<Path>, item: &Arc<T>) -> Declared<T> {
+    Declared {
+        path: path.clone(),
+        item: item.clone(),
+    }
+}
+
+impl Declarations {
+    /// `files` は、宣言を見せる順。`has_all` は、読めなかったファイルがないか。
+    pub fn build<'a>(
         files: impl Iterator<Item = (&'a Arc<Path>, &'a Arc<FileSummary>)>,
+        has_all: bool,
     ) -> Self {
-        let mut schema = Self {
-            is_closed: true,
+        let mut found = Self {
+            is_closed: has_all,
             ..Self::default()
         };
         let mut applied: Vec<&Name> = Vec::new();
         for (path, file) in files {
-            fn declared<T>(path: &Arc<Path>, item: &Arc<T>) -> Declared<T> {
-                Declared {
-                    path: path.clone(),
-                    item: item.clone(),
-                }
-            }
             for item in &file.types {
-                let entry = schema.types.entry(item.name.clone());
+                let entry = found.types.entry(item.name.clone());
                 let entry = entry.or_insert_with(|| TypeEntry(Vec::new()));
                 entry.0.push(declared(path, item));
                 for interface in &item.interfaces {
-                    let known = schema.implementers.entry(interface.name.clone());
+                    let known = found.implementers.entry(interface.name.clone());
                     let known = known.or_default();
                     if !known.contains(&item.name) {
                         known.push(item.name.clone());
@@ -221,9 +231,37 @@ impl Schema {
                 }
             }
             for item in &file.directives {
-                let known = schema.directives.entry(item.name.clone()).or_default();
+                let known = found.directives.entry(item.name.clone()).or_default();
                 known.push(declared(path, item));
             }
+            let schemas = file.schemas.iter();
+            found
+                .schemas
+                .extend(schemas.map(|item| (path.clone(), item.clone())));
+            applied.extend(&file.applied);
+            found.is_closed &= !file.is_broken;
+        }
+        found.is_closed &= applied
+            .into_iter()
+            .all(|name| found.directives.contains_key(name) || is_builtin_directive(name));
+        found
+    }
+}
+
+impl Schema {
+    /// `files` は、プロジェクトのすべてのファイル。ファイルの順。
+    pub(super) fn build<'a>(
+        declared_types: Arc<Declarations>,
+        files: impl Iterator<Item = (&'a Arc<Path>, &'a Arc<FileSummary>)>,
+        is_configured: bool,
+    ) -> Self {
+        let mut schema = Self {
+            declared: declared_types,
+            is_configured,
+            has_all_fragments: true,
+            ..Self::default()
+        };
+        for (path, file) in files {
             for item in &file.fragments {
                 let known = schema.fragments.entry(item.name.clone()).or_default();
                 known.push(declared(path, item));
@@ -232,46 +270,63 @@ impl Schema {
             schema
                 .operations
                 .extend(operations.map(|item| declared(path, item)));
-            let schemas = file.schemas.iter();
-            schema
-                .schemas
-                .extend(schemas.map(|item| (path.clone(), item.clone())));
-            applied.extend(&file.applied);
-            schema.is_closed &= !file.is_broken;
+            schema.has_all_fragments &= !file.is_broken;
         }
-        schema.is_closed &= applied
-            .into_iter()
-            .all(|name| !schema.directive(name).is_empty());
         schema
     }
 
-    /// 知らない名前を誤りと言えるほど、宣言が揃っているか。
+    pub(super) fn declarations(&self) -> &Arc<Declarations> {
+        &self.declared
+    }
+
+    /// 知らない型やディレクティブを誤りと言えるほど、宣言が揃っているか。
     ///
     /// 宣言のないディレクティブがあれば、フレームワークがプログラムで足す型もあるかもしれない。読めなかった
-    /// ファイルがあれば、そこに宣言があるかもしれない。
+    /// ファイルや、設定に書かれた URL などがあれば、そこに宣言があるかもしれない。
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.is_closed
+        self.declared.is_closed
+    }
+
+    /// 知らないフラグメントを誤りと言えるほど、クエリの側のファイルが読めているか。
+    #[must_use]
+    pub fn has_all_fragments(&self) -> bool {
+        self.has_all_fragments
+    }
+
+    /// スキーマのファイルが、設定で決められているか。
+    ///
+    /// 設定のないプロジェクトには、関わりのないスキーマが混ざっていることがある。設定があっても、手元のスキーマを
+    /// 指していなければ（URL だけなど）、近くのものを代わりに使うので偽。
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.is_configured
     }
 
     /// 型の宣言が 1 つもないか。スキーマのないプロジェクトでは、クエリを照合できない。
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.types.is_empty()
+        self.declared.types.is_empty()
     }
 
     // 型。
 
     #[must_use]
     pub fn ty(&self, name: &str) -> Option<&TypeEntry> {
-        self.types.get(name).or_else(|| BUILTINS.types.get(name))
+        self.declared
+            .types
+            .get(name)
+            .or_else(|| BUILTINS.types.get(name))
     }
 
     /// 書かれた型と、初めからある型。順は決まらない。
     pub fn types(&self) -> impl Iterator<Item = &TypeEntry> {
         let builtins = BUILTINS.types.iter();
-        let builtins = builtins.filter(|(name, _)| !self.types.contains_key(*name));
-        self.types.values().chain(builtins.map(|(_, entry)| entry))
+        let builtins = builtins.filter(|(name, _)| !self.declared.types.contains_key(*name));
+        self.declared
+            .types
+            .values()
+            .chain(builtins.map(|(_, entry)| entry))
     }
 
     /// 型 `owner` で選べる、名前が `name` のフィールド。書かれない `__typename` なども含む。
@@ -322,28 +377,40 @@ impl Schema {
     /// 操作のルートの型の名前。その操作ができなければ `None`。
     #[must_use]
     pub fn root(&self, kind: OperationKind) -> Option<&Name> {
-        let mut roots = self.schemas.iter().flat_map(|(_, schema)| &schema.roots);
+        let mut roots = self
+            .declared
+            .schemas
+            .iter()
+            .flat_map(|(_, schema)| &schema.roots);
         if let Some((_, root)) = roots.find(|(known, _)| *known == kind) {
             return Some(&root.name);
         }
         // `schema` を書いたら、書いていない操作はできない。
-        if self.schemas.iter().any(|(_, schema)| !schema.is_extension) {
+        if self
+            .declared
+            .schemas
+            .iter()
+            .any(|(_, schema)| !schema.is_extension)
+        {
             return None;
         }
-        let entry = self.types.get(kind.default_type())?;
+        let entry = self.declared.types.get(kind.default_type())?;
         (entry.kind() == TypeKind::Object).then(|| entry.name())
     }
 
     /// `schema` の定義と拡張。
     #[must_use]
     pub fn schemas(&self) -> &[(Arc<Path>, SchemaSummary)] {
-        &self.schemas
+        &self.declared.schemas
     }
 
     /// インターフェース `name` を直接に実装する型の名前。
     #[must_use]
     pub fn implementers(&self, name: &str) -> &[Name] {
-        self.implementers.get(name).map_or(&[], Vec::as_slice)
+        self.declared
+            .implementers
+            .get(name)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// 型 `name` の値になりうる、type の名前。重ならない。
@@ -376,7 +443,7 @@ impl Schema {
     /// 名前が `name` のディレクティブの宣言。なければ空。
     #[must_use]
     pub fn directive(&self, name: &str) -> &[Declared<DirectiveSummary>] {
-        let found = self.directives.get(name);
+        let found = self.declared.directives.get(name);
         let found = found.or_else(|| BUILTINS.directives.get(name));
         found.map_or(&[], Vec::as_slice)
     }
@@ -384,8 +451,12 @@ impl Schema {
     /// 書かれたものと、初めからあるもの。同じ名前のものは、初めの 1 つ。順は決まらない。
     pub fn directives(&self) -> impl Iterator<Item = &Declared<DirectiveSummary>> {
         let builtins = BUILTINS.directives.iter();
-        let builtins = builtins.filter(|(name, _)| !self.directives.contains_key(*name));
-        let all = self.directives.values().chain(builtins.map(|(_, all)| all));
+        let builtins = builtins.filter(|(name, _)| !self.declared.directives.contains_key(*name));
+        let all = self
+            .declared
+            .directives
+            .values()
+            .chain(builtins.map(|(_, all)| all));
         all.filter_map(|all| all.first())
     }
 

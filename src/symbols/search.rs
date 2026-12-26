@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Kind;
-use crate::index::{FileSummary, Index};
+use crate::declarations::{Place, declared as places};
+use crate::index::{FileSummary, Index, is_introspection};
+use crate::resolve::Symbol;
+use crate::syntax::ast::TypeKind;
 use crate::text::TextRange;
 
 /// 答える数の上限。
@@ -43,7 +46,10 @@ pub fn search<'a>(
         }
         each(index, path, file, &mut |declared| {
             let is_wanted = !only_directives || declared.kind == Kind::Directive;
-            if is_wanted && contains(declared.name, query) {
+            if is_wanted
+                && contains(declared.name, query)
+                && (!is_introspection(path) || is_shown(index, &declared))
+            {
                 found.push((closeness(declared.name, query), declared));
             }
         });
@@ -54,6 +60,29 @@ pub fn search<'a>(
     }
     found.sort_unstable();
     Some(found.into_iter().map(|(_, declared)| declared).collect())
+}
+
+/// introspection の JSON の宣言 `declared` を見せるか。
+///
+/// 同じものの SDL があれば、そちらだけを見せる。設定が使わない JSON も見せない。
+fn is_shown(index: &Index, declared: &Declared) -> bool {
+    let schema = index.schema(declared.path);
+    let (name, owner) = (declared.name, declared.container);
+    let is_input = || {
+        let entry = owner.and_then(|owner| schema.ty(owner));
+        entry.is_some_and(|entry| entry.kind() == TypeKind::Input)
+    };
+    let symbol = match declared.kind {
+        Kind::Directive => Symbol::Directive(name),
+        Kind::EnumValue => Symbol::EnumValue { owner, name },
+        Kind::Field if is_input() => Symbol::InputField { owner, name },
+        Kind::Field => Symbol::Field { owner, name },
+        _ => Symbol::Type(name),
+    };
+    places(symbol, schema).contains(&Place {
+        path: declared.path.clone(),
+        range: declared.range,
+    })
 }
 
 fn contains(name: &str, query: &str) -> bool {

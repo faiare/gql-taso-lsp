@@ -1,0 +1,7 @@
+query Users($role: Role = STAFF) {
+  users(role: $role) {
+    id
+    role
+    lastLoginAt
+  }
+}
