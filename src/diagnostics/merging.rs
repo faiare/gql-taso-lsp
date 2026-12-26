@@ -12,7 +12,7 @@ use super::checker::Checker;
 use crate::declarations::Place;
 use crate::index::TypeRef;
 use crate::locale::localized;
-use crate::resolve::{certain_field_type, is_hidden, possible_roots};
+use crate::resolve::{certain_field_type, certain_root, is_hidden};
 use crate::responses::has_same_shape;
 use crate::syntax::Tree;
 use crate::syntax::ast::*;
@@ -100,10 +100,7 @@ pub fn check_renamed<'a>(checker: &Checker<'a>, renaming: Option<Renaming<'a>>) 
     for definition in checker.sound() {
         let (set, owner) = match definition {
             Definition::Operation(node) => {
-                let owner = match *possible_roots(checker.schema, node.kind) {
-                    [root] => Some(root),
-                    _ => None,
-                };
+                let owner = certain_root(checker.schema, node.kind);
                 (&node.selection_set, owner)
             }
             Definition::Fragment(node) => {

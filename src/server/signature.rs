@@ -46,13 +46,12 @@ pub fn answer(snapshot: &Snapshot, path: &Path, position: Position, client: Clie
     let Some(tree) = snapshot.tree(path) else {
         return Value::Null;
     };
-    let offset = client.encoding.offset(&tree.source, position);
     let found = signature(&Request {
         schema: snapshot.index.schema(path),
         sources: snapshot,
         path,
         tree: &tree,
-        offset: u32::try_from(offset).unwrap_or(u32::MAX),
+        offset: client.encoding.at(&tree.source, position),
     });
     let Some(found) = found else {
         return Value::Null;

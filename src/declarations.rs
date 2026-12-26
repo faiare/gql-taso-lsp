@@ -57,12 +57,7 @@ impl<'a> Origin<'a> {
 /// スキーマの側の宣言と拡張の範囲。
 pub(crate) fn type_definitions(tree: &Tree) -> impl Iterator<Item = TextRange> {
     let definitions = tree.document.definitions.iter();
-    let definitions = definitions.filter(|definition| {
-        !matches!(
-            definition,
-            Definition::Operation(_) | Definition::Fragment(_)
-        )
-    });
+    let definitions = definitions.filter(|definition| !definition.is_query());
     definitions.map(Definition::range)
 }
 

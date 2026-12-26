@@ -30,12 +30,11 @@ pub(crate) use merging::Renaming;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::declarations::Place;
+use crate::declarations::{Place, type_definitions};
 use crate::index::{Index, View};
 use crate::locale::Locale;
 use crate::sources::Sources;
 use crate::syntax::Tree;
-use crate::syntax::ast::Definition;
 use crate::text::TextRange;
 use checker::{Checker, Library};
 use typed::Site;
@@ -194,17 +193,7 @@ fn keep_common(known: &mut Option<Vec<Diagnostic>>, found: Vec<Diagnostic>) {
 
 /// 型などの宣言の中の誤りか。
 fn is_in_declaration(tree: &Tree, found: &Diagnostic) -> bool {
-    let mut definitions = tree.document.definitions.iter();
-    definitions.any(|definition| {
-        is_declaration(definition) && definition.range().contains_range(found.range)
-    })
-}
-
-fn is_declaration(definition: &Definition) -> bool {
-    !matches!(
-        definition,
-        Definition::Operation(_) | Definition::Fragment(_)
-    )
+    type_definitions(tree).any(|definition| definition.contains_range(found.range))
 }
 
 /// 名前を変えると、`target` で新しくぶつかる、結果の同じ所のフィールド。

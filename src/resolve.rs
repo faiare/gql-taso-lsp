@@ -230,7 +230,16 @@ pub fn agreed<'a>(types: impl IntoIterator<Item = Option<&'a TypeRef>>) -> Optio
     types.all(|other| other == Some(first)).then_some(first)
 }
 
-/// 操作のルートの型になりうるものの名前。1 つなら確か。
+/// 操作のルートの型。1 つに決まらなければ `None`。
+#[must_use]
+pub fn certain_root(schema: &Schema, kind: OperationKind) -> Option<&str> {
+    match *possible_roots(schema, kind) {
+        [root] => Some(root),
+        _ => None,
+    }
+}
+
+/// 操作のルートの型になりうるものの名前。
 ///
 /// `schema` に書いていなくても、決まった名前の型があれば含める。別のスキーマのものかもしれない。
 #[must_use]
@@ -331,10 +340,7 @@ impl<'a> Walker<'a, '_> {
                 self.directives(&node.directives, location);
                 let root = match self.reading {
                     Reading::First => self.schema.root(node.kind).map(|name| &**name),
-                    Reading::Certain => match *possible_roots(self.schema, node.kind) {
-                        [root] => Some(root),
-                        _ => None,
-                    },
+                    Reading::Certain => certain_root(self.schema, node.kind),
                 };
                 self.selection_set(node.selection_set.as_ref(), root);
             }

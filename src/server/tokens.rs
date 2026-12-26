@@ -98,10 +98,9 @@ pub fn answer(snapshot: &Snapshot, path: &Path, range: Option<Range>, client: Cl
     };
     let mut found = tokens(&tree, snapshot.index.schema(path));
     if let Some(range) = range {
-        let offset = |position| client.encoding.offset(&tree.source, position);
+        let offset = |position| client.encoding.at(&tree.source, position);
         let (start, end) = (offset(range.start), offset(range.end));
-        found
-            .retain(|token| start < token.range.end as usize && (token.range.start as usize) < end);
+        found.retain(|token| start < token.range.end && token.range.start < end);
     }
     let ends = found.iter();
     let ends = ends.flat_map(|token| [token.range.start, token.range.end]);

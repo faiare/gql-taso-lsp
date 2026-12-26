@@ -66,10 +66,7 @@ pub fn answer(
     if !client.code_actions || !asked.wants_fixes() {
         return json!([]);
     }
-    let offset = |position| {
-        let offset = client.encoding.offset(&tree.source, position);
-        u32::try_from(offset).unwrap_or(u32::MAX)
-    };
+    let offset = |position| client.encoding.at(&tree.source, position);
     let start = offset(asked.range.start);
     let range = TextRange::new(start, offset(asked.range.end).max(start));
     let target = Target {

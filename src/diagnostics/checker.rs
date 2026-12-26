@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use foldhash::{HashMap, HashSet};
 
-use super::{Diagnostic, Target, is_declaration};
+use super::{Diagnostic, Target};
 use crate::declarations::Place;
 use crate::embedded::Section;
 use crate::index::{InputSummary, Schema, TypeEntry, TypeSummary, View};
@@ -184,7 +184,7 @@ impl<'a> Checker<'a> {
             sound: judged(target.tree)
                 .into_iter()
                 .filter(|(definition, is_sound)| {
-                    *is_sound && (view.declares || !is_declaration(definition))
+                    *is_sound && (view.declares || definition.is_query())
                 })
                 .map(|(definition, _)| definition)
                 .collect(),
@@ -396,11 +396,7 @@ pub fn judged(tree: &Tree) -> Vec<(&Definition, bool)> {
             is_sound &= !errors.any(|error| definition.range().contains_range(error.range));
         }
         // 宣言は、`${…}` で書かれたものを知らずに調べられない。
-        let is_query = matches!(
-            definition,
-            Definition::Operation(_) | Definition::Fragment(_)
-        );
-        is_sound &= is_query || !tree.has_holes(definition.range());
+        is_sound &= definition.is_query() || !tree.has_holes(definition.range());
         found.push((definition, is_sound));
     }
     found
