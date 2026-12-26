@@ -105,8 +105,8 @@ impl<'a> Writer<'a> {
             let files = some(files, locale);
             lines.push(localized!(
                 locale,
-                "These files could not be read, so they were not checked: {files}",
-                "読めないので、確かめていないファイルがあります: {files}"
+                "These files were not fully checked, because they are unreadable or too large: {files}",
+                "読めないか大きすぎるので、確かめきれなかったファイルがあります: {files}"
             ));
         }
         (!lines.is_empty()).then(|| lines.join("\n"))

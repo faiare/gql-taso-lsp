@@ -233,8 +233,9 @@ const isIntended = (group, isExtra, theirs, ours, isQuery, text) => {
   if (isQuery && !isExtra && theirs.has(CODES.KnownDirectivesRule.join())) {
     return '宣言のないディレクティブは、フィールドを書き換えるかもしれない。Apollo の `@type` などは知っている';
   }
-  if (group === 'conflicting-fields' && !isExtra && has('unknown-field', 'unknown-type')) {
-    return 'スキーマにない型やフィールドの中は、同じ値の選択か分からない';
+  const unknown = ['unknown-field', 'unknown-type', 'invalid-fragment-type'];
+  if (group === 'conflicting-fields' && !isExtra && has(...unknown)) {
+    return 'スキーマにない型やフィールドの中と、フィールドのない型の中は、同じ値の選択か分からない';
   }
   if (!isQuery && !isExtra && has('duplicate-type', 'duplicate-directive', 'duplicate-schema')) {
     return '重複した定義は、別のものとみなす。どれとも合わないときだけ誤りとする';

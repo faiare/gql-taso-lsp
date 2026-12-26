@@ -639,7 +639,7 @@ fn what_was_not_checked_is_told() {
     std::fs::remove_file(root.join("gone.graphql")).unwrap();
     client.request("textDocument/rename", &asked(&path, (0, 31), "key"));
     let expected = "フィールドを選ぶ文字列に残る前の名前 1 か所は変えていません: s.graphql:1
-読めないので、確かめていないファイルがあります: gone.graphql";
+読めないか大きすぎるので、確かめきれなかったファイルがあります: gone.graphql";
     assert_eq!(notices(&client), [expected]);
 }
 
@@ -758,4 +758,31 @@ documents: ['*.graphql', ../other/**/q.graphql, link/linked.graphql, inner/own.g
     assert!(changed(&edit).contains(&"repo/node_modules/p/q.graphql".to_owned()));
     let edit = client.request("textDocument/rename", &asked(&query, (0, 38), "key"));
     assert_eq!(changed(&edit), ["other/schema.graphql", "repo/a.graphql"]);
+}
+
+/// 結果の名前のぶつかりを、大きすぎて確かめきれなければ、黙って変えずに知らせる。
+#[test]
+fn files_too_large_to_check_are_told() {
+    for (size, is_checked) in [(1 << 10, true), (5 << 20, false)] {
+        let padding = "#".repeat(size);
+        let large = |name: &str| format!("fragment {name} on Query {{ a }} {padding}");
+        let (first, second) = (large("P0"), large("P1"));
+        let project = Project::new(&[
+            ("s.graphql", "type Query { a: Int b: Int }"),
+            ("q.graphql", "{ ...Last ...P0 ...P1 x$0: b }"),
+            ("last.graphql", "fragment Last on Query { zz: a }"),
+            ("p0.graphql", &first),
+            ("p1.graphql", &second),
+        ]);
+        match renamed(&project, "zz") {
+            Err(Refusal::Clash(..)) => assert!(is_checked),
+            Ok(found) => {
+                assert!(!is_checked);
+                let names = found.unreadable.iter();
+                let names: Vec<_> = names.map(|path| path.file_name().unwrap()).collect();
+                assert_eq!(names, ["last.graphql"]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }

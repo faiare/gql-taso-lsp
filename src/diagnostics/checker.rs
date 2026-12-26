@@ -48,6 +48,14 @@ impl Trees {
 pub struct Library(Trees);
 
 impl Library {
+    /// 要るのに読まなかったファイル。中のフラグメントは分からない。
+    pub fn unread(&self) -> impl Iterator<Item = &Arc<Path>> {
+        let files = self.0.files.iter();
+        files.filter_map(|(path, tree)| tree.is_none().then_some(path))
+    }
+}
+
+impl Library {
     pub fn load(target: Target, schema: &Schema) -> Self {
         let mut files = Trees::default();
         let mut known: HashSet<(Arc<Path>, Arc<str>)> = HashSet::default();

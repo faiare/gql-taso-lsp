@@ -4,8 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use foldhash::{HashMap, HashSet};
 use rayon::prelude::*;
@@ -148,6 +148,7 @@ pub struct Rename {
     pub outside: Vec<Place>,
     /// 選択を書く文字列のうち、前の名前を含むもの。
     pub strings: Vec<Place>,
+    /// 読めないか、大きすぎて、変える所か名前のぶつかりを確かめきれなかったファイル。
     pub unreadable: Vec<Arc<Path>>,
 }
 
@@ -435,7 +436,7 @@ pub fn rename(
         shared,
         maybe,
         strings,
-        unreadable,
+        mut unreadable,
     } = found;
     let reach = Reach::new(origin);
     let (mut edits, outside) = reach.split(declarations);
@@ -446,7 +447,9 @@ pub fn rename(
     edits.append(&mut references);
     edits.sort_unstable();
     if matches!(symbol, Symbol::Field { .. } | Symbol::Alias(_)) {
-        check_responses(origin, &edits, new, cancelled)?;
+        unreadable.extend(check_responses(origin, &edits, new, cancelled)?);
+        unreadable.sort_unstable();
+        unreadable.dedup();
     }
     Ok(Rename {
         edits,
@@ -458,13 +461,13 @@ pub fn rename(
     })
 }
 
-/// `edits` の名前を変えても、結果の中の名前がぶつからないか。
+/// `edits` の名前を変えても、結果の中の名前がぶつからないか。読まず、確かめられなかったファイルを返す。
 fn check_responses(
     origin: &Origin,
     edits: &[Place],
     new: &str,
     cancelled: &AtomicBool,
-) -> Result<(), Refusal> {
+) -> Result<BTreeSet<Arc<Path>>, Refusal> {
     let mut places: HashMap<&Path, HashSet<TextRange>> = HashMap::default();
     for edit in edits {
         places.entry(&edit.path).or_default().insert(edit.range);
@@ -477,8 +480,9 @@ fn check_responses(
         source.is_some_and(|source| has_word(&source, new))
     };
     if files.is_empty() || !queries.any(|(path, _)| is_known(path)) {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
+    let unread = Mutex::default();
     let renaming = Renaming {
         places: &places,
         new,
@@ -497,10 +501,11 @@ fn check_responses(
             index: origin.index,
             sources: origin.sources,
         };
-        let place = clash(target, renaming, cancelled)?;
+        let place = clash(target, renaming, &unread, cancelled)?;
         Some(Refusal::Clash(new.to_owned(), place))
     });
-    clash.map_or(Ok(()), Err)
+    let unread = unread.into_inner().unwrap_or_else(PoisonError::into_inner);
+    clash.map_or(Ok(unread), Err)
 }
 
 /// `places` の選択と合わさりうる選択の書かれたファイル。そのフラグメントを、間接に使うものも含む。

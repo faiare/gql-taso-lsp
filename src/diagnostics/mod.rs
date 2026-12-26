@@ -27,8 +27,10 @@ mod variables;
 
 pub(crate) use merging::Renaming;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::declarations::{Place, type_definitions};
 use crate::index::{Index, View};
@@ -205,7 +207,14 @@ fn is_in_declaration(tree: &Tree, found: &Diagnostic) -> bool {
 }
 
 /// 名前を変えると、`target` で新しくぶつかる、結果の同じ所のフィールド。
-pub(crate) fn clash(target: Target, renaming: Renaming, cancelled: &AtomicBool) -> Option<Place> {
+///
+/// 読まなかったファイルの中とぶつかるかは分からないので、`unread` に足す。
+pub(crate) fn clash(
+    target: Target,
+    renaming: Renaming,
+    unread: &Mutex<BTreeSet<Arc<Path>>>,
+    cancelled: &AtomicBool,
+) -> Option<Place> {
     let is_renamed = |place: &Place| {
         let mut ranges = renaming.places.get(&*place.path).into_iter().flatten();
         ranges.any(|range| place.range.contains_range(*range))
@@ -214,6 +223,9 @@ pub(crate) fn clash(target: Target, renaming: Renaming, cancelled: &AtomicBool) 
     let mut views = target.index.schemas(target.path).into_iter();
     views.find_map(|view| {
         let library = Library::load(target, view.schema);
+        let mut unread = unread.lock().unwrap_or_else(PoisonError::into_inner);
+        unread.extend(library.unread().cloned());
+        drop(unread);
         let checker = Checker::new(
             target,
             view,
