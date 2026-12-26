@@ -15,7 +15,7 @@ fn main() {
     };
     let formatted = documents.into_iter().map(|source| {
         let tree = Tree::parse(source.as_str(), Language::GraphQl);
-        Some(apply(&source, &format(&tree, None, options)?))
+        Some(apply(&source, &format(&tree, None, options).ok()?))
     });
     println!("{}", serde_json::json!(formatted.collect::<Vec<_>>()));
 }

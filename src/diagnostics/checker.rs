@@ -13,7 +13,7 @@ use crate::embedded::Section;
 use crate::index::{InputSummary, Schema, TypeEntry, TypeSummary, View};
 use crate::locale::{Locale, localized};
 use crate::resolve::possible_roots;
-use crate::similar::similar;
+use crate::similar::Similar;
 use crate::syntax::Tree;
 use crate::syntax::ast::*;
 use crate::text::TextRange;
@@ -126,6 +126,7 @@ pub struct Checker<'a> {
     pub sources: &'a dyn crate::sources::Sources,
     pub locale: Locale,
     library: &'a Library,
+    similar: &'a Similar,
     cancelled: &'a AtomicBool,
     /// 調べる定義。構文の誤りのあるものと、スキーマに入っていない宣言を除く。
     sound: Vec<&'a Definition>,
@@ -142,6 +143,7 @@ impl<'a> Checker<'a> {
         target: Target<'a>,
         view: View<'a>,
         library: &'a Library,
+        similar: &'a Similar,
         locale: Locale,
         cancelled: &'a AtomicBool,
     ) -> Self {
@@ -180,6 +182,7 @@ impl<'a> Checker<'a> {
             sources: target.sources,
             locale,
             library,
+            similar,
             cancelled,
             sound: judged(target.tree)
                 .into_iter()
@@ -318,7 +321,7 @@ impl<'a> Checker<'a> {
         name: &str,
         names: impl IntoIterator<Item = &'n str>,
     ) -> (String, Vec<String>) {
-        let found = similar(name, names);
+        let found = self.similar.find(name, names);
         if found.is_empty() {
             return (String::new(), found);
         }

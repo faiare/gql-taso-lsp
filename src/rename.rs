@@ -3,7 +3,7 @@
 //! 変えると壊れるものは、理由を添えて断る。確かめられなかった所は、変えずに返し、利用者に知らせる。
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,6 +18,7 @@ use crate::index::{
 use crate::locale::{Locale, localized};
 use crate::references::{self, References, find, has_word, linked, with};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol};
+use crate::sources::Sources;
 use crate::syntax::ast::{Definition, OperationKind};
 use crate::text::TextRange;
 use crate::variables::{self, Users};
@@ -35,6 +36,8 @@ pub enum Refusal {
     Undeclared(String),
     /// introspection の JSON にも宣言がある。書き出したものなので、変えられない。SDL だけを変えると食い違う。
     Exported(String, Place),
+    /// 書き換えないファイル（[`Reach`]）に宣言がある。
+    Outside(String, Place),
     /// `schema` の定義がなく、名前で操作のルートの型と決まる。
     DefaultRoot(String),
     /// 名前として正しくない。
@@ -77,6 +80,11 @@ impl Refusal {
                 "`{name}` cannot be renamed because it is declared in an exported introspection result, which must be generated again",
                 "`{name}` は書き出した introspection の JSON で宣言されているので変えられない。元のスキーマを変えて書き出し直す"
             ),
+            Self::Outside(name, _) => localized!(
+                locale,
+                "`{name}` cannot be renamed because it is declared outside the workspace or in `node_modules`",
+                "`{name}` は作業フォルダーの外か node_modules の中で宣言されているので変えられない"
+            ),
             Self::DefaultRoot(name) => localized!(
                 locale,
                 "`{name}` is a root operation type by its name, because there is no `schema` definition",
@@ -118,7 +126,9 @@ impl Refusal {
     pub fn place(&self) -> Option<&Place> {
         match self {
             Self::Taken(_, place) => place.as_ref(),
-            Self::Clash(_, place) | Self::Exported(_, place) => Some(place),
+            Self::Clash(_, place) | Self::Exported(_, place) | Self::Outside(_, place) => {
+                Some(place)
+            }
             _ => None,
         }
     }
@@ -133,9 +143,60 @@ pub struct Rename {
     pub shared: Vec<Place>,
     /// 同じ名前で、指すものの分からないもの。
     pub maybe: Vec<Place>,
+    /// 書き換えないファイル（[`Reach`]）の中のもの。
+    pub outside: Vec<Place>,
     /// 選択を書く文字列のうち、前の名前を含むもの。
     pub strings: Vec<Place>,
     pub unreadable: Vec<Arc<Path>>,
+}
+
+/// 書き換えてよいファイル。
+///
+/// 設定は、作業フォルダーの外や、依存パッケージの中のファイルも指せる。利用者の見ていない所なので、開いて
+/// いなければ書き換えない。
+struct Reach<'a> {
+    sources: &'a dyn Sources,
+    /// リンクをたどった、作業フォルダー。
+    folders: Vec<PathBuf>,
+}
+
+impl<'a> Reach<'a> {
+    fn new(origin: &Origin<'a>) -> Self {
+        Self {
+            sources: origin.sources,
+            folders: origin.index.layout().folders().iter().map(real).collect(),
+        }
+    }
+
+    fn has(&self, path: &Path) -> bool {
+        // 作業フォルダーがなければ、1 つずつ開いたファイルしかない。
+        if self.folders.is_empty() || self.sources.is_open(path) {
+            return true;
+        }
+        let path = real(path);
+        let mut inner = self.folders.iter().map(|folder| path.strip_prefix(folder));
+        inner.any(|inner| inner.is_ok_and(|inner| !inner.iter().any(|name| name == "node_modules")))
+    }
+
+    /// 書き換えてよいファイルの中のものと、ほか。どちらも、ファイルと位置の順。
+    fn split(&self, mut places: Vec<Place>) -> (Vec<Place>, Vec<Place>) {
+        places.sort_unstable();
+        let (mut inside, mut outside) = (Vec::new(), Vec::new());
+        for file in places.chunk_by(|one, other| one.path == other.path) {
+            let found = if self.has(&file[0].path) {
+                &mut inside
+            } else {
+                &mut outside
+            };
+            found.extend_from_slice(file);
+        }
+        (inside, outside)
+    }
+}
+
+/// リンクをたどった、実際の場所。ディスクになければ、そのまま。
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }
 
 /// `occurrence` の名前を変えられるか。新しい名前と、参照のある所は確かめない。
@@ -181,9 +242,14 @@ pub fn prepare(origin: &Origin, occurrence: Occurrence) -> Result<(), Refusal> {
         let symbols = target.symbols().into_iter();
         symbols.flat_map(|symbol| written(symbol, target.schema))
     });
-    let exported = places.filter(|place| is_introspection(&place.path)).min();
-    if let Some(place) = exported {
-        return Err(Refusal::Exported(name, place));
+    let places: Vec<Place> = places.chain(declared).collect();
+    let exported = places.iter().filter(|place| is_introspection(&place.path));
+    if let Some(place) = exported.min() {
+        return Err(Refusal::Exported(name, place.clone()));
+    }
+    let (_, outside) = Reach::new(origin).split(places);
+    if let Some(place) = outside.into_iter().next() {
+        return Err(Refusal::Outside(name, place));
     }
     let is_root = |schema: &Schema| {
         OperationKind::ALL.into_iter().any(|kind| {
@@ -345,30 +411,37 @@ pub fn rename(
         return Ok(Rename::default());
     }
     check_free(origin, symbol, new)?;
-    if let Symbol::Variable { definition, name } = symbol {
+    let found = if let Symbol::Variable { definition, name } = symbol {
         let connected = variables::connected(origin, definition, name, Some(new), cancelled);
         let connected = connected.ok_or(Refusal::Cancelled)?;
         if connected.taken.is_some() {
             return Err(Refusal::Taken(new.to_owned(), connected.taken));
         }
-        let places = connected.places.into_iter();
-        let mut edits: Vec<Place> = places.map(|(place, _)| place).collect();
-        edits.sort_unstable();
-        return Ok(Rename {
-            edits,
+        let mut found = References {
             unreadable: connected.unreadable,
-            ..Rename::default()
-        });
-    }
-    let found = find(origin, occurrence, cancelled).ok_or(Refusal::Cancelled)?;
+            ..References::default()
+        };
+        for (place, is_definition) in connected.places {
+            found.add(place, is_definition);
+        }
+        found
+    } else {
+        find(origin, occurrence, cancelled).ok_or(Refusal::Cancelled)?
+    };
     let References {
-        declarations: mut edits,
-        mut references,
+        declarations,
+        references,
         shared,
         maybe,
         strings,
         unreadable,
     } = found;
+    let reach = Reach::new(origin);
+    let (mut edits, outside) = reach.split(declarations);
+    if let Some(place) = outside.into_iter().next() {
+        return Err(Refusal::Outside(symbol.name().to_owned(), place));
+    }
+    let (mut references, outside) = reach.split(references);
     edits.append(&mut references);
     edits.sort_unstable();
     if matches!(symbol, Symbol::Field { .. } | Symbol::Alias(_)) {
@@ -376,8 +449,9 @@ pub fn rename(
     }
     Ok(Rename {
         edits,
-        shared,
+        shared: reach.split(shared).0,
         maybe,
+        outside,
         strings,
         unreadable,
     })

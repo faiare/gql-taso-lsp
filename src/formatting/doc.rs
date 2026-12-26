@@ -6,8 +6,8 @@
 
 use std::borrow::Cow;
 
-use super::Options;
 use super::width::width;
+use super::{MAX_OUTPUT, Options, Unformatted};
 
 #[derive(Debug)]
 pub enum Doc<'a> {
@@ -79,6 +79,24 @@ impl<'a> Seq<'a> {
     pub fn line(&mut self, line: Line) -> &mut Self {
         self.push(Doc::Line(line))
     }
+
+    /// そのまま並べるもの。1 つだけなら包まない。大きなファイルでは、数百万になる。
+    pub fn into_doc(mut self) -> Doc<'a> {
+        if self.docs.len() == 1 {
+            self.docs.remove(0)
+        } else {
+            Doc::Seq(self)
+        }
+    }
+
+    /// [`Doc::Group`]。文字だけなら、折り返しようがないので包まない。
+    pub fn into_group(self) -> Doc<'a> {
+        if matches!(self.docs[..], [Doc::Text(_)]) {
+            self.into_doc()
+        } else {
+            Doc::Group(self)
+        }
+    }
 }
 
 /// これから置くもの。字下げの段数と、中の行を折り返すかと、中身。
@@ -139,7 +157,7 @@ impl Output {
 }
 
 /// `doc` を、幅 `limit` に収めた文字列にする。改行は `\n`。
-pub fn print(doc: &Doc, options: Options, limit: usize) -> String {
+pub fn print(doc: &Doc, options: Options, limit: usize) -> Result<String, Unformatted> {
     let mut output = Output {
         text: String::new(),
         column: 0,
@@ -148,10 +166,13 @@ pub fn print(doc: &Doc, options: Options, limit: usize) -> String {
     let mut suffixes = Vec::new();
     let mut commands: Vec<Command> = vec![(0, true, doc)];
     loop {
+        if output.text.len() > MAX_OUTPUT {
+            return Err(Unformatted::TooLarge);
+        }
         let Some((indent, is_broken, doc)) = commands.pop() else {
             // 改行がないまま終わったら、待っていたものを置く。
             output.release(&mut suffixes, options);
-            return output.text;
+            return Ok(output.text);
         };
         match doc {
             Doc::Text(text) => output.write(text, options),

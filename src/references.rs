@@ -62,7 +62,7 @@ impl References {
         self.unreadable.append(&mut other.unreadable);
     }
 
-    fn add(&mut self, place: Place, is_definition: bool) {
+    pub(crate) fn add(&mut self, place: Place, is_definition: bool) {
         if is_definition {
             self.declarations.push(place);
         } else {
