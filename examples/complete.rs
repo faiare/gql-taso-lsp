@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use gql_taso_lsp::completion::{Request, complete};
 use gql_taso_lsp::folders::Folders;
-use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, Index, summarize};
-use gql_taso_lsp::project::{read, read_tree, source_files_in, summarize_files};
+use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, summarize};
+use gql_taso_lsp::project::{load, read, read_tree};
 use gql_taso_lsp::sources::Sources;
 use gql_taso_lsp::syntax::{Language, Tree};
 
@@ -39,8 +39,7 @@ fn main() {
     let mut arguments = env::args().skip(1);
     let directory = PathBuf::from(arguments.next().expect("ディレクトリがない"));
     let folders = Folders::new([directory.clone()]);
-    let files = source_files_in(&folders);
-    let index = Index::new(folders, summarize_files(files, || {}));
+    let index = load(folders, |_, _| {});
     for code in arguments {
         let (path, code) = match code.strip_prefix('@') {
             Some(file) => (file.into(), read(Path::new(file)).expect("読めない")),

@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use foldhash::{HashSet, HashSetExt as _};
 
-use crate::index::{Index, InputSummary, Schema};
+use crate::index::{Index, InputSummary, Role, Schema, is_introspection};
 use crate::resolve::{self, ArgumentOwner, Occurrence, Symbol};
 use crate::sources::Sources;
 use crate::syntax::Tree;
-use crate::syntax::ast::{Type, TypeKind};
+use crate::syntax::ast::{Definition, Type, TypeKind};
 use crate::text::TextRange;
 use crate::variables;
 
@@ -40,11 +40,44 @@ impl<'a> Origin<'a> {
     pub fn at(&self, offset: u32) -> Option<Occurrence<'a>> {
         resolve::at(self.tree, self.schema(), offset)
     }
+
+    /// `range` が、[`Self::schema`] に入っていない型の宣言の中か。
+    ///
+    /// 設定がスキーマとして指していないファイルに書かれたもの。同じ名前の型とは、別のものかもしれない。
+    #[must_use]
+    pub fn is_apart(&self, range: TextRange) -> bool {
+        self.index.role(self.path) != Role::Schema
+            && type_definitions(self.tree).any(|definition| definition.contains_range(range))
+    }
+}
+
+/// スキーマの側の宣言と拡張の範囲。
+pub(crate) fn type_definitions(tree: &Tree) -> impl Iterator<Item = TextRange> {
+    let definitions = tree.document.definitions.iter();
+    let definitions = definitions.filter(|definition| {
+        !matches!(
+            definition,
+            Definition::Operation(_) | Definition::Fragment(_)
+        )
+    });
+    definitions.map(Definition::range)
+}
+
+/// `items` のうち、利用者に見せる宣言。
+///
+/// introspection の JSON は、書き出したもの。元の SDL もあれば、そちらだけを見せる。
+pub(crate) fn shown<T>(items: impl Iterator<Item = T>, path: impl Fn(&T) -> &Path) -> Vec<T> {
+    let mut items: Vec<T> = items.collect();
+    if items.iter().any(|item| !is_introspection(path(item))) {
+        items.retain(|item| !is_introspection(path(item)));
+    }
+    items
 }
 
 /// `occurrence` の指すものの宣言の、名前の書かれた所。ファイルと位置の順。
 ///
-/// 初めからある型なら、[`crate::index::BUILTIN`] の中。型の `extend` は、定義がどこにもないときだけ含む。
+/// 初めからある型なら、[`crate::index::BUILTIN`] の中。introspection の JSON は、ほかにないときだけ含む。
+/// 型の `extend` は、定義がどこにもないときだけ含む。
 /// フラグメントの中の変数では、それを使う操作の宣言。
 #[must_use]
 pub fn declarations(occurrence: Occurrence, origin: &Origin) -> Vec<Place> {
@@ -69,6 +102,11 @@ pub fn declarations(occurrence: Occurrence, origin: &Origin) -> Vec<Place> {
 
 /// [`declarations`] のうち、スキーマとフラグメントの宣言。ほかは空。
 pub(crate) fn declared(symbol: Symbol, schema: &Schema) -> Vec<Place> {
+    shown(written(symbol, schema).into_iter(), |place| &place.path)
+}
+
+/// [`declared`] に、SDL と重なる introspection の JSON も加えたもの。
+pub(crate) fn written(symbol: Symbol, schema: &Schema) -> Vec<Place> {
     let mut found: Vec<Place> = Vec::new();
     let mut add = |path: &Arc<Path>, range| {
         found.push(Place {

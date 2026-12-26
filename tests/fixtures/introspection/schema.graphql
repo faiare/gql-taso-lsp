@@ -1,0 +1,59 @@
+"""
+見本のスキーマ。
+"""
+schema {
+  query: Root
+  mutation: Mutation
+}
+
+"印を付ける。"
+directive @tag("印の \"名前\"。" name: String! = "a\"b", weight: [Int!] = [1, 2]) repeatable on FIELD | FRAGMENT_SPREAD
+
+"""
+始まり。
+2 行目 \d+
+"""
+type Root {
+  "投稿を探す。"
+  posts(filter: PostFilter = {status: DRAFT, words: ["a"]}, first: Int! = 10): [Post!]!
+  old: String @deprecated(reason: "`posts` を使う")
+}
+
+type Mutation {
+  remove(id: ID!): Result
+}
+
+interface Node {
+  id: ID!
+}
+
+type Post implements Node {
+  id: ID!
+  matrix: [[Int!]]!
+  status: Status
+}
+
+type Missing {
+  message: String!
+}
+
+union Result = Post | Missing
+
+enum Status {
+  DRAFT
+  "公開中。"
+  PUBLIC
+  HIDDEN @deprecated
+}
+
+input PostFilter {
+  status: Status = PUBLIC
+  words: [String!]
+}
+
+input Key @oneOf {
+  id: ID
+  slug: String
+}
+
+scalar Url @specifiedBy(url: "https://url.spec.whatwg.org/")

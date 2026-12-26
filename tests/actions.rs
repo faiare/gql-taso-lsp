@@ -33,7 +33,7 @@ fn actions_in(name: &str, source: &str, locale: Locale) -> Vec<(Action, String)>
     let target = Target {
         path: &path,
         tree: &tree,
-        schema: index.schema(&path),
+        index: &index,
         sources: &sources,
     };
     let range = TextRange::new(offset, offset);

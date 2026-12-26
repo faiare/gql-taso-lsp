@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use foldhash::{HashMap, HashSet};
 
-use super::{Diagnostic, Target};
+use super::{Diagnostic, Target, is_declaration};
 use crate::declarations::Place;
 use crate::embedded::Section;
-use crate::index::{InputSummary, Schema, TypeEntry, TypeSummary};
+use crate::index::{InputSummary, Schema, TypeEntry, TypeSummary, View};
 use crate::locale::{Locale, localized};
 use crate::resolve::possible_roots;
 use crate::similar::similar;
@@ -22,12 +22,11 @@ use crate::text::TextRange;
 pub struct Library(HashMap<Arc<Path>, Arc<Tree>>);
 
 impl Library {
-    pub fn load(target: Target) -> Self {
+    pub fn load(target: Target, schema: &Schema) -> Self {
         let mut files: HashMap<Arc<Path>, Arc<Tree>> = HashMap::default();
         let mut known: HashSet<(Arc<Path>, Arc<str>)> = HashSet::default();
         let own: Arc<Path> = target.path.into();
         let mut left: Vec<(Arc<Path>, Arc<str>)> = Vec::new();
-        let schema = target.schema;
         for definition in &target.tree.document.definitions {
             let set = match definition {
                 Definition::Operation(node) => node.selection_set.as_ref(),
@@ -128,7 +127,7 @@ pub struct Checker<'a> {
     pub locale: Locale,
     library: &'a Library,
     cancelled: &'a AtomicBool,
-    /// 構文の誤りのない定義。
+    /// 調べる定義。構文の誤りのあるものと、スキーマに入っていない宣言を除く。
     sound: Vec<&'a Definition>,
     fragments: HashMap<(&'a Path, &'a str), Source<'a>>,
     /// スキーマの側で、知らない名前を誤りと言えるか。
@@ -141,11 +140,12 @@ pub struct Checker<'a> {
 impl<'a> Checker<'a> {
     pub fn new(
         target: Target<'a>,
+        view: View<'a>,
         library: &'a Library,
         locale: Locale,
         cancelled: &'a AtomicBool,
     ) -> Self {
-        let schema = target.schema;
+        let schema: &Schema = view.schema;
         let mut fragments = HashMap::default();
         let others = library.0.iter().map(|(path, tree)| (&**path, &**tree));
         for (path, tree) in others.chain([(target.path, target.tree)]) {
@@ -169,7 +169,10 @@ impl<'a> Checker<'a> {
         let is_defined = |entry: &TypeEntry| entry.definitions().next().is_some();
         let has_query = possible_roots(schema, OperationKind::Query)
             .iter()
-            .any(|name| schema.ty(name).is_some_and(is_defined));
+            .any(|name| {
+                let is_whole = |entry: &TypeEntry| is_defined(entry) || is_given_root(schema, name);
+                schema.ty(name).is_some_and(is_whole)
+            });
         Self {
             path: target.path,
             tree: target.tree,
@@ -180,7 +183,10 @@ impl<'a> Checker<'a> {
             cancelled,
             sound: judged(target.tree)
                 .into_iter()
-                .filter_map(|(definition, is_sound)| is_sound.then_some(definition))
+                .filter(|(definition, is_sound)| {
+                    *is_sound && (view.declares || !is_declaration(definition))
+                })
+                .map(|(definition, _)| definition)
                 .collect(),
             fragments,
             knows_types: schema.is_closed()
@@ -203,7 +209,7 @@ impl<'a> Checker<'a> {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    /// 構文の誤りのない定義。
+    /// 調べる定義。
     pub fn sound(&self) -> impl Iterator<Item = &'a Definition> + use<'a, '_> {
         self.sound.iter().copied()
     }
@@ -240,7 +246,8 @@ impl<'a> Checker<'a> {
     /// 種類が 1 つに決まり、定義が手元にある型。
     pub fn whole(&self, name: &str) -> Option<&'a TypeEntry> {
         let entry = self.schema.ty(name)?;
-        (entry.has_one_kind() && entry.definitions().next().is_some()).then_some(entry)
+        let is_defined = entry.definitions().next().is_some() || is_given_root(self.schema, name);
+        (entry.has_one_kind() && is_defined).then_some(entry)
     }
 
     pub fn kind(&self, name: &str) -> Option<TypeKind> {
@@ -352,6 +359,17 @@ impl<'a> Checker<'a> {
         found.dedup_by(|a, b| key(a) == key(b));
         found
     }
+}
+
+/// 設定で揃えたスキーマの、ルートの型か。
+///
+/// ルートの型は、`extend` だけで分けて書く流儀がある。設定があって宣言が揃っていれば、それで全部と言える。
+fn is_given_root(schema: &Schema, name: &str) -> bool {
+    schema.is_configured()
+        && schema.is_closed()
+        && OperationKind::ALL
+            .into_iter()
+            .any(|kind| possible_roots(schema, kind).contains(&name))
 }
 
 /// 定義と、書かれたとおりに読めているか。

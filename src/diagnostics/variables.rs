@@ -15,7 +15,7 @@ use super::typed::{Expected, Position, Site, merged, visit, visit_fragment};
 use super::{Diagnostic, Inserted, Repair, Tag};
 use crate::declarations::Place;
 use crate::frameworks::is_implicit_type;
-use crate::index::{Schema, TypeRef, TypeView, Wrapper, type_ref};
+use crate::index::{Schema, TypeEntry, TypeRef, TypeView, Wrapper, is_introspection, type_ref};
 use crate::locale::localized;
 use crate::resolve::Slot;
 use crate::syntax::Tree;
@@ -416,7 +416,13 @@ impl Defined<'_> {
 /// 変数の型が `expected` に合うか。分からなければ `true`。
 fn is_allowed(schema: &Schema, ty: TypeView, has_default: bool, expected: &Expected) -> bool {
     // 宣言のない型は、ほかの規則が知らせる。書き換えられる型は、比べられない。
-    let is_known = |name| schema.ty(name).is_some() && !is_implicit_type(name);
+    let is_known = |name| {
+        let mut parts = schema.ty(name).into_iter().flat_map(TypeEntry::parts);
+        // 型を別の名前に置き換えて小さくした JSON がある。
+        let is_reduced =
+            !schema.is_closed() && parts.clone().any(|part| is_introspection(&part.path));
+        parts.next().is_some() && !is_reduced && !is_implicit_type(name)
+    };
     if !is_known(ty.name) || !is_known(expected.ty.name) {
         return true;
     }

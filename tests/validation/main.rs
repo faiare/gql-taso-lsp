@@ -183,7 +183,7 @@ fn the_examples_of_the_reference_implementation_agree() {
         let target = Target {
             path: &path,
             tree: &tree,
-            schema: index.schema(&path),
+            index: &index,
             sources: &sources,
         };
         let found = diagnose(target, Locale::English, &AtomicBool::new(false));

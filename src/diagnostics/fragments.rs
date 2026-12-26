@@ -32,7 +32,7 @@ pub fn check(checker: &Checker) {
 fn unused(checker: &Checker) {
     let schema = checker.schema;
     // 読めていない所で使っているかもしれない。
-    if !schema.is_readable() || checker.own_fragments().next().is_none() {
+    if !schema.has_all_uses() || checker.own_fragments().next().is_none() {
         return;
     }
     let operations = schema.operations().iter().map(|one| &one.item.spreads);

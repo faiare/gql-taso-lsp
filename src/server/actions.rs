@@ -83,7 +83,7 @@ pub fn answer(
     let target = Target {
         path,
         tree: &tree,
-        schema: snapshot.index.schema(path),
+        index: &snapshot.index,
         sources: snapshot,
     };
     let found = find(target, range, client.locale, cancelled);

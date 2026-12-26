@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use foldhash::HashSet;
 use rayon::prelude::*;
 
-use crate::declarations::{Origin, Place, declarations, declared};
-use crate::index::{BUILTIN, Schema, is_builtin_directive, is_builtin_type};
+use crate::declarations::{Origin, Place, declarations, declared, written};
+use crate::index::{BUILTIN, Schema, is_builtin_directive, is_builtin_type, is_introspection};
 use crate::locale::{Locale, localized};
-use crate::references::{References, Target, find};
+use crate::references::{References, Target, find, linked, with};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol};
 use crate::responses;
 use crate::syntax::ast::{Definition, OperationKind, TypeKind};
@@ -29,6 +29,8 @@ pub enum Refusal {
     Unclear(String),
     /// 宣言が見つからない。
     Undeclared(String),
+    /// introspection の JSON にも宣言がある。書き出したものなので、変えられない。SDL だけを変えると食い違う。
+    Exported(String, Place),
     /// `schema` の定義がなく、名前で操作のルートの型と決まる。
     DefaultRoot(String),
     /// 名前として正しくない。
@@ -65,6 +67,11 @@ impl Refusal {
                 locale,
                 "`{name}` cannot be renamed because its declaration was not found",
                 "`{name}` の宣言が見つからないので変えられない"
+            ),
+            Self::Exported(name, _) => localized!(
+                locale,
+                "`{name}` cannot be renamed because it is declared in an exported introspection result, which must be generated again",
+                "`{name}` は書き出した introspection の JSON で宣言されているので変えられない。元のスキーマを変えて書き出し直す"
             ),
             Self::DefaultRoot(name) => localized!(
                 locale,
@@ -107,7 +114,7 @@ impl Refusal {
     pub fn place(&self) -> Option<&Place> {
         match self {
             Self::Taken(_, place) => place.as_ref(),
-            Self::Clash(_, place) => Some(place),
+            Self::Clash(_, place) | Self::Exported(_, place) => Some(place),
             _ => None,
         }
     }
@@ -118,6 +125,8 @@ impl Refusal {
 pub struct Rename {
     /// 新しい名前にする所。ファイルと位置の順。
     pub edits: Vec<Place>,
+    /// `edits` のうち、別のプロジェクトのスキーマでは別のものも指していて、そちらと合わなくなるもの。
+    pub shared: Vec<Place>,
     /// 同じ名前で、指すものの分からないもの。
     pub maybe: Vec<Place>,
     /// 選択を書く文字列のうち、前の名前を含むもの。
@@ -147,7 +156,7 @@ pub fn prepare(origin: &Origin, occurrence: Occurrence) -> Result<(), Refusal> {
                 ..
             }
     );
-    if is_unclear {
+    if is_unclear || origin.is_apart(occurrence.range) {
         return Err(Refusal::Unclear(name));
     }
     let declared = declarations(occurrence, origin);
@@ -163,12 +172,22 @@ pub fn prepare(origin: &Origin, occurrence: Occurrence) -> Result<(), Refusal> {
     {
         return Err(Refusal::Builtin(name));
     }
-    let mut kinds = OperationKind::ALL.into_iter();
-    let is_root = |kind: OperationKind| {
-        let root = schema.root(kind).is_some_and(|root| **root == *name);
-        root && !has_root(schema, kind)
+    let targets = linked(origin, symbol).unwrap_or_default();
+    let places = targets.iter().flat_map(|target| {
+        let symbols = target.symbols().into_iter();
+        symbols.flat_map(|symbol| written(symbol, target.schema))
+    });
+    let exported = places.filter(|place| is_introspection(&place.path)).min();
+    if let Some(place) = exported {
+        return Err(Refusal::Exported(name, place));
+    }
+    let is_root = |schema: &Schema| {
+        OperationKind::ALL.into_iter().any(|kind| {
+            let root = schema.root(kind).is_some_and(|root| **root == *name);
+            root && !has_root(schema, kind)
+        })
     };
-    if matches!(symbol, Symbol::Type(_)) && kinds.any(is_root) {
+    if matches!(symbol, Symbol::Type(_)) && targets.iter().any(|target| is_root(target.schema)) {
         return Err(Refusal::DefaultRoot(name));
     }
     Ok(())
@@ -230,7 +249,27 @@ fn check_name(symbol: Symbol, new: &str) -> Result<(), Refusal> {
 
 /// `new` が、`symbol` と同じ所でもう使われていないか。変数と結果の中の名前は、ここでは確かめない。
 fn check_free(origin: &Origin, symbol: Symbol, new: &str) -> Result<(), Refusal> {
-    let schema = origin.schema();
+    if matches!(symbol, Symbol::Operation(_)) {
+        let mut definitions = origin.tree.document.definitions.iter();
+        let known = definitions.find_map(|definition| match definition {
+            Definition::Operation(node) => node.name.filter(|name| origin.tree.text(*name) == new),
+            _ => None,
+        });
+        return known.map_or(Ok(()), |known| {
+            let path = origin.path.into();
+            let range = known.range;
+            Err(Refusal::Taken(new.to_owned(), Some(Place { path, range })))
+        });
+    }
+    let targets = linked(origin, symbol).unwrap_or_default();
+    targets
+        .iter()
+        .try_for_each(|target| check_free_in(target, new))
+}
+
+/// [`check_free`] のうち、1 つのスキーマの中のもの。
+fn check_free_in(target: &Target, new: &str) -> Result<(), Refusal> {
+    let (schema, symbol) = (target.schema, target.symbol);
     let taken = |place| Err(Refusal::Taken(new.to_owned(), place));
     let same: Vec<Symbol> = match symbol {
         Symbol::Type(name) => {
@@ -261,33 +300,13 @@ fn check_free(origin: &Origin, symbol: Symbol, new: &str) -> Result<(), Refusal>
             Vec::new()
         }
         Symbol::Fragment(_) => vec![Symbol::Fragment(new)],
-        Symbol::Operation(_) => {
-            let mut definitions = origin.tree.document.definitions.iter();
-            let known = definitions.find_map(|definition| match definition {
-                Definition::Operation(node) => {
-                    node.name.filter(|name| origin.tree.text(*name) == new)
-                }
-                _ => None,
-            });
-            if let Some(known) = known {
-                let path = origin.path.into();
-                let range = known.range;
-                return taken(Some(Place { path, range }));
-            }
-            Vec::new()
-        }
         Symbol::Argument {
             owner: ArgumentOwner::Directive(_),
             ..
-        } => vec![renamed(symbol, None, new)],
-        Symbol::Variable { .. } | Symbol::Alias(_) => Vec::new(),
+        } => vec![with(symbol, None, new)],
         _ => {
-            let target = Target::new(symbol, schema);
-            let owners = target.map(|target| target.owners).unwrap_or_default();
-            let owners = owners.into_iter();
-            owners
-                .map(|owner| renamed(symbol, Some(owner), new))
-                .collect()
+            let owners = target.owners.iter();
+            owners.map(|owner| with(symbol, Some(owner), new)).collect()
         }
     };
     match same
@@ -296,24 +315,6 @@ fn check_free(origin: &Origin, symbol: Symbol, new: &str) -> Result<(), Refusal>
     {
         Some(place) => taken(Some(place)),
         None => Ok(()),
-    }
-}
-
-/// `symbol` と同じ種類の、型 `owner` の `new`。
-fn renamed<'a>(symbol: Symbol<'a>, owner: Option<&'a str>, new: &'a str) -> Symbol<'a> {
-    match symbol {
-        Symbol::Field { .. } => Symbol::Field { owner, name: new },
-        Symbol::InputField { .. } => Symbol::InputField { owner, name: new },
-        Symbol::EnumValue { .. } => Symbol::EnumValue { owner, name: new },
-        Symbol::Argument {
-            owner: ArgumentOwner::Field { field, .. },
-            ..
-        } => Symbol::Argument {
-            owner: ArgumentOwner::Field { owner, field },
-            name: new,
-        },
-        Symbol::Argument { owner, .. } => Symbol::Argument { owner, name: new },
-        other => other,
     }
 }
 
@@ -354,6 +355,7 @@ pub fn rename(
     let References {
         declarations: mut edits,
         mut references,
+        shared,
         maybe,
         strings,
         unreadable,
@@ -365,6 +367,7 @@ pub fn rename(
     }
     Ok(Rename {
         edits,
+        shared,
         maybe,
         strings,
         unreadable,
@@ -378,7 +381,6 @@ fn check_responses(
     new: &str,
     cancelled: &AtomicBool,
 ) -> Result<(), Refusal> {
-    let schema = origin.schema();
     let files: Vec<&[Place]> = edits
         .chunk_by(|one, other| one.path == other.path)
         .collect();
@@ -390,7 +392,8 @@ fn check_responses(
         let renamed: HashSet<_> = places.iter().map(|place| place.range).collect();
         // 読めなければ、編集を作るときに分かる。
         let tree = origin.sources.tree(path)?;
-        let range = responses::clash(&tree, schema, &renamed, new)?;
+        let mut views = origin.index.schemas(path).into_iter();
+        let range = views.find_map(|view| responses::clash(&tree, view.schema, &renamed, new))?;
         let path = path.clone();
         Some(Refusal::Clash(new.to_owned(), Place { path, range }))
     });

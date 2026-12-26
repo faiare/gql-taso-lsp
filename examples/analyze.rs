@@ -12,9 +12,9 @@ use std::time::Instant;
 
 use gql_taso_lsp::diagnostics::{Target, diagnose};
 use gql_taso_lsp::folders::Folders;
-use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, Index};
+use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, Schema};
 use gql_taso_lsp::locale::Locale;
-use gql_taso_lsp::project::{read_tree, source_files_in, summarize_files};
+use gql_taso_lsp::project::{load, read_tree};
 use gql_taso_lsp::sources::Sources;
 use gql_taso_lsp::syntax::{Language, Tree};
 
@@ -23,7 +23,10 @@ struct Disk;
 
 impl Sources for Disk {
     fn text(&self, path: &Path) -> Option<Arc<str>> {
-        Some(self.tree(path)?.source.clone())
+        match self.tree(path) {
+            Some(tree) => Some(tree.source.clone()),
+            None => std::fs::read_to_string(path).ok().map(Arc::from),
+        }
     }
 
     fn tree(&self, path: &Path) -> Option<Arc<Tree>> {
@@ -42,9 +45,8 @@ fn main() {
     for directory in directories {
         let folders = Folders::new([PathBuf::from(&directory)]);
         let start = Instant::now();
-        let files = source_files_in(&folders);
-        let count = files.len();
-        let index = Index::new(folders, summarize_files(files, || {}));
+        let index = load(folders, |_, _| {});
+        let count = index.files().count();
         let indexed = start.elapsed();
         let start = Instant::now();
         let mut errors = 0;
@@ -55,7 +57,7 @@ fn main() {
             let target = Target {
                 path,
                 tree: &tree,
-                schema: index.schema(path),
+                index: &index,
                 sources: &Disk,
             };
             let found = diagnose(target, Locale::English, &AtomicBool::new(false));
@@ -68,6 +70,26 @@ fn main() {
             }
         }
         let checked = start.elapsed();
+        // スキーマごとの、ファイルと型の数。
+        let mut schemas: Vec<(&Arc<Schema>, usize)> = Vec::new();
+        for (path, _) in index.files() {
+            let schema = index.schema(path);
+            match schemas
+                .iter_mut()
+                .find(|(known, _)| Arc::ptr_eq(known, schema))
+            {
+                Some((_, count)) => *count += 1,
+                None => schemas.push((schema, 1)),
+            }
+        }
+        for (schema, count) in schemas {
+            let types = schema.types().filter(|entry| !entry.is_builtin()).count();
+            println!(
+                "  {count} files, {types} types, configured: {}, closed: {}",
+                schema.is_configured(),
+                schema.is_closed()
+            );
+        }
         println!("{directory}: {count} files, index {indexed:?}, {errors} errors in {checked:?}");
     }
 }

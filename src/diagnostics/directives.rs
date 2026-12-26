@@ -4,6 +4,7 @@ use super::Diagnostic;
 use super::arguments;
 use super::checker::Checker;
 use crate::frameworks::is_client_directive;
+use crate::index::{Declared, DirectiveSummary, is_introspection};
 use crate::locale::localized;
 use crate::syntax::ast::{Directive, DirectiveLocation};
 
@@ -41,7 +42,7 @@ pub fn check(checker: &Checker, nodes: &[Directive], location: DirectiveLocation
                 .is_some_and(|name| checker.tree.text(name) == text)
         });
         if let Some(first) = first
-            && declared.iter().all(|declared| !declared.item.is_repeatable)
+            && declared.iter().all(is_once)
         {
             let message = localized!(
                 locale,
@@ -54,4 +55,9 @@ pub fn check(checker: &Checker, nodes: &[Directive], location: DirectiveLocation
             );
         }
     }
+}
+
+/// 1 か所に 1 度だけと言えるか。introspection の JSON は、`isRepeatable` を含まないことがある。
+pub fn is_once(declared: &Declared<DirectiveSummary>) -> bool {
+    !declared.item.is_repeatable && !is_introspection(&declared.path)
 }

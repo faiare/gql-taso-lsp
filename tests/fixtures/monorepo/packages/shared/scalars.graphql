@@ -1,0 +1,6 @@
+"ISO 8601 の日時。"
+scalar DateTime
+
+interface Node {
+  id: ID!
+}

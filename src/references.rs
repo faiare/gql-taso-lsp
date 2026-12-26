@@ -7,11 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
+use foldhash::{HashMap, HashMapExt as _, HashSet};
 use rayon::prelude::*;
 
-use crate::declarations::{Origin, Place};
-use crate::index::{Schema, TypeEntry};
+use crate::declarations::{Origin, Place, declared, type_definitions, written};
+use crate::index::{BUILTIN, Schema, TypeEntry, View, is_introspection};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol, walk};
 use crate::responses;
 use crate::syntax::ast::{
@@ -28,7 +28,10 @@ pub struct References {
     pub declarations: Vec<Place>,
     /// 確かな参照。`extend` の後の名前も含む。
     pub references: Vec<Place>,
-    /// 同じ名前だが、指すものの分からないもの。
+    /// 宣言と参照のうち、別のプロジェクトのスキーマでは、同じ名前の別のものも指すもの。
+    pub shared: Vec<Place>,
+    /// 同じ名前だが、指すものの分からないもの。別のプロジェクトのスキーマで読むファイルが、このスキーマでも
+    /// 使われていて、別のものを指しているものも含む。
     pub maybe: Vec<Place>,
     /// 選択を書く文字列（`@key(fields: "id")` など）のうち、同じものを指しうる名前を含むもの。
     pub strings: Vec<Place>,
@@ -41,6 +44,7 @@ impl References {
         for places in [
             &mut self.declarations,
             &mut self.references,
+            &mut self.shared,
             &mut self.maybe,
             &mut self.strings,
         ] {
@@ -52,6 +56,7 @@ impl References {
     fn append(&mut self, mut other: Self) {
         self.declarations.append(&mut other.declarations);
         self.references.append(&mut other.references);
+        self.shared.append(&mut other.shared);
         self.maybe.append(&mut other.maybe);
         self.strings.append(&mut other.strings);
         self.unreadable.append(&mut other.unreadable);
@@ -108,8 +113,9 @@ enum Match {
     No,
 }
 
-/// 探すもの。
+/// 1 つのスキーマの中の、探すもの。
 pub(crate) struct Target<'a> {
+    pub schema: &'a Schema,
     pub symbol: Symbol<'a>,
     /// フィールド・引数・enum の値の、持ち主の型。
     pub owners: Vec<&'a str>,
@@ -134,10 +140,26 @@ impl<'a> Target<'a> {
             Symbol::InputField { owner, .. } | Symbol::EnumValue { owner, .. } => vec![owner?],
             Symbol::Operation(_) | Symbol::Variable { .. } | Symbol::Alias(_) => return None,
         };
-        Some(Self { symbol, owners })
+        Some(Self {
+            schema,
+            symbol,
+            owners,
+        })
     }
 
-    fn matches(&self, other: Symbol, schema: &Schema) -> Match {
+    /// 持ち主ごとの、探すもの。
+    pub fn symbols(&self) -> Vec<Symbol<'a>> {
+        if self.owners.is_empty() {
+            return vec![self.symbol];
+        }
+        let owners = self.owners.iter();
+        let name = self.symbol.name();
+        owners
+            .map(|owner| with(self.symbol, Some(owner), name))
+            .collect()
+    }
+
+    fn matches(&self, other: Symbol) -> Match {
         if self.symbol.name() != other.name() {
             return Match::No;
         }
@@ -165,37 +187,9 @@ impl<'a> Target<'a> {
         match owner {
             None => Match::Maybe,
             Some(owner) if self.owners.contains(&owner) => Match::Yes,
-            Some(owner) if schema.ty(owner).is_none() => Match::Maybe,
+            Some(owner) if self.schema.ty(owner).is_none() => Match::Maybe,
             Some(_) => Match::No,
         }
-    }
-
-    /// ファイル 1 つの中のもの。
-    fn scan(&self, path: &Arc<Path>, tree: &Tree, schema: &Schema) -> References {
-        let mut found = References::default();
-        let at = |range| Place {
-            path: path.clone(),
-            range,
-        };
-        let mut read = HashSet::new();
-        walk(tree, schema, |occurrence| {
-            if occurrence.symbol.name() == self.symbol.name() {
-                read.insert(occurrence.range);
-            }
-            match self.matches(occurrence.symbol, schema) {
-                Match::Yes => found.add(at(occurrence.range), occurrence.is_definition),
-                Match::Maybe => found.maybe.push(at(occurrence.range)),
-                Match::No => {}
-            }
-        });
-        found.maybe.extend(self.unread(tree, &read).map(at));
-        selections(tree, schema, |string, owner| {
-            let value = tree.string(string);
-            if has_word(&value, self.symbol.name()) && self.is_selected(&value, owner, schema) {
-                found.strings.push(at(string.range));
-            }
-        });
-        found
     }
 
     /// 構文の誤りで読み飛ばした所にある、同じ名前。`read` は、読めた所。
@@ -215,7 +209,7 @@ impl<'a> Target<'a> {
     }
 
     /// `owner` の選択を書いた文字列の値 `value` に、同じものを指しうる名前があるか。
-    fn is_selected(&self, value: &str, owner: Option<&str>, schema: &Schema) -> bool {
+    fn is_selected(&self, value: &str, owner: Option<&str>) -> bool {
         // `__` で始まる名前の型はないので、持ち主の分からない選択になる。
         let owner = owner.unwrap_or("__");
         let set = if value.trim_start().starts_with('{') {
@@ -226,12 +220,171 @@ impl<'a> Target<'a> {
         let tree = Tree::parse(set, Language::GraphQl);
         let start = "fragment F on ".len() + owner.len();
         let mut is_found = false;
-        walk(&tree, schema, |occurrence| {
+        walk(&tree, self.schema, |occurrence| {
             is_found |= occurrence.range.start as usize > start
-                && !matches!(self.matches(occurrence.symbol, schema), Match::No);
+                && !matches!(self.matches(occurrence.symbol), Match::No);
         });
         is_found
     }
+}
+
+/// `symbol` と同じ種類の、型 `owner` の `name`。
+pub(crate) fn with<'a>(symbol: Symbol<'a>, owner: Option<&'a str>, name: &'a str) -> Symbol<'a> {
+    match symbol {
+        Symbol::Field { .. } => Symbol::Field { owner, name },
+        Symbol::InputField { .. } => Symbol::InputField { owner, name },
+        Symbol::EnumValue { .. } => Symbol::EnumValue { owner, name },
+        Symbol::Argument {
+            owner: ArgumentOwner::Field { field, .. },
+            ..
+        } => Symbol::Argument {
+            owner: ArgumentOwner::Field { owner, field },
+            name,
+        },
+        Symbol::Argument { owner, .. } => Symbol::Argument { owner, name },
+        other => other,
+    }
+}
+
+fn is_same(one: &Schema, other: &Schema) -> bool {
+    std::ptr::eq(one, other)
+}
+
+/// `symbol` と 1 つのものとみなす、プロジェクトごとの探すもの。初めは、尋ねられたファイルのスキーマのもの。
+///
+/// 同じ所に書かれた宣言を使うプロジェクトを、つながる限りたどる。同じ名前でも、別の所に宣言のあるものは含まない。
+/// 指すものが分からないか、1 つのファイルの中だけで決まるものなら `None`。
+pub(crate) fn linked<'a>(origin: &Origin<'a>, symbol: Symbol<'a>) -> Option<Vec<Target<'a>>> {
+    let first = Target::new(symbol, origin.schema())?;
+    let with_schema = |target: &Target<'a>| {
+        let schema = target.schema;
+        let symbols = target.symbols().into_iter();
+        symbols
+            .map(move |symbol| (schema, symbol))
+            .collect::<Vec<_>>()
+    };
+    let mut left = with_schema(&first);
+    let mut found = vec![first];
+    while let Some((schema, symbol)) = left.pop() {
+        for place in written(symbol, schema) {
+            // 初めからあるものは、どのプロジェクトにもある。
+            if *place.path == *Path::new(BUILTIN) {
+                continue;
+            }
+            for view in origin.index.schemas(&place.path) {
+                let other: &'a Schema = view.schema;
+                let known = found
+                    .iter()
+                    .position(|target| is_same(target.schema, other));
+                let is_known = known.is_some_and(|at| found[at].symbols().contains(&symbol));
+                if is_known || !written(symbol, other).contains(&place) {
+                    continue;
+                }
+                let Some(new) = Target::new(symbol, other) else {
+                    continue;
+                };
+                let new_symbols = with_schema(&new);
+                let Some(known) = known.map(|at| &mut found[at]) else {
+                    left.extend(new_symbols);
+                    found.push(new);
+                    continue;
+                };
+                for (owner, symbol) in new.owners.into_iter().zip(new_symbols) {
+                    if !known.owners.contains(&owner) {
+                        known.owners.push(owner);
+                        left.push(symbol);
+                    }
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
+/// 1 つの所に書かれた名前の、プロジェクトごとの読み方を合わせたもの。
+#[derive(Default)]
+struct Reading {
+    is_definition: bool,
+    /// 探すものを指すスキーマがある。
+    is_found: bool,
+    /// そのうち、ファイルを読む側のスキーマもそう。
+    is_found_first: bool,
+    /// 同じ名前の、別のものを指すスキーマがある。
+    is_other: bool,
+    is_unclear: bool,
+}
+
+/// `symbol` が、`schema` にあるか。`extend` だけの型は、ないものとする。
+fn is_declared(symbol: Symbol, schema: &Schema) -> bool {
+    match symbol {
+        Symbol::Type(name) => schema
+            .ty(name)
+            .is_some_and(|entry| entry.definitions().next().is_some()),
+        symbol => !written(symbol, schema).is_empty(),
+    }
+}
+
+/// ファイル 1 つの中の、`targets` を指すもの。`views` は、ファイルを使うプロジェクト。初めのものが、読む側。
+fn scan(path: &Arc<Path>, tree: &Tree, views: &[View], targets: &[Target]) -> References {
+    let mut found = References::default();
+    let at = |range| Place {
+        path: path.clone(),
+        range,
+    };
+    let of = |view: &View| {
+        let mut targets = targets.iter();
+        targets.find(|target| is_same(target.schema, view.schema))
+    };
+    let Some(first) = views.iter().find_map(of) else {
+        return found;
+    };
+    let name = first.symbol.name();
+    let types: Vec<TextRange> = type_definitions(tree).collect();
+    let mut readings: HashMap<TextRange, Reading> = HashMap::new();
+    for (order, view) in views.iter().enumerate() {
+        let target = of(view);
+        walk(tree, view.schema, |occurrence| {
+            if occurrence.symbol.name() != name {
+                return;
+            }
+            let reading = readings.entry(occurrence.range).or_default();
+            reading.is_definition |= occurrence.is_definition;
+            // スキーマに入っていない型は、同じ名前でも、同じものとは限らない。
+            let is_apart = !view.declares
+                && types
+                    .iter()
+                    .any(|definition| definition.contains_range(occurrence.range));
+            match target.map_or(Match::No, |target| target.matches(occurrence.symbol)) {
+                Match::Yes if !is_apart => {
+                    reading.is_found = true;
+                    reading.is_found_first |= order == 0;
+                }
+                Match::Yes | Match::Maybe => reading.is_unclear = true,
+                Match::No => {
+                    reading.is_other |= !is_apart && is_declared(occurrence.symbol, view.schema);
+                }
+            }
+        });
+    }
+    let read: HashSet<TextRange> = readings.keys().copied().collect();
+    for (range, reading) in readings {
+        if reading.is_found && (reading.is_found_first || !reading.is_other) {
+            found.add(at(range), reading.is_definition);
+            if reading.is_other {
+                found.shared.push(at(range));
+            }
+        } else if reading.is_found || reading.is_unclear {
+            found.maybe.push(at(range));
+        }
+    }
+    found.maybe.extend(first.unread(tree, &read).map(at));
+    selections(tree, first.schema, |string, owner| {
+        let value = tree.string(string);
+        if has_word(&value, name) && first.is_selected(&value, owner) {
+            found.strings.push(at(string.range));
+        }
+    });
+    found
 }
 
 /// 文法の単語か。
@@ -324,12 +477,30 @@ pub fn find(origin: &Origin, occurrence: Occurrence, cancelled: &AtomicBool) -> 
             found.unreadable = connected.unreadable;
         }
         symbol => {
-            let schema = origin.schema();
-            let Some(target) = Target::new(symbol, schema) else {
+            let is_apart = origin.is_apart(occurrence.range);
+            let Some(targets) = linked(origin, symbol).filter(|_| !is_apart) else {
                 return Some(find_in_file(origin, occurrence));
             };
-            let files: Vec<_> = origin.index.neighbors(origin.path).collect();
-            let files = files.par_iter().map(|(path, _)| {
+            // JSON には構文木がない。書かれた宣言は、索引から分かる。
+            let files = origin.index.files().map(|(path, _)| path);
+            let files = files.filter(|path| !is_introspection(path));
+            let files = files.filter_map(|path| {
+                let views = origin.index.schemas(path);
+                let mut used = views.iter();
+                let is_used = used.any(|view| {
+                    let mut targets = targets.iter();
+                    targets.any(|target| is_same(target.schema, view.schema))
+                });
+                is_used.then_some((path, views))
+            });
+            let files: Vec<_> = files.collect();
+            for target in &targets {
+                let places = target.symbols().into_iter();
+                let places = places.flat_map(|symbol| declared(symbol, target.schema));
+                let places = places.filter(|place| is_introspection(&place.path));
+                found.declarations.extend(places);
+            }
+            let files = files.par_iter().map(|(path, views)| {
                 if cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -341,7 +512,7 @@ pub fn find(origin: &Origin, occurrence: Occurrence, cancelled: &AtomicBool) -> 
                     None => None,
                 };
                 Some(match tree {
-                    Some(tree) => target.scan(path, &tree, schema),
+                    Some(tree) => scan(path, &tree, views, &targets),
                     None => References {
                         unreadable: vec![(*path).clone()],
                         ..References::default()
@@ -391,7 +562,12 @@ pub fn find_in_file(origin: &Origin, occurrence: Occurrence) -> References {
         }
         symbol => {
             if let Some(target) = Target::new(symbol, schema) {
-                found = target.scan(&path, origin.tree, schema);
+                // このファイルの中では、同じ名前のものは 1 つのもの。
+                let view = View {
+                    schema: origin.index.schema(origin.path),
+                    declares: true,
+                };
+                found = scan(&path, origin.tree, &[view], &[target]);
             }
         }
     }

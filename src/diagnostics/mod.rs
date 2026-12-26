@@ -26,13 +26,14 @@ mod values;
 mod variables;
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::declarations::Place;
-use crate::index::Schema;
+use crate::index::{Index, View};
 use crate::locale::Locale;
 use crate::sources::Sources;
 use crate::syntax::Tree;
+use crate::syntax::ast::Definition;
 use crate::text::TextRange;
 use checker::{Checker, Library};
 use typed::Site;
@@ -137,8 +138,8 @@ impl Diagnostic {
 pub struct Target<'a> {
     pub path: &'a Path,
     pub tree: &'a Tree,
-    /// `path` から見える宣言。`tree` の宣言も入っている。
-    pub schema: &'a Schema,
+    /// `tree` の宣言も入っている。
+    pub index: &'a Index,
     /// 使っているフラグメントの書かれた、ほかのファイルを読む。
     pub sources: &'a dyn Sources,
 }
@@ -146,8 +147,68 @@ pub struct Target<'a> {
 /// `target` の誤り。位置の順。`cancelled` が立ったら、見つけた所までで返す。
 #[must_use]
 pub fn diagnose(target: Target, locale: Locale, cancelled: &AtomicBool) -> Vec<Diagnostic> {
-    let library = Library::load(target);
-    let checker = Checker::new(target, &library, locale, cancelled);
+    // クエリの側と、宣言の側。
+    let (mut uses, mut declarations) = (None, None);
+    for view in target.index.schemas(target.path) {
+        let found = diagnose_in(target, view, locale, cancelled).into_iter();
+        let (inside, outside) = found.partition(|one| is_in_declaration(target.tree, one));
+        keep_common(&mut uses, outside);
+        // 宣言が入っていないスキーマでは、宣言を調べていない。
+        if view.declares {
+            keep_common(&mut declarations, inside);
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    let mut found = uses.unwrap_or_default();
+    found.extend(declarations.unwrap_or_default());
+    found.sort_by_key(|one| (one.range.start, one.range.end));
+    found
+}
+
+/// いくつかのプロジェクトに共通のファイルでは、どのスキーマでも誤りのものだけを残す。
+fn keep_common(known: &mut Option<Vec<Diagnostic>>, found: Vec<Diagnostic>) {
+    let Some(known) = known else {
+        *known = Some(found);
+        return;
+    };
+    known.retain_mut(|one| {
+        let mut same = found.iter();
+        let same = same.find(|other| other.range == one.range && other.code == one.code);
+        // 直し方も、どのスキーマでも同じものだけ。
+        if same.is_some_and(|same| same.repair != one.repair) {
+            one.repair = None;
+        }
+        same.is_some()
+    });
+}
+
+/// 型などの宣言の中の、構文のほかの誤りか。
+fn is_in_declaration(tree: &Tree, found: &Diagnostic) -> bool {
+    let mut definitions = tree.document.definitions.iter();
+    found.code != syntax::CODE
+        && definitions.any(|definition| {
+            is_declaration(definition) && definition.range().contains_range(found.range)
+        })
+}
+
+fn is_declaration(definition: &Definition) -> bool {
+    !matches!(
+        definition,
+        Definition::Operation(_) | Definition::Fragment(_)
+    )
+}
+
+/// `view` のスキーマで見た誤り。
+fn diagnose_in(
+    target: Target,
+    view: View,
+    locale: Locale,
+    cancelled: &AtomicBool,
+) -> Vec<Diagnostic> {
+    let library = Library::load(target, view.schema);
+    let checker = Checker::new(target, view, &library, locale, cancelled);
     checker.add_all(syntax::diagnose(target.tree, locale));
     let rules: [fn(&Checker); 13] = [
         names::check,

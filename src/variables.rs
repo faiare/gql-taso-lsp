@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use foldhash::{HashMap, HashSet};
+use foldhash::{HashMap, HashSet, HashSetExt as _};
 use rayon::prelude::*;
 
 use crate::declarations::{Origin, Place};
@@ -124,23 +124,28 @@ pub fn declared(
             let Some(fragment) = node.name.map(|name| origin.tree.text(name)) else {
                 return;
             };
-            let schema = origin.schema();
-            // 操作はファイルの順なので、同じファイルは続けて並ぶ。
-            let mut last: Option<(&Arc<Path>, Option<Arc<Tree>>)> = None;
-            for operation in schema.operations() {
-                if !reached(schema, &operation.item.spreads).contains(fragment) {
-                    continue;
-                }
-                let (path, start) = (&operation.path, operation.item.range.start);
-                if **path == *origin.path {
-                    read(path, origin.tree, start);
-                    continue;
-                }
-                if last.as_ref().is_none_or(|(known, _)| *known != path) {
-                    last = Some((path, origin.sources.tree(path)));
-                }
-                if let Some((_, Some(tree))) = &last {
-                    read(path, tree, start);
+            let mut known: HashSet<(&Path, u32)> = HashSet::new();
+            // 共通のフラグメントは、いくつものプロジェクトの操作が使う。
+            for view in origin.index.schemas(origin.path) {
+                // 操作はファイルの順なので、同じファイルは続けて並ぶ。
+                let mut last: Option<(&Arc<Path>, Option<Arc<Tree>>)> = None;
+                for operation in view.schema.operations() {
+                    let (path, start) = (&operation.path, operation.item.range.start);
+                    if !reached(view.schema, &operation.item.spreads).contains(fragment)
+                        || !known.insert((path, start))
+                    {
+                        continue;
+                    }
+                    if **path == *origin.path {
+                        read(path, origin.tree, start);
+                        continue;
+                    }
+                    if last.as_ref().is_none_or(|(known, _)| *known != path) {
+                        last = Some((path, origin.sources.tree(path)));
+                    }
+                    if let Some((_, Some(tree))) = &last {
+                        read(path, tree, start);
+                    }
                 }
             }
         }
@@ -157,12 +162,13 @@ struct Uses<'a> {
     unreadable: Vec<Arc<Path>>,
 }
 
-/// プロジェクトの、すべての変数 `name`。取り消されたら `None`。
-fn uses<'a>(origin: &Origin<'a>, name: &str, cancelled: &AtomicBool) -> Option<Uses<'a>> {
-    let schema = origin.schema();
-    let files = origin.index.neighbors(origin.path);
-    let files = files.filter(|(_, file)| !file.operations.is_empty() || !file.fragments.is_empty());
-    let files: Vec<&'a Arc<Path>> = files.map(|(path, _)| path).collect();
+/// `files` の中の、すべての変数 `name`。取り消されたら `None`。
+fn uses<'a>(
+    origin: &Origin<'a>,
+    files: &[&'a Arc<Path>],
+    name: &str,
+    cancelled: &AtomicBool,
+) -> Option<Uses<'a>> {
     let read = files.par_iter().map(|path| {
         if cancelled.load(Ordering::Relaxed) {
             return None;
@@ -175,7 +181,7 @@ fn uses<'a>(origin: &Origin<'a>, name: &str, cancelled: &AtomicBool) -> Option<U
             let Some(tree) = origin.sources.tree(path) else {
                 return Some((*path, None));
             };
-            walk(&tree, schema, |occurrence| {
+            walk(&tree, origin.index.schema(path), |occurrence| {
                 if let Symbol::Variable {
                     definition,
                     name: known,
@@ -228,11 +234,18 @@ pub fn connected(
     new: Option<&str>,
     cancelled: &AtomicBool,
 ) -> Option<Connected> {
-    let uses = uses(origin, name, cancelled)?;
+    // どのフラグメントも変数を使うとみなしたときに、つながるもの。それより遠くは、読むまでもない。
+    let (_, reachable) = spread(origin, definition, |_| true);
+    let reachable: HashSet<&Path> = reachable.into_iter().map(|(path, _)| path).collect();
+    let files = origin.index.files().map(|(path, _)| path);
+    let files: Vec<_> = files.filter(|path| reachable.contains(&***path)).collect();
+    let uses = uses(origin, &files, name, cancelled)?;
     let (scopes, around) = spread(origin, definition, |scope| uses.scopes.contains_key(scope));
     let taken = match new {
         Some(new) => {
-            let others = self::uses(origin, new, cancelled)?.scopes.into_iter();
+            let others = self::uses(origin, &files, new, cancelled)?
+                .scopes
+                .into_iter();
             let others = others.filter(|(scope, _)| around.contains(scope));
             others.flat_map(|(_, places)| places).map(|it| it.0).min()
         }
@@ -264,19 +277,34 @@ fn spread<'a>(
     definition: u32,
     uses: impl Fn(&Scope<'a>) -> bool,
 ) -> (HashSet<Scope<'a>>, HashSet<Scope<'a>>) {
-    let schema = origin.schema();
-    let operations = schema.operations().iter().map(|operation| {
-        let scope: Scope = (&operation.path, operation.item.range.start);
-        let fragments = reached(schema, &operation.item.spreads).into_iter();
-        let fragments = fragments.flat_map(|name| schema.fragment(name));
-        let fragments = fragments.map(|declared| (&*declared.path, declared.item.range.start));
-        (scope, fragments.collect::<Vec<Scope>>())
-    });
-    let mut operations: Vec<(Scope, Vec<Scope>)> = operations.collect();
+    let mut schemas: Vec<&'a Schema> = Vec::new();
+    let mut operations: Vec<(Scope, Vec<Scope>)> = Vec::new();
     let mut scopes: HashSet<Scope> = HashSet::default();
     scopes.insert((origin.path, definition));
     let mut around = scopes.clone();
+    let mut paths: HashSet<&Path> = HashSet::new();
     loop {
+        // つながったファイルを使う、ほかのプロジェクトの操作もつながりうる。
+        for (path, _) in &scopes {
+            if !paths.insert(path) {
+                continue;
+            }
+            for view in origin.index.schemas(path) {
+                let schema: &'a Schema = view.schema;
+                if schemas.iter().any(|known| std::ptr::eq(*known, schema)) {
+                    continue;
+                }
+                schemas.push(schema);
+                operations.extend(schema.operations().iter().map(|operation| {
+                    let scope: Scope = (&operation.path, operation.item.range.start);
+                    let fragments = reached(schema, &operation.item.spreads).into_iter();
+                    let fragments = fragments.flat_map(|name| schema.fragment(name));
+                    let fragments =
+                        fragments.map(|declared| (&*declared.path, declared.item.range.start));
+                    (scope, fragments.collect())
+                }));
+            }
+        }
         let before = operations.len();
         operations.retain(|(operation, fragments)| {
             let is_connected = |scope: &Scope| scopes.contains(scope);

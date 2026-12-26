@@ -56,7 +56,7 @@ fn main() {
             let target = Target {
                 path: &path,
                 tree,
-                schema: index.schema(&path),
+                index: &index,
                 sources: &sources,
             };
             let found = diagnose(target, Locale::English, &AtomicBool::new(false));

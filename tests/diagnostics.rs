@@ -8,9 +8,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use gql_taso_lsp::diagnostics::{Diagnostic, Severity, Tag, Target, diagnose};
-use gql_taso_lsp::index::Index;
+use gql_taso_lsp::folders::Folders;
+use gql_taso_lsp::index::{Index, is_introspection};
 use gql_taso_lsp::locale::Locale;
-use gql_taso_lsp::project::read_tree;
+use gql_taso_lsp::project::{load, read_tree};
 use gql_taso_lsp::sources::Sources;
 use support::{Files, marked};
 
@@ -26,7 +27,7 @@ fn diagnose_file(
     let target = Target {
         path,
         tree: &tree,
-        schema: index.schema(path),
+        index,
         sources,
     };
     diagnose(target, locale, &AtomicBool::new(false))
@@ -74,10 +75,19 @@ fn check_query(files: &[(&str, &str)], expected: &[&str]) {
 
 #[test]
 fn the_fixtures_have_no_errors() {
-    for name in ["blog", "lighthouse", "typescript"] {
+    for name in [
+        "blog",
+        "introspection",
+        "lighthouse",
+        "monorepo",
+        "typescript",
+    ] {
         let index = support::fixture(name);
         let mut count = 0;
         for (path, _) in index.files() {
+            if is_introspection(path) {
+                continue;
+            }
             let mut found = diagnose_file(&index, &support::Disk, path, Locale::English);
             // `typescript` には、どこでも広げていないフラグメントが 1 つある。
             found.retain(|one| one.code != "unused-fragment");
@@ -85,7 +95,7 @@ fn the_fixtures_have_no_errors() {
             assert!(read_tree(path).is_some());
             count += 1;
         }
-        assert!(count > 1);
+        assert!(count > 0);
     }
 }
 
@@ -460,4 +470,136 @@ const j = gql`fragment Late on User { id }`;
         )],
         &["unused-variable", "missing-argument", "missing-selection"],
     );
+}
+
+/// ディスクに書いたプロジェクト `name` の、`asked` の誤りの `code` と、書かれた所。
+fn in_project(name: &str, files: &[(&str, &str)], asked: &str) -> Vec<(&'static str, String)> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diagnostics")
+        .join(name);
+    std::fs::remove_dir_all(&root).ok();
+    for (name, text) in files {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let index = load(Folders::new([&root]), |_, _| {});
+    let path = root.join(asked);
+    let found = diagnose_file(&index, &support::Disk, &path, Locale::English);
+    let source = std::fs::read_to_string(&path).unwrap();
+    let found = found.iter();
+    found
+        .map(|one| (one.code, one.range.of(&source).to_owned()))
+        .collect()
+}
+
+/// 設定のスキーマに入らないファイルの型は、何を指すか分からない。
+#[test]
+fn types_outside_the_configured_schema_are_not_checked() {
+    let files = [
+        (
+            ".graphqlrc.yml",
+            "schema: api.graphql\ndocuments: src/*.graphql",
+        ),
+        (
+            "api.graphql",
+            "type Query { me: User } type User { id: ID }",
+        ),
+        (
+            "src/a.graphql",
+            "type Local { a: Unknown b: Other @nothing } { me { id nam } }",
+        ),
+        (
+            "near.graphql",
+            "type Other { a: Unknown } extend type Lost { a: Int }",
+        ),
+    ];
+    let field = ("unknown-field", "nam".to_owned());
+    assert_eq!(in_project("role", &files, "src/a.graphql"), [field]);
+    assert_eq!(in_project("role", &files, "near.graphql"), []);
+}
+
+/// 共通のファイルでは、どのスキーマでも誤りのものだけ。
+#[test]
+fn shared_files_are_wrong_only_when_wrong_everywhere() {
+    let config = |own: &str| {
+        format!("schema: [../{own}.graphql, ../types.graphql]\ndocuments: ../shared.graphql")
+    };
+    let (a, b) = (config("a"), config("b"));
+    let files = [
+        ("one/.graphqlrc.yml", &*a),
+        ("two/.graphqlrc.yml", &*b),
+        (
+            "a.graphql",
+            "type Query { me: User x: Int } type OnlyA { a: Int }",
+        ),
+        ("b.graphql", "type Query { me: User y: Int }"),
+        ("types.graphql", "type User { id: ID a: OnlyA lost: Lost }"),
+        ("shared.graphql", "query Q { me { id nam } x y }"),
+    ];
+    assert_eq!(
+        in_project("shared", &files, "shared.graphql"),
+        [("unknown-field", "nam".to_owned())]
+    );
+    assert_eq!(
+        in_project("shared", &files, "types.graphql"),
+        [("unknown-type", "Lost".to_owned())]
+    );
+}
+
+/// 設定があって揃っていれば、`extend` だけで書いたルートの型も、それで全部。
+#[test]
+fn configured_roots_can_be_written_only_as_extensions() {
+    let query = "{ me { id } lost }";
+    let schema = "extend type Query { me: User } type User { id: ID }";
+    let files = [("a/api.graphql", schema), ("a/q.graphql", query)];
+    assert_eq!(in_project("extensions", &files, "a/q.graphql"), []);
+    let mut configured = files.to_vec();
+    configured.push(("a/.graphqlrc.yml", "schema: api.graphql"));
+    assert_eq!(
+        in_project("configured_extensions", &configured, "a/q.graphql"),
+        [("unknown-field", "lost".to_owned())]
+    );
+    // ほかの所にもスキーマがある。
+    configured[2].1 = "schema: [api.graphql, \"https://example.com/graphql\"]";
+    assert_eq!(
+        in_project("remote_extensions", &configured, "a/q.graphql"),
+        []
+    );
+}
+
+/// introspection の JSON に書かれないことのあるものは、ないと言わない。
+#[test]
+fn introspection_results_may_leave_things_out() {
+    let query = "query Q($n: Int) { me(old: 1, id: $n) { id lost } }";
+    let json = |deprecation: &str, scalar: &str| {
+        let ty = |name: &str| format!(r#"{{"kind": "SCALAR", "name": "{name}"}}"#);
+        let field = |name: &str, args: &str, ty: &str| {
+            format!(r#"{{"name": "{name}", "args": [{args}], "type": {ty}}}"#)
+        };
+        let user = r#"{"kind": "OBJECT", "name": "User"}"#;
+        let argument = format!(r#"{{"name": "id", "type": {}{deprecation}}}"#, ty(scalar));
+        format!(
+            r#"{{"__schema": {{"queryType": {{"name": "Query"}}, "types": [{},
+  {{"kind": "OBJECT", "name": "Query", "fields": [{}]}},
+  {{"kind": "OBJECT", "name": "User", "fields": [{}]}}], "directives": []}}}}"#,
+            ty(scalar),
+            field("me", &argument, user),
+            field("id", "", &ty(scalar)),
+        )
+    };
+    let ask = |name: &str, json: &str| {
+        let files = [("schema.json", json), ("q.graphql", query)];
+        in_project(name, &files, "q.graphql")
+    };
+    let mismatched = ("mismatched-variable", "$n".to_owned());
+    let lost = ("unknown-field", "lost".to_owned());
+    // 廃止された引数を尋ねていない。
+    let found = ask("json", &json("", "String"));
+    assert_eq!(found, [mismatched.clone(), lost.clone()]);
+    let found = ask("json_all", &json(r#", "isDeprecated": false"#, "String"));
+    let old = ("unknown-argument", "old".to_owned());
+    assert_eq!(found, [old, mismatched, lost]);
+    // スカラーを `Any` に置き換えた写し。
+    assert_eq!(ask("json_reduced", &json("", "Any")), []);
 }

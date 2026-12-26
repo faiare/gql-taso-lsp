@@ -67,6 +67,14 @@ impl<'a> Writer<'a> {
     pub fn notice(&mut self, renamed: &Rename) -> Option<String> {
         let locale = self.client.locale;
         let mut lines = Vec::new();
+        if !renamed.shared.is_empty() {
+            let (count, places) = (renamed.shared.len(), self.lines(&renamed.shared));
+            lines.push(localized!(
+                locale,
+                "Renamed, but another project also uses these with its own schema, where the old name remains ({count}): {places}",
+                "変えた所のうち {count} か所は、別のスキーマのプロジェクトも使っています。そちらの宣言は前の名前のままです: {places}"
+            ));
+        }
         if !renamed.maybe.is_empty() {
             let (count, places) = (renamed.maybe.len(), self.lines(&renamed.maybe));
             lines.push(localized!(

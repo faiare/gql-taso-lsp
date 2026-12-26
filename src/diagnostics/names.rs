@@ -85,7 +85,11 @@ fn unknown(checker: &Checker, occurrence: Occurrence, knows: bool) -> Option<Dia
                 ArgumentOwner::Field { owner, field } => {
                     let fields = whole(owner)?.name();
                     let fields = schema.fields_named(fields, field);
-                    let fields: Vec<&FieldSummary> = fields.map(|(_, field)| field).collect();
+                    let fields: Vec<(_, &FieldSummary)> = fields.collect();
+                    if fields.iter().any(|(path, _)| schema.hides_inputs(path)) {
+                        return None;
+                    }
+                    let fields: Vec<_> = fields.into_iter().map(|(_, field)| field).collect();
                     let changes = |field: &&FieldSummary| {
                         field.is_rewritten
                             || field.directives.iter().any(|name| adds_arguments(name))
@@ -98,6 +102,9 @@ fn unknown(checker: &Checker, occurrence: Occurrence, knows: bool) -> Option<Dia
                 }
                 ArgumentOwner::Directive(directive) => {
                     let all = schema.directive(directive).iter();
+                    if all.clone().any(|one| schema.hides_inputs(&one.path)) {
+                        return None;
+                    }
                     let inputs = all.map(|declared| &*declared.item.arguments);
                     (format!("`@{directive}`"), inputs.collect())
                 }
@@ -116,6 +123,10 @@ fn unknown(checker: &Checker, occurrence: Occurrence, knows: bool) -> Option<Dia
         }
         Symbol::InputField { owner, name } => {
             let entry = whole(owner)?;
+            let mut parts = entry.parts().iter();
+            if parts.any(|part| schema.hides_inputs(&part.path)) {
+                return None;
+            }
             let ty = entry.name();
             let names = || {
                 entry
@@ -163,7 +174,7 @@ fn unknown(checker: &Checker, occurrence: Occurrence, knows: bool) -> Option<Dia
         Symbol::Fragment(name) => {
             // 型と違い、スキーマがなくても言える。
             let is_whole = checker.section(occurrence.range).holes.is_empty();
-            if !is_whole || !schema.is_readable() || !schema.fragment(name).is_empty() {
+            if !is_whole || !schema.has_all_fragments() || !schema.fragment(name).is_empty() {
                 return None;
             }
             let names = schema.fragments().filter_map(|all| all.first());

@@ -30,7 +30,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
@@ -42,21 +42,22 @@ use lsp_types::notification::{
 };
 use lsp_types::request::{
     Initialize, RegisterCapability, Request as _, SemanticTokensRefresh, Shutdown,
-    WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
+    UnregisterCapability, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
 };
 use lsp_types::{
     DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern, MessageType,
-    NumberOrString, ProgressParams, ProgressParamsValue, Registration, RegistrationParams,
-    ShowMessageParams, Uri, VersionedTextDocumentIdentifier, WatchKind, WorkDoneProgress,
-    WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
-    WorkDoneProgressReport,
+    NumberOrString, OneOf, ProgressParams, ProgressParamsValue, Registration, RegistrationParams,
+    RelativePattern, ShowMessageParams, Unregistration, UnregistrationParams, Uri,
+    VersionedTextDocumentIdentifier, WatchKind, WorkDoneProgress, WorkDoneProgressBegin,
+    WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport,
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Value, json};
 
-use crate::index::{FileSummary, Index};
+use crate::config;
+use crate::index::{Index, Watched};
 use crate::locale::{Locale, localized};
-use crate::project::{indexed, is_ignored, reload, source_files_in, summarize_files};
+use crate::project::{Reloaded, indexed, is_ignored, load, reload};
 use crate::syntax::{Language, Tree};
 use query::{Answer, Asked, Client, Document, Query, Snapshot, error};
 
@@ -72,11 +73,17 @@ const REFRESHED: [(&str, &str); 2] = [
     ("semanticTokens", SemanticTokensRefresh::METHOD),
 ];
 
+/// GraphQL を埋め込めるファイルの拡張子。
+const CODE: &str = "ts,tsx,mts,cts,js,jsx,mjs,cjs,vue,svelte";
+
 /// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
 const INDEXING: &str = "gql-taso-lsp/indexing";
 
 /// ファイルの変更を知らせてもらう登録の印。登録の要求の番号にも使う。
 const WATCHING: &str = "gql-taso-lsp/watching";
+
+/// 設定の指すファイルの見張りの登録の印。変わるたびに、後ろに番号を付けて登録し直す。
+const WATCHING_NAMED: &str = "gql-taso-lsp/watching-named";
 
 /// メインループが受け取るもの。
 enum Event {
@@ -86,8 +93,7 @@ enum Event {
     /// 索引作りの進み具合（百分率）。
     Indexing(u32),
     Indexed(Box<Index>),
-    /// 読み直したファイル。`None` は、もうないもの。
-    Reloaded(Vec<(PathBuf, Option<FileSummary>)>),
+    Reloaded(Reloaded),
     Answered {
         ticket: u64,
         answer: Result<Answer, ResponseError>,
@@ -264,6 +270,11 @@ struct Server {
 
     /// 知らせてほしいファイルの登録を、相手が受け付けるか。
     registers_watchers: bool,
+    /// 決まったディレクトリの下だけの見張りを、相手が受け付けるか。
+    has_relative_patterns: bool,
+    /// 設定の指すファイルのために見張っている所と、それを登録した回。
+    watched: Vec<Watched>,
+    watched_times: u32,
     /// 作業フォルダーを、相手が扱うか。
     has_folders: bool,
     shows_progress: bool,
@@ -299,6 +310,10 @@ impl Server {
             reading: None,
             changed: Vec::new(),
             registers_watchers: workspace["didChangeWatchedFiles"]["dynamicRegistration"] == true,
+            has_relative_patterns: workspace["didChangeWatchedFiles"]["relativePatternSupport"]
+                == true,
+            watched: Vec::new(),
+            watched_times: 0,
             has_folders: workspace["workspaceFolders"] == true,
             shows_progress: capabilities["window"]["workDoneProgress"] == true,
             reporting: Reporting::Off,
@@ -551,8 +566,10 @@ impl Server {
                 let paths = changes
                     .iter()
                     .filter_map(|change| uri::to_path(&change.uri));
-                let folders = self.snapshot.folders.clone();
-                self.reload(paths.filter(|path| !is_ignored(&folders, path)));
+                let index = self.snapshot.index.clone();
+                // 読んでいる途中なら、設定も変わるかもしれないので、まだ決められない。
+                let is_settled = self.reading.is_none();
+                self.reload(paths.filter(|path| !(is_settled && is_ignored(index.layout(), path))));
             }
             DidChangeWorkspaceFolders::METHOD => {
                 let event = params::<DidChangeWorkspaceFolders>(sent)?.event;
@@ -630,11 +647,7 @@ impl Server {
         self.reading = Some(self.received);
         let events = self.events.clone();
         self.background.spawn(move || {
-            let files = source_files_in(&folders);
-            let total = files.len();
-            let done = AtomicUsize::new(0);
-            let files = summarize_files(files, || {
-                let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+            let index = load(folders, |done, total| {
                 // 1 割ごとに知らせる。
                 let tenths = done * 10 / total;
                 if tenths > (done - 1) * 10 / total
@@ -643,7 +656,7 @@ impl Server {
                     events.send(Event::Indexing(tenths * 10)).ok();
                 }
             });
-            let index = Box::new(Index::new(folders, files));
+            let index = Box::new(index);
             events.send(Event::Indexed(index)).ok();
         });
     }
@@ -653,6 +666,7 @@ impl Server {
         let documents = self.snapshot.documents.iter();
         index.apply(documents.map(|(path, document)| (path.clone(), indexed(&document.tree))));
         self.snapshot.index = Arc::new(index);
+        self.watch_named();
         if self.reporting == Reporting::Begun {
             self.end_report();
         }
@@ -689,20 +703,72 @@ impl Server {
             glob_pattern: GlobPattern::String(glob.into()),
             kind,
         };
-        let options = DidChangeWatchedFilesRegistrationOptions {
-            watchers: vec![
+        self.register_watchers(
+            WATCHING.into(),
+            vec![
                 watcher("**/*.{graphql,graphqls,gql}", None),
-                watcher("**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,vue,svelte}", None),
+                watcher(&format!("**/*.{{{CODE}}}"), None),
+                watcher(config::GLOB, None),
+                watcher(
+                    "**/{schema,introspection,*.schema,*.introspection}.json",
+                    None,
+                ),
                 // ディレクトリごと消えると、中のファイルは知らされないことがある。
                 watcher("**", Some(WatchKind::Delete)),
             ],
-        };
+        );
+    }
+
+    /// 設定の指す、作業フォルダーの外や `node_modules` の中のファイルと、ほかの名前の JSON の変更も、知らせる
+    /// ように頼む。[`Self::ask_to_watch`] の見張りには当たらない。
+    fn watch_named(&mut self) {
+        if !self.registers_watchers || !self.has_relative_patterns || self.shut_down {
+            return;
+        }
+        let watched = self.snapshot.index.layout().watched();
+        if watched == self.watched {
+            return;
+        }
+        if !self.watched.is_empty() {
+            let id = format!("{WATCHING_NAMED}/{}", self.watched_times);
+            self.send(Request::new(
+                format!("{id}/end").into(),
+                UnregisterCapability::METHOD.into(),
+                UnregistrationParams {
+                    unregisterations: vec![Unregistration {
+                        id,
+                        method: DidChangeWatchedFiles::METHOD.into(),
+                    }],
+                },
+            ));
+        }
+        self.watched_times += 1;
+        let watchers = watched.iter().filter_map(|watched| {
+            let glob = if watched.is_deep { "**/" } else { "" };
+            Some(FileSystemWatcher {
+                glob_pattern: GlobPattern::Relative(RelativePattern {
+                    base_uri: OneOf::Right(uri::from_path(&watched.directory)?),
+                    pattern: format!("{glob}*.{{graphql,graphqls,gql,json,{CODE}}}"),
+                }),
+                kind: None,
+            })
+        });
+        let watchers: Vec<_> = watchers.collect();
+        if !watchers.is_empty() {
+            let id = format!("{WATCHING_NAMED}/{}", self.watched_times);
+            self.register_watchers(id, watchers);
+        }
+        self.watched = watched;
+    }
+
+    fn register_watchers(&self, id: String, watchers: Vec<FileSystemWatcher>) {
+        let options = DidChangeWatchedFilesRegistrationOptions { watchers };
         self.send(Request::new(
-            WATCHING.to_owned().into(),
+            id.clone().into(),
             RegisterCapability::METHOD.into(),
             RegistrationParams {
                 registrations: vec![Registration {
-                    id: WATCHING.into(),
+                    id,
                     method: DidChangeWatchedFiles::METHOD.into(),
                     register_options: Some(json!(options)),
                 }],
@@ -740,22 +806,28 @@ impl Server {
         }
         self.reading = Some(self.received);
         let changed: HashSet<PathBuf> = self.changed.drain(..).collect();
-        let folders = self.snapshot.folders.clone();
         let index = self.snapshot.index.clone();
         let events = self.events.clone();
         self.background.spawn(move || {
-            let known = index.files().map(|(path, _)| &**path);
-            let reloaded = reload(&folders, &changed, known);
+            let reloaded = reload(&index, &changed);
             // 写しを先に手放し、メインループが索引を複製せずに書き換えられるようにする。
             drop(index);
             events.send(Event::Reloaded(reloaded)).ok();
         });
     }
 
-    fn reloaded(&mut self, mut reloaded: Vec<(PathBuf, Option<FileSummary>)>) {
+    fn reloaded(&mut self, Reloaded { configs, mut files }: Reloaded) {
         // 開いている文書は、ディスクより優先する。
-        reloaded.retain(|(path, _)| !self.snapshot.documents.contains_key(path));
-        let is_changed = Arc::make_mut(&mut self.snapshot.index).apply(reloaded);
+        files.retain(|(path, _)| !self.snapshot.documents.contains_key(path));
+        let index = Arc::make_mut(&mut self.snapshot.index);
+        let is_changed = match configs {
+            Some(configs) => {
+                index.set_configs(configs, files);
+                true
+            }
+            None => index.apply(files),
+        };
+        self.watch_named();
         self.finish_reading();
         if is_changed {
             self.refresh();

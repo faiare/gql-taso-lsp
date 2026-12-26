@@ -1,0 +1,5 @@
+# 店の画面。
+schema:
+  - schema/*.graphql
+  - ../../packages/shared/scalars.graphql
+documents: src/**/*.{graphql,tsx}

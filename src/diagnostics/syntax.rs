@@ -4,10 +4,13 @@ use super::Diagnostic;
 use crate::locale::{Locale, localized};
 use crate::syntax::{ErrorKind, Expected, SyntaxError, Tree};
 
+/// 構文の誤りの `code`。
+pub const CODE: &str = "syntax";
+
 pub fn diagnose(tree: &Tree, locale: Locale) -> Vec<Diagnostic> {
     let errors = tree.errors.iter();
     errors
-        .map(|error| Diagnostic::error(error.range, "syntax", message(tree, error, locale)))
+        .map(|error| Diagnostic::error(error.range, CODE, message(tree, error, locale)))
         .collect()
 }
 

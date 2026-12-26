@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use gql_taso_lsp::folders::Folders;
-use gql_taso_lsp::project::{reload, source_files_in, source_files_under};
+use gql_taso_lsp::project::{load, reload, source_files_in, source_files_under};
 
 fn root(name: &str, files: &[&str]) -> PathBuf {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -66,10 +66,12 @@ fn dependencies_and_hidden_directories_are_skipped() {
 fn files_that_disappeared_are_removed() {
     let root = root("reloaded", &["a.graphql", "b/c.graphql", "b/d.graphql"]);
     let folders = Folders::new([&root]);
-    let known = source_files_in(&folders);
+    let index = load(folders, |_, _| {});
     fs::remove_file(root.join("b/c.graphql")).unwrap();
     let paths = HashSet::from([root.join("b"), root.join("a.graphql")]);
-    let changes = reload(&folders, &paths, known.iter().map(PathBuf::as_path));
+    let reloaded = reload(&index, &paths);
+    assert!(reloaded.configs.is_none());
+    let changes = reloaded.files;
     let mut changes: Vec<_> = changes
         .iter()
         .map(|(path, file)| {

@@ -22,7 +22,7 @@ pub fn report(snapshot: &Snapshot, path: &Path, client: Client, cancelled: &Atom
     let target = Target {
         path,
         tree: &tree,
-        schema: snapshot.index.schema(path),
+        index: &snapshot.index,
         sources: snapshot,
     };
     let found = diagnose(target, client.locale, cancelled);

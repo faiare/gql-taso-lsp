@@ -5,6 +5,7 @@
 use foldhash::HashMap;
 
 use super::checker::Checker;
+use super::directives::is_once;
 use super::{Diagnostic, Repair};
 use crate::frameworks::is_implicit_type;
 use crate::index::TypeEntry;
@@ -203,7 +204,7 @@ fn repeated(checker: &Checker, parts: &[&[Directive]]) {
                 continue;
             };
             let declared = checker.schema.directive(name);
-            if declared.is_empty() || declared.iter().any(|one| one.item.is_repeatable) {
+            if declared.is_empty() || !declared.iter().all(is_once) {
                 continue;
             }
             if let Some(first) = known.get(name) {

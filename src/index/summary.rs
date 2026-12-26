@@ -30,6 +30,28 @@ pub struct FileSummary {
     pub hides_declarations: bool,
     /// 操作かフラグメントの中に `${…}` があり、使っているフラグメントを読めていないかもしれないか。
     pub hides_uses: bool,
+    /// 廃止された引数と input のフィールドが、除かれているかもしれないか。introspection の結果は、尋ね方で変わる。
+    pub hides_inputs: bool,
+}
+
+impl FileSummary {
+    /// スキーマの側の宣言があるか。
+    #[must_use]
+    pub fn declares(&self) -> bool {
+        !(self.types.is_empty() && self.directives.is_empty() && self.schemas.is_empty())
+    }
+
+    /// スキーマの側が、位置も含めて `other` と同じか。
+    #[must_use]
+    pub fn declares_same(&self, other: &Self) -> bool {
+        self.is_broken == other.is_broken
+            && self.hides_declarations == other.hides_declarations
+            && self.hides_inputs == other.hides_inputs
+            && self.types == other.types
+            && self.directives == other.directives
+            && self.schemas == other.schemas
+            && self.applied == other.applied
+    }
 }
 
 /// 書かれた名前。
