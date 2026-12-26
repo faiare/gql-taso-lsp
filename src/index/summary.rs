@@ -27,6 +27,18 @@ pub struct FileSummary {
     pub is_broken: bool,
 }
 
+impl FileSummary {
+    /// スキーマの側が、位置も含めて `other` と同じか。
+    #[must_use]
+    pub fn declares_same(&self, other: &Self) -> bool {
+        self.is_broken == other.is_broken
+            && self.types == other.types
+            && self.directives == other.directives
+            && self.schemas == other.schemas
+            && self.applied == other.applied
+    }
+}
+
 /// 書かれた名前。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reference {

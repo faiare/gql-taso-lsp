@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use foldhash::HashMap;
 
-use crate::index::{FieldSummary, InputSummary};
+use crate::index::{FieldSummary, InputSummary, is_introspection};
 use crate::sources::Sources;
 use crate::syntax::ast::StringValue;
 use crate::syntax::strings;
@@ -16,6 +16,15 @@ use crate::text::TextRange;
 pub struct Describer<'a> {
     sources: &'a dyn Sources,
     read: RefCell<HashMap<Arc<Path>, Option<Arc<str>>>>,
+}
+
+/// 引用符の付いた文字列の値。JSON のエスケープは、どれも GraphQL と同じ。
+fn string(quoted: &str) -> String {
+    let string = StringValue {
+        range: TextRange::at(0, quoted.len()),
+        is_block: quoted.starts_with("\"\"\""),
+    };
+    strings::value(quoted, string).into_owned()
 }
 
 impl<'a> Describer<'a> {
@@ -38,12 +47,7 @@ impl<'a> Describer<'a> {
     /// `path` の `range` に書かれた説明。書かれていないか、空なら `None`。
     #[must_use]
     pub fn description(&self, path: &Arc<Path>, range: Option<TextRange>) -> Option<String> {
-        let quoted = self.text(path, range?);
-        let string = StringValue {
-            range: TextRange::at(0, quoted.len()),
-            is_block: quoted.starts_with("\"\"\""),
-        };
-        let value = strings::value(&quoted, string);
+        let value = string(&self.text(path, range?));
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
     }
@@ -56,7 +60,11 @@ impl<'a> Describer<'a> {
             text += &format!(": {ty}");
         }
         if let Some(default) = input.default {
-            let default = self.text(path, default);
+            let mut default = self.text(path, default);
+            // JSON では、GraphQL の値を、さらに文字列として書く。
+            if is_introspection(path) {
+                default = string(&default);
+            }
             // 複数の行に書かれた値も、1 行で見せる。
             let words: Vec<_> = default.split_whitespace().collect();
             text += &format!(" = {}", words.join(" "));

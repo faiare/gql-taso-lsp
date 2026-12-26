@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::index::{InputSummary, Schema};
+use crate::index::{InputSummary, Schema, is_introspection};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol, walk};
 use crate::syntax::Tree;
 use crate::text::TextRange;
@@ -17,7 +17,8 @@ pub struct Place {
 
 /// `symbol` の宣言の、名前の書かれた所。ファイルと位置の順。
 ///
-/// 初めからある型なら、[`crate::index::BUILTIN`] の中。型の `extend` は、定義がどこにもないときだけ含む。
+/// 初めからある型なら、[`crate::index::BUILTIN`] の中。introspection の JSON は、ほかにないときだけ含む。
+///型の `extend` は、定義がどこにもないときだけ含む。
 /// `path` と `tree` は、`symbol` の書かれたファイル。変数と別名は、そこだけから探す。
 #[must_use]
 pub fn declarations(symbol: Symbol, path: &Path, tree: &Tree, schema: &Schema) -> Vec<Place> {
@@ -99,6 +100,11 @@ pub fn declarations(symbol: Symbol, path: &Path, tree: &Tree, schema: &Schema) -
                 }
             });
         }
+    }
+    // introspection の JSON は、書き出したもの。元の SDL もあれば、そちらだけを見せる。
+    let is_written = |place: &Place| !is_introspection(&place.path);
+    if found.iter().any(is_written) {
+        found.retain(is_written);
     }
     found.sort_unstable();
     found.dedup();

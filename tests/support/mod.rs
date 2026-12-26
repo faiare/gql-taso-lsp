@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use gql_taso_lsp::folders::Folders;
 use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, Index, Schema, summarize};
-use gql_taso_lsp::project::{read_tree, source_files_in, summarize_files};
+use gql_taso_lsp::project::{load, read, read_tree};
 use gql_taso_lsp::sources::Sources;
 use gql_taso_lsp::syntax::{Language, Tree};
 use gql_taso_lsp::text::TextRange;
@@ -112,7 +112,7 @@ pub struct Disk;
 
 impl Sources for Disk {
     fn text(&self, path: &Path) -> Option<Arc<str>> {
-        Some(self.tree(path)?.source.clone())
+        read(path).map(Into::into)
     }
 
     fn tree(&self, path: &Path) -> Option<Arc<Tree>> {
@@ -125,7 +125,5 @@ pub fn fixture(name: &str) -> Index {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name);
-    let folders = Folders::new([root]);
-    let files = summarize_files(source_files_in(&folders), || {});
-    Index::new(folders, files)
+    load(Folders::new([root]), |_, _| {})
 }

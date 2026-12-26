@@ -6,6 +6,7 @@ pub mod describe;
 pub mod diagnostics;
 pub mod folders;
 pub mod index;
+pub mod introspection;
 pub mod locale;
 pub mod project;
 pub mod resolve;

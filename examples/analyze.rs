@@ -10,9 +10,8 @@ use std::time::Instant;
 
 use gql_taso_lsp::diagnostics::diagnose;
 use gql_taso_lsp::folders::Folders;
-use gql_taso_lsp::index::Index;
 use gql_taso_lsp::locale::Locale;
-use gql_taso_lsp::project::{read_tree, source_files_in, summarize_files};
+use gql_taso_lsp::project::{load, read_tree};
 
 fn main() {
     let (options, directories): (Vec<_>, Vec<_>) = env::args()
@@ -22,9 +21,8 @@ fn main() {
     for directory in directories {
         let folders = Folders::new([PathBuf::from(&directory)]);
         let start = Instant::now();
-        let files = source_files_in(&folders);
-        let count = files.len();
-        let index = Index::new(folders, summarize_files(files, || {}));
+        let index = load(folders, |_, _| {});
+        let count = index.files().count();
         let indexed = start.elapsed();
         let start = Instant::now();
         let mut errors = 0;
