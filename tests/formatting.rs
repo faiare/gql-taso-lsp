@@ -4,7 +4,11 @@ use gql_taso_lsp::formatting::{Edit, Options, apply, format};
 use gql_taso_lsp::syntax::lexer::{Kind, lex};
 use gql_taso_lsp::text::TextRange;
 
+#[allow(dead_code, reason = "一部の項目だけを使う")]
+mod client;
 mod support;
+use client::{Client, project, uri};
+use serde_json::{Value, json};
 use support::{marked, parse};
 
 const SINK: &str = include_str!("fixtures/syntax/kitchen_sink.graphql");
@@ -371,4 +375,58 @@ fn every_way_of_writing_ends_in_the_same_layout() {
             assert_eq!(comments(&output), ["# c"], "{at}");
         }
     }
+}
+
+#[test]
+fn edits_are_answered_with_the_options_of_the_client() {
+    let source = "# あ\ntype A{あ:Int}\ntype B{a:Int}\n".replace("あ:", "\"あ\" a:");
+    let root = project("formatting", &[("a.graphql", &source)]);
+    let path = root.join("a.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, &source);
+    let asked = |size: u32, spaces: bool| {
+        json!({
+            "textDocument": {"uri": uri(&path)},
+            "options": {"tabSize": size, "insertSpaces": spaces},
+        })
+    };
+    let applied = |edits: &Value| {
+        let lines: Vec<&str> = source.split_inclusive('\n').collect();
+        let offset = |at: &Value| {
+            let line = usize::try_from(at["line"].as_u64().unwrap()).unwrap();
+            let column = usize::try_from(at["character"].as_u64().unwrap()).unwrap();
+            let before: usize = lines[..line].iter().map(|line| line.len()).sum();
+            // 「あ」は、UTF-16 でも 1 文字。
+            let inner = lines.get(line).map_or(0, |line| {
+                line.chars().take(column).map(char::len_utf8).sum()
+            });
+            u32::try_from(before + inner).unwrap()
+        };
+        let edits = edits.as_array().unwrap().iter().map(|edit| Edit {
+            range: TextRange::new(
+                offset(&edit["range"]["start"]),
+                offset(&edit["range"]["end"]),
+            ),
+            text: edit["newText"].as_str().unwrap().to_owned(),
+        });
+        apply(&source, &edits.collect::<Vec<_>>())
+    };
+    let whole = client.request("textDocument/formatting", &asked(4, true));
+    let expected = "# あ\ntype A {\n    \"あ\"\n    a: Int\n}\ntype B {\n    a: Int\n}\n";
+    assert_eq!(applied(&whole), expected);
+    let whole = client.request("textDocument/formatting", &asked(4, false));
+    assert_eq!(applied(&whole), expected.replace("    ", "\t"));
+
+    let mut params = asked(2, true);
+    params["range"] = json!({
+        "start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 13},
+    });
+    let part = client.request("textDocument/rangeFormatting", &params);
+    let expected = source.replace("type B{a:Int}", "type B {\n  a: Int\n}");
+    assert_eq!(applied(&part), expected);
+
+    // 誤りのある文書は整形しない。
+    client.did_change(&path, &json!([{"text": "type A {"}]));
+    let whole = client.request("textDocument/formatting", &asked(2, true));
+    assert_eq!(whole, Value::Null);
 }

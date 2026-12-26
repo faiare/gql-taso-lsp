@@ -437,6 +437,16 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
             };
             ensure(list(result).all(within), "頼まれた範囲の外を変えた")
         }
+        "textDocument/foldingRange" => check_folds(result, &document["foldingRange"]),
+        "textDocument/selectionRange" => {
+            ensure(
+                result.is_null() || list(result).count() == list(&params["positions"]).count(),
+                "範囲の数が、尋ねた位置の数と違う",
+            )?;
+            list(result)
+                .zip(list(&params["positions"]))
+                .try_for_each(|(found, asked)| check_selection(found, asked))
+        }
         "textDocument/rename" | "workspace/willRenameFiles" => {
             check_edit(result, at_path(capabilities, "workspace.workspaceEdit"))
         }
@@ -525,6 +535,43 @@ fn check_tokens(result: &Value, declared: &Value) -> Checked {
             "名前が重なっている",
         )?;
         before = Some(length);
+    }
+    Ok(())
+}
+
+fn check_folds(folds: &Value, support: &Value) -> Checked {
+    let limit = support["rangeLimit"].as_u64();
+    ensure(
+        limit.is_none_or(|limit| list(folds).count() as u64 <= limit),
+        "rangeLimit より多い",
+    )?;
+    list(folds).try_for_each(|fold| {
+        let line = |name: &str| fold[name].as_u64().unwrap();
+        ensure(
+            line("startLine") <= line("endLine"),
+            "終わりが始まりより前にある",
+        )?;
+        ensure(
+            fold.get("collapsedText").is_none() || support["foldingRange"]["collapsedText"] == true,
+            "collapsedText を受け取れない",
+        )
+    })
+}
+
+/// 尋ねた位置を含み、外側のものは内側のものを含んで、同じにはならない。
+fn check_selection(selection: &Value, asked: &Value) -> Checked {
+    let ends = |range: &Value| (position(&range["start"]), position(&range["end"]));
+    let (start, end) = ends(&selection["range"]);
+    let asked = position(asked);
+    ensure(start <= asked && asked <= end, "尋ねた位置を含まない")?;
+    let mut inner = selection;
+    while let Some(outer) = inner.get("parent") {
+        let ((start, end), (from, to)) = (ends(&outer["range"]), ends(&inner["range"]));
+        ensure(
+            start <= from && to <= end && (start, end) != (from, to),
+            "parent が内側を含まない",
+        )?;
+        inner = outer;
     }
     Ok(())
 }

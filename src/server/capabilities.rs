@@ -1,8 +1,9 @@
 //! `initialize` への答え。相手が宣言していない機能は書かない。
 
 use lsp_types::{
-    DiagnosticOptions, DiagnosticServerCapabilities, InitializeResult, OneOf, ServerCapabilities,
-    ServerInfo, TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    DiagnosticOptions, DiagnosticServerCapabilities, FoldingRangeProviderCapability,
+    InitializeResult, OneOf, SelectionRangeProviderCapability, ServerCapabilities, ServerInfo,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
     WorkspaceServerCapabilities,
 };
 
@@ -27,6 +28,13 @@ pub fn initialize_result(client: Client, has_folders: bool) -> InitializeResult 
                 ..DiagnosticOptions::default()
             })),
             definition_provider: Some(OneOf::Left(true)),
+            document_formatting_provider: Some(OneOf::Left(true)),
+            document_range_formatting_provider: Some(OneOf::Left(true)),
+            document_symbol_provider: Some(OneOf::Left(true)),
+            folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
+            selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
+            semantic_tokens_provider: client.legend.map(|legend| legend.capabilities()),
+            workspace_symbol_provider: Some(OneOf::Left(true)),
             workspace: Some(WorkspaceServerCapabilities {
                 workspace_folders: folders::capabilities(has_folders),
                 ..WorkspaceServerCapabilities::default()
