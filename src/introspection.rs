@@ -8,8 +8,9 @@ use std::sync::Arc;
 use foldhash::{HashSet, HashSetExt as _};
 
 use crate::index::{
-    DirectiveSummary, FieldSummary, FileSummary, InputSummary, Name, Reference, SchemaSummary,
-    TypeRef, TypeSummary, ValueSummary, Wrapper, is_builtin_directive, is_builtin_type,
+    DirectiveSummary, FieldSummary, Fields, FileSummary, InputSummary, Name, Reference,
+    SchemaSummary, TypeRef, TypeSummary, ValueSummary, Wrapper, is_builtin_directive,
+    is_builtin_type,
 };
 use crate::syntax::ast::{DirectiveLocation, OperationKind, StringValue, TypeKind};
 use crate::syntax::strings;
@@ -341,7 +342,7 @@ impl<'a> Reader<'a> {
             description,
             interfaces,
             directives: directives.into(),
-            fields: fields.into(),
+            fields: Fields::new(fields.into()),
             inputs: inputs.into(),
             values: values.into(),
             // インターフェースにも書かれるが、実装する型の側に、同じことが書かれている。

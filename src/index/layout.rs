@@ -7,8 +7,9 @@ use std::sync::Arc;
 use foldhash::{HashMap, HashSet};
 
 use super::is_introspection;
+use super::matcher::{DOCUMENTS, EXCLUDE, Hit, INCLUDE, Matcher, SCHEMA};
 use crate::config::glob::Pattern;
-use crate::config::{Config, Project};
+use crate::config::{Config, Content, Project};
 use crate::folders::Folders;
 use crate::syntax::Language;
 
@@ -21,12 +22,25 @@ pub struct Layout {
     folders: Folders,
     configs: Arc<[Config]>,
     projects: Vec<Arc<Project>>,
-    /// 設定のあるディレクトリの、使う設定のプロジェクト。設定が読めなければ `None`。
-    directories: HashMap<PathBuf, Option<Range<usize>>>,
+    matcher: Matcher,
+    /// 設定の指すファイルの一部を、上限を超えたために調べないプロジェクト。
+    partial: HashSet<usize>,
+    /// 設定のあるディレクトリ。設定が読めなければ `None`。
+    directories: HashMap<PathBuf, Option<Configured>>,
     /// プロジェクトごとの、中心のディレクトリ。設定が指していないスキーマの近さを比べる。
     centers: Vec<PathBuf>,
-    /// すべての中心と設定のディレクトリと、その外側のもの。
-    around: HashSet<PathBuf>,
+    /// すべての中心と設定のディレクトリと、その外側のもの。値は、それぞれの番号。
+    around: HashMap<PathBuf, usize>,
+    /// [`Self::named_files`] と [`Self::outside`] なら真、その外側のディレクトリなら偽。
+    pointed: HashMap<PathBuf, bool>,
+}
+
+/// 1 つのディレクトリの、使う設定。
+#[derive(Clone, Debug)]
+struct Configured {
+    projects: Range<usize>,
+    /// どのプロジェクトも指していないファイルのもの。公式の実装と同じく、範囲を決めていない初めのもの。
+    open: usize,
 }
 
 /// 決まった名前の見張りでは変更の分からないファイルのある、ディレクトリ。
@@ -38,7 +52,7 @@ pub struct Watched {
 }
 
 /// ファイルの、プロジェクトの中の役目。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Role {
     /// 書かれた宣言は、[`super::Index::schema`] に入っている。設定のないプロジェクトのファイルは、どれもこれ。
     Schema,
@@ -46,11 +60,12 @@ pub enum Role {
     Document,
     /// 設定のどれにも当たらず、近い設定のプロジェクトとみなした。書かれた型は、スキーマに入らない。
     /// 設定が手元のスキーマを指していないために使ったものは、[`Self::Schema`] になる。
+    #[default]
     Nearby,
 }
 
 /// 1 つのファイルの割り当て。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Membership {
     /// このファイルから見えるスキーマの、プロジェクトの番号。
     pub home: usize,
@@ -59,8 +74,8 @@ pub(super) struct Membership {
     /// このファイルを `documents` で指すプロジェクト。フラグメントは、いくつかで共通に使うことがある。
     pub documents: Box<[usize]>,
     pub role: Role,
-    /// いちばん近い設定のプロジェクトと、共通のディレクトリの深さ。
-    pub closeness: usize,
+    /// このファイルを含む、いちばん深い [`Layout::around`] のディレクトリ。
+    pub closest: Option<usize>,
 }
 
 impl Membership {
@@ -68,10 +83,6 @@ impl Membership {
     pub fn projects(&self) -> impl Iterator<Item = usize> {
         let others = self.schemas.iter().chain(&self.documents);
         others.copied().chain([self.home])
-    }
-
-    pub fn is_in(&self, project: usize) -> bool {
-        self.projects().any(|known| known == project)
     }
 }
 
@@ -100,22 +111,50 @@ impl Layout {
             {
                 let start = projects.len();
                 projects.extend(config.projects().iter().cloned());
-                let range = (projects.len() > start).then_some(start..projects.len());
-                directories.insert(directory.to_owned(), range);
+                let is_open = |project: &Arc<Project>| {
+                    project.include.is_empty() && project.exclude.is_empty()
+                };
+                let open = projects[start..].iter().position(is_open).unwrap_or(0);
+                let configured = Configured {
+                    projects: start..projects.len(),
+                    open: start + open,
+                };
+                let configured = (!configured.projects.is_empty()).then_some(configured);
+                directories.insert(directory.to_owned(), configured);
             }
         }
         let centers = center_directories(&projects, &directories);
         let known = centers.iter().chain(directories.keys());
-        let around = known.flat_map(|directory| directory.ancestors());
-        let around = around.map(Path::to_owned).collect();
-        Self {
+        let mut around = HashMap::default();
+        for directory in known.flat_map(|directory| directory.ancestors()) {
+            if !around.contains_key(directory) {
+                around.insert(directory.to_owned(), around.len());
+            }
+        }
+        let (matcher, partial) = Matcher::new(&projects);
+        let mut layout = Self {
             folders,
             configs: configs.into(),
             projects,
+            matcher,
+            partial,
             directories,
             centers,
             around,
+            pointed: HashMap::default(),
+        };
+        let mut pointed = HashMap::default();
+        for path in layout.named_files().chain(layout.outside()) {
+            pointed.insert(path.to_owned(), true);
+            for above in path.ancestors().skip(1) {
+                if pointed.contains_key(above) {
+                    break;
+                }
+                pointed.insert(above.to_owned(), false);
+            }
         }
+        layout.pointed = pointed;
+        layout
     }
 
     #[must_use]
@@ -155,6 +194,35 @@ impl Layout {
         folder.map_or(self.count() - 1, |folder| self.projects.len() + folder)
     }
 
+    /// 宣言もクエリも、設定の指すものをすべて調べられるか。上限を超えたものは、調べない。
+    pub(super) fn is_whole(&self, project: usize) -> bool {
+        if project < self.projects.len() {
+            return !self.partial.contains(&project);
+        }
+        // 使わない設定のプロジェクトのファイルも入る。
+        !self
+            .configs
+            .iter()
+            .any(|config| config.content == Content::Excess)
+    }
+
+    /// パターンが多すぎて、何も指していないとみなすプロジェクトの数。
+    #[must_use]
+    pub fn crowded(&self) -> usize {
+        self.partial.len()
+    }
+
+    /// `bases` から始まるパターンに当たるファイルを、調べられなかったことにする。
+    ///
+    /// 新しくそうなったプロジェクトを返す。
+    pub(super) fn skip(&mut self, bases: &[PathBuf]) -> Vec<usize> {
+        let users = bases.iter();
+        let users = users.flat_map(|base| self.matcher.users(base, SCHEMA | DOCUMENTS));
+        users
+            .filter(|project| self.partial.insert(*project))
+            .collect()
+    }
+
     pub(super) fn membership(&self, path: &Path) -> Membership {
         // ディスクにない文書（絶対パスでないもの）は、初めの作業フォルダーの直下にあるものとする。
         if path.is_relative()
@@ -163,104 +231,96 @@ impl Layout {
         {
             return self.membership(&folder.join(path));
         }
-        let named = |is_named: &dyn Fn(&Project) -> bool| -> Box<[usize]> {
-            let projects = self.projects.iter().enumerate();
-            let named = projects.filter(|(_, project)| is_named(project));
-            named.map(|(number, _)| number).collect()
-        };
-        let schemas = named(&|project| project.schema.names(path));
+        let hits = self.matcher.find(path);
         // 外側の設定の `**/*.graphql` は、内側に別の設定のある所のファイルにも当たってしまう。
-        let nearest = path.ancestors().skip(1).find(|directory| {
-            let known = self.directories.get(*directory);
-            known.is_some_and(Option::is_some)
+        let mut above = path.ancestors().skip(1);
+        let nearest = above.find_map(|directory| {
+            let known = self.directories.get(directory)?.as_ref()?;
+            Some((directory, known))
         });
-        let is_outer = |project: &Project| {
-            nearest.is_some_and(|nearest| {
-                *nearest != *project.directory && nearest.starts_with(&project.directory)
+        let is_outer = |project: usize| {
+            nearest.is_some_and(|(nearest, own)| {
+                !own.projects.contains(&project)
+                    && nearest.starts_with(&self.projects[project].directory)
             })
         };
-        let documents = named(&|project| {
-            project.documents.names(path) && !project.exclude.matches(path) && !is_outer(project)
-        });
-        let (home, role) = self.home(path, &schemas, &documents);
+        let schemas = hits.iter().filter(|hit| hit.is(SCHEMA));
+        let documents = hits
+            .iter()
+            .filter(|hit| hit.is(DOCUMENTS) && !hit.is(EXCLUDE) && !is_outer(hit.project));
+        let schemas: Box<[usize]> = schemas.map(|hit| hit.project).collect();
+        let documents: Box<[usize]> = documents.map(|hit| hit.project).collect();
+        let (home, role) = self.home(path, &hits, &schemas, &documents);
         let mut above = path.ancestors().skip(1);
-        let closest = above.find(|directory| self.around.contains(*directory));
-        let closeness = closest.map_or(0, |directory| directory.components().count());
-        if home >= self.projects.len() {
-            return Membership {
-                home,
-                schemas: [home].into(),
-                documents,
-                role: Role::Schema,
-                closeness,
-            };
-        }
         Membership {
             home,
-            schemas,
+            schemas: if home >= self.projects.len() {
+                [home].into()
+            } else {
+                schemas
+            },
             documents,
             role,
-            closeness,
+            closest: above.find_map(|directory| self.around.get(directory).copied()),
         }
     }
 
-    /// 手元のスキーマを指していない `project` が、設定のない所と同じように、`path` のスキーマを使ってよいなら、
-    /// その近さ。
+    /// `project` の中心と、その外側のディレクトリ。近い順の、[`Membership::closest`] の番号。
+    pub(super) fn around(&self, project: usize) -> impl Iterator<Item = usize> {
+        let directories = self.centers[project].ancestors();
+        directories.filter_map(|directory| self.around.get(directory).copied())
+    }
+
+    /// 手元のスキーマを指していない `project` が、設定のない所と同じように、スキーマを使ってよいファイルか。
     ///
-    /// 別の設定のものと、別の設定の方に近いものは使わない。モノレポの別のアプリの、同じ名前の型が混ざる。
-    pub(super) fn closeness(
-        &self,
-        project: usize,
-        path: &Path,
-        membership: &Membership,
-    ) -> Option<usize> {
+    /// 別の設定のものは使わない。モノレポの別のアプリの、同じ名前の型が混ざる。
+    pub(super) fn free(&self, project: usize) -> impl Fn(&Membership) -> bool {
         let directory = &self.projects[project].directory;
-        let is_free = match self.projects.get(membership.home) {
-            Some(home) => {
-                home.directory == *directory
+        let own = self.directories.get(directory).and_then(Option::as_ref);
+        let own = own.map_or(0..0, |own| own.projects.clone());
+        let unconfigured = self.unconfigured(directory);
+        move |membership| {
+            membership.home == unconfigured
+                || own.contains(&membership.home)
                     && membership.schemas.is_empty()
-                    && (membership.documents.is_empty() || membership.documents.contains(&project))
-            }
-            None => membership.home == self.unconfigured(directory),
-        };
-        if !is_free {
-            return None;
+                    && (membership.documents.is_empty()
+                        || membership.documents.binary_search(&project).is_ok())
         }
-        let center = self.centers[project].components();
-        let shared = center.zip(path.parent()?.components());
-        let own = shared.take_while(|(a, b)| a == b).count();
-        (own == membership.closeness).then_some(own)
     }
 
     /// いちばん近い設定のプロジェクト。
     ///
     /// その設定がこのファイルを指していなくても、ほかの設定が指していれば、そちらを選ぶ。
-    fn home(&self, path: &Path, schemas: &[usize], documents: &[usize]) -> (usize, Role) {
+    fn home(
+        &self,
+        path: &Path,
+        hits: &[Hit],
+        schemas: &[usize],
+        documents: &[usize],
+    ) -> (usize, Role) {
         let mut nearest = None;
         let mut is_known = true;
         let directories = path.ancestors().skip(1);
-        for range in directories.filter_map(|directory| self.directories.get(directory)) {
-            let Some(range) = range else {
+        for own in directories.filter_map(|directory| self.directories.get(directory)) {
+            let Some(own) = own else {
                 // 読めない設定があれば、外側の設定がはっきり指しているときだけ、外側のものとする。
                 is_known = false;
                 continue;
             };
-            for number in range.clone() {
-                let project = &self.projects[number];
-                if schemas.contains(&number) {
-                    return (number, Role::Schema);
+            for hit in hits
+                .iter()
+                .filter(|hit| own.projects.contains(&hit.project))
+            {
+                if hit.is(SCHEMA) {
+                    return (hit.project, Role::Schema);
                 }
-                let is_included = project.include.names(path) && !project.exclude.matches(path);
-                if is_included || documents.contains(&number) {
-                    return (number, Role::Document);
+                let is_included = hit.is(INCLUDE) && !hit.is(EXCLUDE);
+                if is_included || documents.binary_search(&hit.project).is_ok() {
+                    return (hit.project, Role::Document);
                 }
             }
             if is_known {
-                // 公式の実装と同じく、範囲を決めていない初めのもの。
-                let is_open =
-                    |project: &Project| project.include.is_empty() && project.exclude.is_empty();
-                let open = range.clone().find(|at| is_open(&self.projects[*at]));
-                nearest = Some(open.unwrap_or(range.start));
+                nearest = Some(own.open);
                 break;
             }
         }
@@ -280,27 +340,24 @@ impl Layout {
 
     /// 設定が名前で指しているファイル。あるとは限らない。
     pub fn named_files(&self) -> impl Iterator<Item = &Path> {
-        let projects = self.projects.iter();
-        projects.flat_map(|project| {
-            project
-                .schema
-                .literals()
-                .chain(project.documents.literals())
-        })
+        self.matcher.files(SCHEMA | DOCUMENTS)
     }
 
-    /// 作業フォルダーを順に見ても届かない所から始まるパターン。
-    pub fn outside(&self) -> impl Iterator<Item = &Pattern> {
-        let projects = self.projects.iter();
-        let globs = projects.flat_map(|project| {
-            project
-                .schema
-                .globs()
-                .iter()
-                .chain(project.documents.globs())
-        });
+    /// 作業フォルダーを順に見ても届かない所から始まる、パターンの始まり。重なることがある。
+    pub fn outside(&self) -> impl Iterator<Item = &Path> {
+        let bases = self.matcher.globs(SCHEMA | DOCUMENTS).map(Pattern::base);
         // 始まりの直下のファイルが見えるか。
-        globs.filter(|glob| !self.folders.shows(&glob.base().join("a")))
+        bases.filter(|base| !self.folders.shows(&base.join("a")))
+    }
+
+    /// 設定が、`path` かその中か、`path` を含むディレクトリを指しているか。作業フォルダーを順に見て届く所の
+    /// パターンは除く。
+    #[must_use]
+    pub fn points_to(&self, path: &Path) -> bool {
+        self.pointed.contains_key(path)
+            || path
+                .ancestors()
+                .any(|above| self.pointed.get(above) == Some(&true))
     }
 
     /// 名前だけでは索引に入れるか分からないので、別に見張る所。順に並べ、重ならない。
@@ -312,12 +369,9 @@ impl Layout {
         let files = self.named_files().filter(|path| !is_plain(path));
         let files = files.filter_map(|path| Some((path.parent()?, false)));
         let is_json = |glob: &Pattern| glob.extension().is_some_and(|name| name == "json");
-        let schemas = self
-            .projects
-            .iter()
-            .flat_map(|project| project.schema.globs());
-        let json = schemas.filter(|glob| is_json(glob));
-        let globs = self.outside().chain(json).map(|glob| (glob.base(), true));
+        let json = self.matcher.globs(SCHEMA).filter(|glob| is_json(glob));
+        let globs = self.outside().chain(json.map(Pattern::base));
+        let globs = globs.map(|base| (base, true));
         let watched = files.chain(globs).map(|(directory, is_deep)| Watched {
             directory: directory.to_owned(),
             is_deep,
@@ -339,19 +393,18 @@ impl Layout {
         if is_introspection(path) {
             return self.is_schema(path) || has_usual_name(path) && self.folders.shows(path);
         }
-        let is_document = |project: &Arc<Project>| project.documents.names(path);
         Language::of(path).is_some()
-            && (self.folders.collects(path)
-                || self.is_schema(path)
-                || self.projects.iter().any(is_document))
+            && (self.folders.collects(path) || {
+                let mut hits = self.matcher.find(path).into_iter();
+                hits.any(|hit| hit.is(SCHEMA) || hit.is(DOCUMENTS))
+            })
     }
 
     /// 設定がスキーマとして指しているか。
     #[must_use]
     pub fn is_schema(&self, path: &Path) -> bool {
-        self.projects
-            .iter()
-            .any(|project| project.schema.names(path))
+        let mut hits = self.matcher.find(path).into_iter();
+        hits.any(|hit| hit.is(SCHEMA))
     }
 }
 
@@ -360,11 +413,11 @@ impl Layout {
 /// 1 つの設定にいくつもあれば、それぞれのファイルのある所。分からなければ、設定のある所。
 fn center_directories(
     projects: &[Arc<Project>],
-    directories: &HashMap<PathBuf, Option<Range<usize>>>,
+    directories: &HashMap<PathBuf, Option<Configured>>,
 ) -> Vec<PathBuf> {
     let center = |project: &Arc<Project>| {
-        let range = directories.get(&project.directory).cloned().flatten();
-        let is_alone = range.is_none_or(|range| range.len() == 1);
+        let own = directories.get(&project.directory).and_then(Option::as_ref);
+        let is_alone = own.is_none_or(|own| own.projects.len() == 1);
         let common = project.documents.directory().filter(|_| !is_alone);
         let common = common.filter(|common| common.starts_with(&project.directory));
         common.unwrap_or_else(|| project.directory.clone())

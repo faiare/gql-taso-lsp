@@ -194,6 +194,8 @@ pub struct Schema {
     is_configured: bool,
     has_all_fragments: bool,
     has_all_uses: bool,
+    /// クエリの側の、[`FileSummary::sizes`] の合計。
+    count: usize,
 }
 
 /// スキーマの側の宣言。クエリを編集する間は、作り直さずに使い続ける。
@@ -206,6 +208,8 @@ pub(super) struct Declarations {
     is_closed: bool,
     /// [`FileSummary::hides_inputs`] のファイル。
     hiding_inputs: Vec<Arc<Path>>,
+    /// [`FileSummary::sizes`] の合計。
+    count: usize,
 }
 
 fn declared<T>(path: &Arc<Path>, item: &Arc<T>) -> Declared<T> {
@@ -220,24 +224,35 @@ impl Declarations {
     pub fn build<'a>(
         files: impl Iterator<Item = (&'a Arc<Path>, &'a Arc<FileSummary>)>,
         has_all: bool,
+        count: usize,
     ) -> Self {
         let mut found = Self {
             is_closed: has_all,
+            count,
             ..Self::default()
         };
         let mut applied: Vec<&Name> = Vec::new();
         for (path, file) in files {
             for item in &file.types {
                 let entry = found.types.entry(item.name.clone());
-                let entry = entry.or_insert_with(|| TypeEntry(Vec::new()));
-                entry.0.push(declared(path, item));
+                let entry = entry.or_insert_with(|| TypeEntry(Vec::with_capacity(1)));
                 for interface in &item.interfaces {
                     let known = found.implementers.entry(interface.name.clone());
                     let known = known.or_default();
-                    if !known.contains(&item.name) {
+                    // 前に書いてあれば、この型の、ほかの所にもある。少ない方から探す。
+                    let is_known = if known.len() <= entry.0.len() {
+                        known.contains(&item.name)
+                    } else {
+                        let is_same = |one: &Reference| one.name == interface.name;
+                        let mut parts = entry.0.iter();
+                        known.last() == Some(&item.name)
+                            || parts.any(|part| part.item.interfaces.iter().any(is_same))
+                    };
+                    if !is_known {
                         known.push(item.name.clone());
                     }
                 }
+                entry.0.push(declared(path, item));
             }
             for item in &file.directives {
                 let known = found.directives.entry(item.name.clone()).or_default();
@@ -258,20 +273,27 @@ impl Declarations {
             .all(|name| found.directives.contains_key(name) || is_builtin_directive(name));
         found
     }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
 }
 
 impl Schema {
-    /// `files` は、プロジェクトのすべてのファイル。ファイルの順。
+    /// `files` は、プロジェクトのすべてのファイル。ファイルの順。`is_whole` は、調べなかったファイルがないか。
     pub(super) fn build<'a>(
         declared_types: Arc<Declarations>,
         files: impl Iterator<Item = (&'a Arc<Path>, &'a Arc<FileSummary>)>,
         is_configured: bool,
+        is_whole: bool,
+        count: usize,
     ) -> Self {
         let mut schema = Self {
             declared: declared_types,
             is_configured,
-            has_all_fragments: true,
-            has_all_uses: true,
+            has_all_fragments: is_whole,
+            has_all_uses: is_whole,
+            count,
             ..Self::default()
         };
         for (path, file) in files {
@@ -287,6 +309,10 @@ impl Schema {
             schema.has_all_uses &= !file.is_broken && !file.hides_uses;
         }
         schema
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.count
     }
 
     pub(super) fn declarations(&self) -> &Arc<Declarations> {
@@ -358,7 +384,7 @@ impl Schema {
     /// 型 `owner` で選べる、名前が `name` のフィールド。書かれない `__typename` なども含む。
     #[must_use]
     pub fn field(&self, owner: &str, name: &str) -> Option<Part<'_, FieldSummary>> {
-        self.fields(owner).find(|(_, field)| *field.name == *name)
+        self.fields_named(owner, name).next()
     }
 
     /// [`Self::field`] の、重なった宣言のすべて。
@@ -367,8 +393,11 @@ impl Schema {
         owner: &str,
         name: &'n str,
     ) -> impl Iterator<Item = Part<'s, FieldSummary>> + use<'s, 'n> {
-        self.fields(owner)
-            .filter(move |(_, field)| *field.name == *name)
+        let parts = self.selected(owner).flat_map(TypeEntry::parts);
+        parts.flat_map(move |part| {
+            let found = part.item.fields.named(name);
+            found.map(|field| (&part.path, field))
+        })
     }
 
     /// 型 `owner` で選べるフィールド。書かれない `__typename` なども含む。
@@ -376,14 +405,18 @@ impl Schema {
         &'s self,
         owner: &str,
     ) -> impl Iterator<Item = Part<'s, FieldSummary>> + use<'s> {
+        self.selected(owner).flat_map(TypeEntry::fields)
+    }
+
+    /// 型 `owner` で選べるフィールドの書かれた型。
+    fn selected<'s>(&'s self, owner: &str) -> impl Iterator<Item = &'s TypeEntry> + use<'s> {
         let entry = self.ty(owner).filter(|entry| entry.kind().is_composite());
         let meta = entry.and_then(|_| BUILTINS.meta.get("Any"));
         let is_query = self
             .root(OperationKind::Query)
             .is_some_and(|root| **root == *owner);
         let root = BUILTINS.meta.get("Query").filter(|_| is_query);
-        let entries = entry.into_iter().chain(meta).chain(root);
-        entries.flat_map(TypeEntry::fields)
+        entry.into_iter().chain(meta).chain(root)
     }
 
     /// input `owner` の、名前が `name` のフィールド。

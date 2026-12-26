@@ -831,7 +831,12 @@ impl Server {
         });
     }
 
-    fn reloaded(&mut self, Reloaded { configs, mut files }: Reloaded) {
+    fn reloaded(&mut self, reloaded: Reloaded) {
+        let Reloaded {
+            configs,
+            mut files,
+            skipped,
+        } = reloaded;
         // 開いている文書は、ディスクより優先する。
         files.retain(|(path, _)| !self.snapshot.documents.contains_key(path));
         let index = Arc::make_mut(&mut self.snapshot.index);
@@ -842,6 +847,7 @@ impl Server {
             }
             None => index.apply(files),
         };
+        index.skip(&skipped);
         self.watch_named();
         self.finish_reading();
         if is_changed {
