@@ -1,6 +1,7 @@
 //! 字句解析。ソースのどこでも止まらず、読めない所は [`Kind::Invalid`] にする。
 
 use super::{ErrorKind, SyntaxError};
+use crate::embedded::Section;
 use crate::text::TextRange;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub enum Kind {
     Float,
     String,
     BlockString,
+    /// `${…}`。`user${id}` のように、すぐ隣に書かれた名前や数を含む。
+    Hole,
     /// 使えない文字。誤りは知らせ済み。
     Invalid,
     /// 終わり。
@@ -48,12 +51,15 @@ pub struct Lexed {
 
 /// `source` の `section` の中の字句。位置は `source` の先頭から数える。
 #[must_use]
-pub fn lex(source: &str, section: TextRange) -> Lexed {
-    let end = (section.end as usize).min(source.len());
+pub fn lex(source: &str, section: &Section) -> Lexed {
+    let end = (section.range.end as usize).min(source.len());
     let mut lexer = Lexer {
         bytes: &source.as_bytes()[..end],
         source,
-        at: (section.start as usize).min(end),
+        at: (section.range.start as usize).min(end),
+        holes: &section.holes,
+        is_template: section.is_template,
+        depth: 0,
         lexed: Lexed::default(),
     };
     lexer.run();
@@ -65,6 +71,11 @@ struct Lexer<'a> {
     /// 範囲の終わりまで。
     bytes: &'a [u8],
     at: usize,
+    /// まだ読んでいない `${…}`。
+    holes: &'a [TextRange],
+    is_template: bool,
+    /// 開いている括弧の数。
+    depth: usize,
     lexed: Lexed,
 }
 
@@ -89,13 +100,22 @@ impl Lexer<'_> {
     fn run(&mut self) {
         while let Some(byte) = self.peek(0) {
             let start = self.at;
+            if self.skip_hole() {
+                self.join(start);
+                continue;
+            }
+            match byte {
+                b'(' | b'[' | b'{' => self.depth += 1,
+                b')' | b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
             let punctuator = match byte {
                 b' ' | b'\t' | b'\n' | b'\r' | b',' => {
                     self.at += 1;
                     continue;
                 }
                 b'#' => {
-                    self.skip_while(|byte| byte != b'\n' && byte != b'\r');
+                    self.comment();
                     let comment = TextRange::at(start, self.at - start);
                     self.lexed.comments.push(comment);
                     continue;
@@ -115,7 +135,11 @@ impl Lexer<'_> {
                 b'}' => Kind::BraceR,
                 _ => {
                     let kind = self.long(byte, start);
-                    if let Some(kind) = kind {
+                    if matches!(kind, Some(Kind::Name | Kind::Int | Kind::Float))
+                        && self.skip_hole()
+                    {
+                        self.join(start);
+                    } else if let Some(kind) = kind {
                         self.push(kind, start);
                     }
                     continue;
@@ -138,7 +162,106 @@ impl Lexer<'_> {
         }
     }
 
-    /// 2 文字以上になりうる字句。BOM なら `None`。
+    // テンプレート。
+
+    /// `${…}` の始まりにいれば、読み飛ばす。
+    fn skip_hole(&mut self) -> bool {
+        while let [hole, rest @ ..] = self.holes {
+            let start = hole.start as usize;
+            if start > self.at {
+                return false;
+            }
+            self.holes = rest;
+            if start == self.at {
+                self.at = (hole.end as usize).min(self.bytes.len());
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `start` から読んだ `${…}` を、すぐ後ろに続く文字と合わせて 1 つの字句にする。
+    fn join(&mut self, start: usize) {
+        loop {
+            if self.skip_hole() {
+                continue;
+            }
+            let before = self.at;
+            self.skip_while(is_name);
+            let word = &self.source[before..self.at];
+            // 定義の並びの所では、`${Fragment}query` の `query` は、次の定義。
+            if self.depth == 0 && super::parser::is_definition_keyword(word) {
+                self.at = before;
+            }
+            if self.at == before {
+                break;
+            }
+        }
+        self.push(Kind::Hole, start);
+    }
+
+    /// `#` から行末まで。
+    fn comment(&mut self) {
+        while let Some(byte) = self.peek(0) {
+            if self.skip_hole() {
+                continue;
+            }
+            match byte {
+                b'\n' | b'\r' => return,
+                b'\\' if self.is_template => match self.peek(1) {
+                    Some(b'n' | b'r') => return,
+                    _ => self.skip_pair(),
+                },
+                _ => self.at += 1,
+            }
+        }
+    }
+
+    /// `\` と、その次の文字。
+    fn skip_pair(&mut self) {
+        let next = self.source[self.at + 1..self.bytes.len()].chars().next();
+        self.at += 1 + next.map_or(0, char::len_utf8);
+    }
+
+    /// 文字列の外の、JavaScript のエスケープ。空白か、記号の前の `\` だけなら `None`。
+    fn template_escape(&mut self, start: usize) -> Option<Kind> {
+        match self.peek(1) {
+            Some(b'n' | b'r' | b't' | b'\n' | b'\r') => self.at += 2,
+            // `\"a\"` は、`"a"` と同じ。
+            Some(b'"') => {
+                self.at += 2;
+                while let Some(byte) = self.peek(0) {
+                    if self.skip_hole() {
+                        continue;
+                    }
+                    match byte {
+                        b'\n' | b'\r' => break,
+                        b'\\' => {
+                            let is_end = self.peek(1) == Some(b'"');
+                            self.skip_pair();
+                            if is_end {
+                                return Some(Kind::String);
+                            }
+                        }
+                        _ => self.at += 1,
+                    }
+                }
+                self.error(start, ErrorKind::UnterminatedString);
+                return Some(Kind::String);
+            }
+            Some(next) if next.is_ascii_punctuation() && !matches!(next, b'\\' | b'`') => {
+                self.at += 1;
+            }
+            _ => {
+                self.skip_pair();
+                self.error(start, ErrorKind::UnexpectedCharacter);
+                return Some(Kind::Invalid);
+            }
+        }
+        None
+    }
+
+    /// 2 文字以上になりうる字句。空白と同じものなら `None`。
     fn long(&mut self, byte: u8, start: usize) -> Option<Kind> {
         match byte {
             _ if is_name_start(byte) => {
@@ -152,6 +275,7 @@ impl Lexer<'_> {
             b'"' if self.bytes[start..].starts_with(b"\"\"\"") => Some(self.block_string(start)),
             b'"' => Some(self.string(start)),
             b'-' | b'0'..=b'9' => Some(self.number(start)),
+            b'\\' if self.is_template => self.template_escape(start),
             _ if self.bytes[start..].starts_with("\u{feff}".as_bytes()) => {
                 self.at += '\u{feff}'.len_utf8();
                 None
@@ -201,7 +325,12 @@ impl Lexer<'_> {
             self.skip_while(|byte| is_name(byte) || byte == b'.');
             is_valid = false;
         }
-        if !is_valid {
+        // `-${n}` の続きは分からない。
+        let is_at_hole = self
+            .holes
+            .first()
+            .is_some_and(|hole| hole.start as usize == self.at);
+        if !is_valid && !is_at_hole {
             self.error(start, ErrorKind::InvalidNumber);
         }
         kind
@@ -209,15 +338,36 @@ impl Lexer<'_> {
 
     fn string(&mut self, start: usize) -> Kind {
         self.at += 1;
+        let mut raw_end = None;
         loop {
+            if self.skip_hole() {
+                continue;
+            }
             match self.peek(0) {
                 None | Some(b'\n' | b'\r') => {
+                    // `\` をそのまま渡すものには、`"a\\"` で閉じている。
+                    if let Some(end) = raw_end {
+                        self.at = end;
+                        return Kind::String;
+                    }
                     self.error(start, ErrorKind::UnterminatedString);
                     return Kind::String;
                 }
                 Some(b'"') => {
                     self.at += 1;
                     return Kind::String;
+                }
+                Some(b'\\') if self.is_template => {
+                    // `\\"` が `\"` に、`\\n` が `\n` になる。1 つの `\` は、置き換える前と後のどちらで
+                    // 読まれるか分からないので、誤りにしない。
+                    let is_backslash = self.peek(1) == Some(b'\\');
+                    self.skip_pair();
+                    if is_backslash && self.peek(0) == Some(b'"') {
+                        self.at += 1;
+                        raw_end.get_or_insert(self.at);
+                    } else if is_backslash && self.peek(0) == Some(b'\\') {
+                        self.skip_pair();
+                    }
                 }
                 Some(b'\\') => self.escape(),
                 Some(_) => self.at += 1,
@@ -289,6 +439,9 @@ impl Lexer<'_> {
     fn block_string(&mut self, start: usize) -> Kind {
         self.at += 3;
         loop {
+            if self.skip_hole() {
+                continue;
+            }
             let rest = &self.bytes[self.at..];
             if rest.is_empty() {
                 self.error(start, ErrorKind::UnterminatedString);
@@ -311,7 +464,7 @@ mod tests {
     use super::*;
 
     fn kinds(source: &str) -> (Vec<Kind>, Vec<ErrorKind>) {
-        let lexed = lex(source, TextRange::at(0, source.len()));
+        let lexed = lex(source, &Section::whole(source));
         (
             lexed.tokens.iter().map(|token| token.kind).collect(),
             lexed.errors.into_iter().map(|error| error.kind).collect(),
@@ -377,7 +530,11 @@ mod tests {
 
     #[test]
     fn only_the_section_is_read() {
-        let lexed = lex("a b c d", TextRange::new(2, 5));
+        let section = Section {
+            range: TextRange::new(2, 5),
+            ..Section::default()
+        };
+        let lexed = lex("a b c d", &section);
         assert_eq!(lexed.tokens.len(), 3);
         assert_eq!(lexed.tokens[0].range, TextRange::new(2, 3));
         assert_eq!(lexed.tokens[2].range, TextRange::new(5, 5));

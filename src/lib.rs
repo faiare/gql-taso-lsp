@@ -3,6 +3,7 @@
 pub mod declarations;
 pub mod describe;
 pub mod diagnostics;
+pub mod embedded;
 pub mod folders;
 pub mod index;
 pub mod locale;

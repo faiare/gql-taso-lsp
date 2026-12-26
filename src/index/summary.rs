@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use foldhash::{HashSet, HashSetExt as _};
 
+use crate::syntax::Tree;
 use crate::syntax::ast::{self, Definition, DirectiveLocation, OperationKind, TypeKind};
-use crate::syntax::{Tree, strings};
 use crate::text::TextRange;
 
 /// 名前。1 つのファイルの中では、同じ文字列を共有する。
@@ -23,7 +23,7 @@ pub struct FileSummary {
     pub fragments: Vec<Arc<FragmentSummary>>,
     /// スキーマの側で使っているディレクティブの名前。重ならない。
     pub applied: Vec<Name>,
-    /// 構文の誤りがあり、読めていない宣言があるかもしれない。
+    /// 構文の誤りか、スキーマの中の `${…}` があり、読めていない宣言があるかもしれない。
     pub is_broken: bool,
 }
 
@@ -195,7 +195,7 @@ pub fn summarize(tree: &Tree) -> FileSummary {
         known: HashSet::new(),
     };
     let mut file = FileSummary {
-        is_broken: !tree.errors.is_empty(),
+        is_broken: !tree.errors.is_empty() || has_hidden_declarations(tree),
         ..FileSummary::default()
     };
     let mut applied = HashSet::new();
@@ -274,6 +274,22 @@ pub fn summarize(tree: &Tree) -> FileSummary {
     file
 }
 
+/// スキーマの文書に、`${…}` があるか。クエリの側のものは、フラグメントなので関わらない。
+fn has_hidden_declarations(tree: &Tree) -> bool {
+    let mut sections = tree.sections.iter();
+    sections.any(|section| {
+        let mut definitions = tree.document.definitions.iter();
+        !section.holes.is_empty()
+            && definitions.any(|definition| {
+                section.range.contains_range(definition.range())
+                    && !matches!(
+                        definition,
+                        Definition::Operation(_) | Definition::Fragment(_)
+                    )
+            })
+    })
+}
+
 fn description(string: Option<ast::StringValue>) -> Option<TextRange> {
     string.map(|string| string.range)
 }
@@ -349,7 +365,7 @@ impl Names<'_> {
         let reason = arguments.find(|argument| tree.text(argument.name) == "reason");
         Some(match reason.and_then(|reason| reason.value.as_ref()) {
             Some(ast::Value::String(string)) => {
-                let reason = strings::value(&tree.source, *string);
+                let reason = tree.string(*string);
                 self.share(&reason)
             }
             _ => self.share(""),
