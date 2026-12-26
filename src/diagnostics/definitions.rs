@@ -262,7 +262,7 @@ fn extension(checker: &Checker, node: &TypeDefinition, name: &str) {
         let repair = Repair::Replace(vec![kind.to_owned()]);
         checker.add(
             Diagnostic::error(node.keyword, "mismatched-extension", message)
-                .repaired(Some(repair).filter(|_| kinds.len() == 1)),
+                .repaired((kinds.len() == 1).then_some(repair)),
         );
     }
 }

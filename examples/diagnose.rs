@@ -17,6 +17,9 @@ use gql_taso_lsp::sources::Sources;
 use gql_taso_lsp::syntax::{Language, Tree};
 use rayon::prelude::*;
 
+/// ファイルごとの、`[code, 始まり, 終わり]`。
+type Found = BTreeMap<String, Vec<(&'static str, u32, u32)>>;
+
 struct Files(HashMap<PathBuf, Arc<Tree>>);
 
 impl Sources for Files {
@@ -64,6 +67,6 @@ fn main() {
         });
         found.collect()
     });
-    let found: Vec<BTreeMap<String, Vec<(&str, u32, u32)>>> = found.collect();
+    let found: Vec<Found> = found.collect();
     println!("{}", serde_json::json!(found));
 }
