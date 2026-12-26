@@ -12,8 +12,8 @@ use std::sync::Arc;
 pub use schema::{BUILTIN_SOURCE, Declared, META_SOURCE, Part, Schema, TypeEntry};
 pub use summary::{
     DirectiveSummary, FieldSummary, FileSummary, FragmentSummary, InputSummary, Name,
-    OperationSummary, Reference, SchemaSummary, TypeRef, TypeSummary, ValueSummary, Wrapper,
-    summarize,
+    OperationSummary, Reference, SchemaSummary, TypeRef, TypeSummary, TypeView, ValueSummary,
+    Wrapper, summarize, type_ref,
 };
 
 use crate::folders::Folders;

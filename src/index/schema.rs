@@ -168,6 +168,7 @@ pub struct Schema {
     implementers: HashMap<Name, Vec<Name>>,
     fragments: HashMap<Name, Vec<Declared<FragmentSummary>>>,
     operations: Vec<Declared<OperationSummary>>,
+    is_readable: bool,
     is_closed: bool,
 }
 
@@ -177,7 +178,7 @@ impl Schema {
         files: impl Iterator<Item = (&'a Arc<Path>, &'a Arc<FileSummary>)>,
     ) -> Self {
         let mut schema = Self {
-            is_closed: true,
+            is_readable: true,
             ..Self::default()
         };
         let mut applied: Vec<&Name> = Vec::new();
@@ -217,12 +218,18 @@ impl Schema {
                 .schemas
                 .extend(schemas.map(|item| (path.clone(), item.clone())));
             applied.extend(&file.applied);
-            schema.is_closed &= !file.is_broken;
+            schema.is_readable &= !file.is_broken;
         }
-        schema.is_closed &= applied
-            .into_iter()
-            .all(|name| !schema.directive(name).is_empty());
+        let mut applied = applied.into_iter();
+        schema.is_closed =
+            schema.is_readable && applied.all(|name| !schema.directive(name).is_empty());
         schema
+    }
+
+    /// どのファイルにも、構文の誤りがないか。あれば、読めていない宣言や使用があるかもしれない。
+    #[must_use]
+    pub fn is_readable(&self) -> bool {
+        self.is_readable
     }
 
     /// 知らない名前を誤りと言えるほど、宣言が揃っているか。

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use foldhash::{HashSet, HashSetExt as _};
 
+use crate::frameworks::rewrites_field;
 use crate::syntax::ast::{self, Definition, DirectiveLocation, OperationKind, TypeKind};
 use crate::syntax::{Tree, strings};
 use crate::text::TextRange;
@@ -34,7 +35,7 @@ pub struct Reference {
     pub range: TextRange,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Wrapper {
     List,
     NonNull,
@@ -59,18 +60,63 @@ impl TypeRef {
     /// 書き方が同じか。位置は比べない。
     #[must_use]
     pub fn is_same(&self, other: &Self) -> bool {
-        self.name == other.name && self.wrappers == other.wrappers
+        self.view() == other.view()
+    }
+
+    #[must_use]
+    pub fn view(&self) -> TypeView<'_> {
+        TypeView {
+            name: &self.name,
+            wrappers: &self.wrappers,
+        }
     }
 }
 
 impl fmt::Display for TypeRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for wrapper in &self.wrappers {
+        self.view().fmt(f)
+    }
+}
+
+/// [`TypeRef`] の、外側を外していける写し。位置は持たない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TypeView<'a> {
+    pub name: &'a str,
+    pub wrappers: &'a [Wrapper],
+}
+
+impl TypeView<'_> {
+    #[must_use]
+    pub fn is_non_null(self) -> bool {
+        self.wrappers.first() == Some(&Wrapper::NonNull)
+    }
+
+    /// 外側の `!` を外したもの。
+    #[must_use]
+    pub fn nullable(self) -> Self {
+        let wrappers = self.wrappers.strip_prefix(&[Wrapper::NonNull]);
+        Self {
+            wrappers: wrappers.unwrap_or(self.wrappers),
+            ..self
+        }
+    }
+
+    /// リストの要素の型。外側がリストでなければ `None`。
+    #[must_use]
+    pub fn item(self) -> Option<Self> {
+        let wrappers = self.wrappers.strip_prefix(&[Wrapper::List])?;
+        Some(Self { wrappers, ..self })
+    }
+}
+
+impl fmt::Display for TypeView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for wrapper in self.wrappers {
             if *wrapper == Wrapper::List {
                 f.write_str("[")?;
             }
         }
-        f.write_str(&self.name)?;
+        f.write_str(self.name)?;
         for wrapper in self.wrappers.iter().rev() {
             f.write_str(match wrapper {
                 Wrapper::List => "]",
@@ -110,6 +156,8 @@ pub struct FieldSummary {
     pub directives: Box<[Name]>,
     /// `@deprecated` の理由。理由を書いていなければ空。
     pub deprecated: Option<Name>,
+    /// ディレクティブが書き換えるので、結果の型と引数は、書かれたとおりではない。
+    pub is_rewritten: bool,
 }
 
 /// 引数か、input のフィールド。
@@ -274,6 +322,16 @@ pub fn summarize(tree: &Tree) -> FileSummary {
     file
 }
 
+/// 構文木に書かれた型。書きかけなら `None`。
+#[must_use]
+pub fn type_ref(tree: &Tree, ty: &ast::Type) -> Option<TypeRef> {
+    let mut names = Names {
+        tree,
+        known: HashSet::new(),
+    };
+    names.type_ref(Some(ty))
+}
+
 fn description(string: Option<ast::StringValue>) -> Option<TextRange> {
     string.map(|string| string.range)
 }
@@ -356,6 +414,15 @@ impl Names<'_> {
         })
     }
 
+    fn is_rewritten(&self, nodes: &[ast::Directive]) -> bool {
+        nodes.iter().any(|node| {
+            let mut arguments = node.arguments.items.iter();
+            let has_type = arguments.any(|argument| self.tree.text(argument.name) == "type");
+            node.name
+                .is_some_and(|name| rewrites_field(self.tree.text(name), has_type))
+        })
+    }
+
     fn inputs(
         &mut self,
         nodes: &[ast::InputValueDefinition],
@@ -387,6 +454,7 @@ impl Names<'_> {
             ty: self.type_ref(field.ty.as_ref()),
             directives: self.applied(&field.directives, applied),
             deprecated: self.deprecated(&field.directives),
+            is_rewritten: self.is_rewritten(&field.directives),
         });
         let fields = fields.collect();
         let values = node.values.iter().map(|value| ValueSummary {

@@ -6,6 +6,7 @@ use lsp_types::{
     WorkspaceServerCapabilities,
 };
 
+use super::actions;
 use super::folders;
 use super::query::Client;
 
@@ -21,6 +22,7 @@ pub fn initialize_result(client: Client, has_folders: bool) -> InitializeResult 
                     ..TextDocumentSyncOptions::default()
                 },
             )),
+            code_action_provider: actions::capabilities(client),
             diagnostic_provider: Some(DiagnosticServerCapabilities::Options(DiagnosticOptions {
                 // 宣言を直すと、それを使うファイルの誤りも変わる。
                 inter_file_dependencies: true,

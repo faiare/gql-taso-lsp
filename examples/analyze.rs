@@ -5,14 +5,34 @@
 //! 速度を比べるときは、`/usr/bin/time -l` の命令数を見る。
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use gql_taso_lsp::diagnostics::diagnose;
+use gql_taso_lsp::diagnostics::{Target, diagnose};
 use gql_taso_lsp::folders::Folders;
-use gql_taso_lsp::index::Index;
+use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, Index};
 use gql_taso_lsp::locale::Locale;
 use gql_taso_lsp::project::{read_tree, source_files_in, summarize_files};
+use gql_taso_lsp::sources::Sources;
+use gql_taso_lsp::syntax::{Language, Tree};
+
+/// ディスクのファイルを、そのまま読む。
+struct Disk;
+
+impl Sources for Disk {
+    fn text(&self, path: &Path) -> Option<Arc<str>> {
+        Some(self.tree(path)?.source.clone())
+    }
+
+    fn tree(&self, path: &Path) -> Option<Arc<Tree>> {
+        if path == Path::new(BUILTIN) {
+            return Some(Arc::new(Tree::parse(BUILTIN_SOURCE, Language::GraphQl)));
+        }
+        read_tree(path).map(Arc::new)
+    }
+}
 
 fn main() {
     let (options, directories): (Vec<_>, Vec<_>) = env::args()
@@ -32,7 +52,13 @@ fn main() {
             let Some(tree) = read_tree(path) else {
                 continue;
             };
-            let found = diagnose(&tree, Locale::English);
+            let target = Target {
+                path,
+                tree: &tree,
+                schema: index.schema(path),
+                sources: &Disk,
+            };
+            let found = diagnose(target, Locale::English, &AtomicBool::new(false));
             errors += found.len();
             for error in found.iter().filter(|_| shows_errors) {
                 let before = &tree.source[..error.range.start as usize];

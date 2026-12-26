@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use lsp_server::{ErrorCode, ResponseError};
-use lsp_types::request::{DocumentDiagnosticRequest, GotoDefinition, Request};
-use lsp_types::{Position, TextDocumentPositionParams, Uri};
-use serde_json::Value;
+use lsp_types::request::{CodeActionRequest, DocumentDiagnosticRequest, GotoDefinition, Request};
+use lsp_types::{DiagnosticTag, Position, TextDocumentPositionParams, Uri};
+use serde_json::{Value, json};
 
 use super::position::Encoding;
-use super::{definition, diagnostics, uri};
+use super::{actions, definition, diagnostics, uri};
 use crate::folders::Folders;
 use crate::index::{BUILTIN, BUILTIN_SOURCE, Index};
 use crate::locale::Locale;
@@ -82,16 +82,38 @@ pub struct Client {
     pub encoding: Encoding,
     /// 定義を `LocationLink` で受け取る。
     pub definition_links: bool,
+    /// コードアクションを `CodeAction` で受け取る。
+    pub code_actions: bool,
+    /// コードアクションの `isPreferred` を受け取る。
+    pub prefers_actions: bool,
+    /// 誤りに、関連する場所を添えられる。
+    pub related_information: bool,
+    pub deprecated_tag: bool,
+    pub unnecessary_tag: bool,
 }
 
 impl Client {
     /// `params` は、`initialize` のパラメーターの、届いたままの形。
     pub fn new(params: &Value) -> Self {
         let capabilities = &params["capabilities"];
+        let document = &capabilities["textDocument"];
+        // 3.17 には `diagnostic` の下の宣言がなく、`publishDiagnostics` の下だけにある。
+        let diagnostics = [&document["diagnostic"], &document["publishDiagnostics"]];
+        let accepts_tag = |tag: DiagnosticTag| {
+            let mut tags = diagnostics.iter().map(|one| &one["tagSupport"]["valueSet"]);
+            tags.any(|tags| includes(tags, &json!(tag)))
+        };
         Self {
             locale: locale(params),
             encoding: Encoding::choose(&capabilities["general"]["positionEncodings"]),
-            definition_links: capabilities["textDocument"]["definition"]["linkSupport"] == true,
+            definition_links: document["definition"]["linkSupport"] == true,
+            code_actions: document["codeAction"]["codeActionLiteralSupport"].is_object(),
+            prefers_actions: document["codeAction"]["isPreferredSupport"] == true,
+            related_information: diagnostics
+                .iter()
+                .any(|one| one["relatedInformation"] == true),
+            deprecated_tag: accepts_tag(DiagnosticTag::DEPRECATED),
+            unnecessary_tag: accepts_tag(DiagnosticTag::UNNECESSARY),
         }
     }
 }
@@ -112,6 +134,7 @@ pub fn includes(list: &Value, value: &Value) -> bool {
 /// 尋ねられたこと。
 #[derive(Clone)]
 pub enum Kind {
+    Actions(actions::Asked),
     Diagnostics,
     Definition(Position),
 }
@@ -149,6 +172,10 @@ pub fn read(
         )
     };
     Some(match method {
+        CodeActionRequest::METHOD => match actions::Asked::read(&params) {
+            Ok((uri, asked)) => Ok(about(&uri, Kind::Actions(asked), json!([]))),
+            Err(cause) => Err(error(ErrorCode::InvalidParams, &cause.to_string())),
+        },
         GotoDefinition::METHOD => parsed::<GotoDefinition>(params)
             .map(|params| at(params.text_document_position_params, Kind::Definition)),
         DocumentDiagnosticRequest::METHOD => {
@@ -194,7 +221,7 @@ impl Query {
     /// 多くのファイルを読むので、時間がかかりうるか。
     pub fn is_slow(&self) -> bool {
         match self.kind {
-            Kind::Diagnostics | Kind::Definition(_) => false,
+            Kind::Actions(_) | Kind::Diagnostics | Kind::Definition(_) => false,
         }
     }
 
@@ -202,7 +229,7 @@ impl Query {
     pub fn survives_edits(&self) -> bool {
         match self.kind {
             Kind::Diagnostics => true,
-            Kind::Definition(_) => false,
+            Kind::Actions(_) | Kind::Definition(_) => false,
         }
     }
 
@@ -211,12 +238,17 @@ impl Query {
         &self,
         snapshot: &Snapshot,
         client: Client,
-        _cancelled: &AtomicBool,
+        cancelled: &AtomicBool,
     ) -> Result<Answer, ResponseError> {
-        match self.kind {
-            Kind::Diagnostics => Ok(diagnostics::report(snapshot, &self.path, client).into()),
+        match &self.kind {
+            Kind::Actions(asked) => {
+                Ok(actions::answer(snapshot, &self.path, client, asked, cancelled).into())
+            }
+            Kind::Diagnostics => {
+                Ok(diagnostics::report(snapshot, &self.path, client, cancelled).into())
+            }
             Kind::Definition(position) => {
-                Ok(definition::answer(snapshot, &self.path, position, client).into())
+                Ok(definition::answer(snapshot, &self.path, *position, client).into())
             }
         }
     }

@@ -3,6 +3,7 @@
 //! 状態を変えるのはメインループだけで、入力と裏の仕事の結果を 1 本の列（[`Event`]）で受け取る。
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
+mod actions;
 mod capabilities;
 mod definition;
 mod diagnostics;
