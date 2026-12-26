@@ -575,6 +575,15 @@ fn patterns_that_almost_match_are_given_up_quickly() {
     open("almost", &written("almost", &files));
 }
 
+/// フィールドを 1 つずつ探すと、数の 2 乗になる。
+#[test]
+fn many_fields_are_selected_quickly() {
+    let schema = format!("type Query {{ {} }}", many("field#: Int ", 30_000));
+    let query = format!("{{ {} }}", many("field# ", 30_000));
+    let found = count(&[("a.graphql", &query), ("schema.graphql", &schema)]);
+    assert_eq!(found, 0);
+}
+
 #[test]
 fn many_types_of_one_interface_are_declared_quickly() {
     let types = "type T# implements I { a: Int }\nextend type T# implements I { b: Int }\n";

@@ -3,6 +3,7 @@
 //! 説明と既定の値は、範囲だけを持つ。読むときは、ソースから取り出す。
 
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use foldhash::{HashSet, HashSetExt as _};
@@ -182,10 +183,68 @@ pub struct TypeSummary {
     pub description: Option<TextRange>,
     pub interfaces: Box<[Reference]>,
     pub directives: Box<[Name]>,
-    pub fields: Box<[FieldSummary]>,
+    pub fields: Fields,
     pub inputs: Box<[InputSummary]>,
     pub values: Box<[ValueSummary]>,
     pub members: Box<[Reference]>,
+}
+
+/// 書かれた順のフィールド。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fields {
+    all: Box<[FieldSummary]>,
+    /// [`Self::WIDE`] より多いときの、`all` の番号を名前の順に並べたもの。少なければ空。
+    by_name: Box<[u32]>,
+}
+
+impl Fields {
+    /// 名前で引けるようにする数。少ないうちは、順に見ても変わらない。
+    const WIDE: usize = 1000;
+
+    #[must_use]
+    pub fn new(all: Box<[FieldSummary]>) -> Self {
+        let mut by_name = Vec::new();
+        if all.len() > Self::WIDE {
+            by_name.extend((0..).take(all.len()));
+            // 同じ名前のものは、書かれた順のまま。
+            by_name.sort_by(|a: &u32, b| all[*a as usize].name.cmp(&all[*b as usize].name));
+        }
+        Self {
+            all,
+            by_name: by_name.into(),
+        }
+    }
+
+    /// 名前が `name` のもの。書かれた順。
+    pub fn named(&self, name: &str) -> impl Iterator<Item = &FieldSummary> {
+        let field = |at: &u32| &self.all[*at as usize];
+        let start = self.by_name.partition_point(|at| *field(at).name < *name);
+        let known = self.by_name[start..].iter().map(field);
+        let known = known.take_while(move |field| *field.name == *name);
+        let all = if self.by_name.is_empty() {
+            &self.all[..]
+        } else {
+            &[]
+        };
+        known.chain(all.iter().filter(move |field| *field.name == *name))
+    }
+}
+
+impl<'a> IntoIterator for &'a Fields {
+    type Item = &'a FieldSummary;
+    type IntoIter = std::slice::Iter<'a, FieldSummary>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.all.iter()
+    }
+}
+
+impl Deref for Fields {
+    type Target = [FieldSummary];
+
+    fn deref(&self) -> &[FieldSummary] {
+        &self.all
+    }
 }
 
 /// type か interface のフィールド。
@@ -523,7 +582,7 @@ impl Names<'_> {
             deprecated: self.deprecated(&field.directives),
             is_rewritten: self.is_rewritten(&field.directives),
         });
-        let fields = fields.collect();
+        let fields = Fields::new(fields.collect());
         let values = node.values.iter().map(|value| ValueSummary {
             name: self.get(value.name),
             name_range: value.name.range,

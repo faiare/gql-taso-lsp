@@ -384,7 +384,7 @@ impl Schema {
     /// 型 `owner` で選べる、名前が `name` のフィールド。書かれない `__typename` なども含む。
     #[must_use]
     pub fn field(&self, owner: &str, name: &str) -> Option<Part<'_, FieldSummary>> {
-        self.fields(owner).find(|(_, field)| *field.name == *name)
+        self.fields_named(owner, name).next()
     }
 
     /// [`Self::field`] の、重なった宣言のすべて。
@@ -393,8 +393,11 @@ impl Schema {
         owner: &str,
         name: &'n str,
     ) -> impl Iterator<Item = Part<'s, FieldSummary>> + use<'s, 'n> {
-        self.fields(owner)
-            .filter(move |(_, field)| *field.name == *name)
+        let parts = self.selected(owner).flat_map(TypeEntry::parts);
+        parts.flat_map(move |part| {
+            let found = part.item.fields.named(name);
+            found.map(|field| (&part.path, field))
+        })
     }
 
     /// 型 `owner` で選べるフィールド。書かれない `__typename` なども含む。
@@ -402,14 +405,18 @@ impl Schema {
         &'s self,
         owner: &str,
     ) -> impl Iterator<Item = Part<'s, FieldSummary>> + use<'s> {
+        self.selected(owner).flat_map(TypeEntry::fields)
+    }
+
+    /// 型 `owner` で選べるフィールドの書かれた型。
+    fn selected<'s>(&'s self, owner: &str) -> impl Iterator<Item = &'s TypeEntry> + use<'s> {
         let entry = self.ty(owner).filter(|entry| entry.kind().is_composite());
         let meta = entry.and_then(|_| BUILTINS.meta.get("Any"));
         let is_query = self
             .root(OperationKind::Query)
             .is_some_and(|root| **root == *owner);
         let root = BUILTINS.meta.get("Query").filter(|_| is_query);
-        let entries = entry.into_iter().chain(meta).chain(root);
-        entries.flat_map(TypeEntry::fields)
+        entry.into_iter().chain(meta).chain(root)
     }
 
     /// input `owner` の、名前が `name` のフィールド。

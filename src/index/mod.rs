@@ -22,7 +22,7 @@ pub use schema::{
     is_builtin_type,
 };
 pub use summary::{
-    DirectiveSummary, FieldSummary, FileSummary, FragmentSummary, InputSummary, Name,
+    DirectiveSummary, FieldSummary, Fields, FileSummary, FragmentSummary, InputSummary, Name,
     OperationSummary, Reference, SchemaSummary, TypeRef, TypeSummary, TypeView, ValueSummary,
     Wrapper, summarize, type_ref, unwrapped,
 };
