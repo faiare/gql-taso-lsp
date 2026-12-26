@@ -95,6 +95,13 @@ extend type Elsewhere { a: Int }
             DefaultRoot,
             "Mutation",
         ),
+        // object でなければ、ルートの型の誤りになる。
+        (
+            "query ($r: Ro$0le) { a }",
+            "Mutation",
+            DefaultRoot,
+            "Mutation",
+        ),
         ("fragment F on Us$0er { id }", "a-b", InvalidName, "a-b"),
         ("fragment F on Us$0er { id }", "", InvalidName, ""),
         ("fragment F on Us$0er { id }", "1a", InvalidName, "1a"),
