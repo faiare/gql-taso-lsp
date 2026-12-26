@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::path::Path;
 
 use lsp_types::{FoldingRange, FoldingRangeKind};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::position::Positions;
 use super::query::{Client, Snapshot};
@@ -32,10 +32,8 @@ impl Folding {
     }
 }
 
-pub fn answer(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
-    let Some(tree) = snapshot.tree(path) else {
-        return Value::Null;
-    };
+pub fn answer(snapshot: &Snapshot, path: &Path, client: Client) -> Option<Vec<FoldingRange>> {
+    let tree = snapshot.tree(path)?;
     let source = &*tree.source;
     let folds: Vec<_> = folds(&tree)
         .into_iter()
@@ -75,5 +73,5 @@ pub fn answer(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
         found.truncate(limit);
         found.sort_by_key(|fold| (fold.start_line, fold.start_character));
     }
-    json!(found)
+    Some(found)
 }

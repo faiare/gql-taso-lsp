@@ -109,8 +109,8 @@ pub fn rename(
         return Err(error(ErrorCode::RequestFailed, &message));
     };
     Ok(Answer {
-        value: json!(edit),
         notice: writer.notice(&renamed),
+        ..edit.into()
     })
 }
 

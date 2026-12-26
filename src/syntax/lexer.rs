@@ -454,6 +454,11 @@ impl Lexer<'_> {
                 return Kind::BlockString;
             } else {
                 self.at += 1;
+                // 長い説明が多い。`${…}` の始まりは、飛び越えない。
+                let end = self.holes.first().map(|hole| hole.start as usize);
+                let rest = &self.bytes[self.at..end.unwrap_or(self.bytes.len()).max(self.at)];
+                let plain = rest.iter().position(|byte| matches!(byte, b'"' | b'\\'));
+                self.at += plain.unwrap_or(rest.len());
             }
         }
     }

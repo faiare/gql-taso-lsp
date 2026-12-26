@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{BufReader, Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -103,6 +104,12 @@ impl Client {
     pub fn write(&mut self, body: &str) {
         write!(self.input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         self.input.flush().unwrap();
+    }
+
+    /// サーバーへの入力を閉じる。
+    pub fn close_input(&mut self) {
+        let (_, writer) = std::io::pipe().unwrap();
+        self.input = OwnedFd::from(writer).into();
     }
 
     pub fn notify(&mut self, method: &str, params: &Value) {

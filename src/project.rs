@@ -60,53 +60,34 @@ pub fn is_source(path: &Path) -> bool {
     Language::of(path).is_some()
 }
 
-/// `folders` の下の、索引に入れるファイルすべて。設定は見ない。順に並べ、重なる所のものは 1 度だけ入れる。
-#[must_use]
-pub fn source_files_in(folders: &Folders) -> Vec<PathBuf> {
-    let files = find_in(folders).sources.into_iter();
-    files.filter(|path| folders.collects(path)).collect()
-}
-
-/// `path` の指すファイルのうち、`folders` の下の、索引に入れるもの。ディレクトリなら、その下のすべて。
-#[must_use]
-pub fn source_files_under(folders: &Folders, path: &Path) -> Vec<PathBuf> {
-    let files = find_under(folders, path).sources.into_iter();
-    files.filter(|path| folders.collects(path)).collect()
-}
-
 /// 見つけたファイル。それぞれ、パスの順。
 #[derive(Default)]
 struct Found {
-    /// GraphQL を書けるもの。ビルドの結果も含む。
-    sources: Vec<PathBuf>,
-    /// 設定のほかの JSON。introspection かどうかは、まだ分からない。
-    json: Vec<PathBuf>,
+    /// GraphQL を書けるもの（ビルドの結果も含む）と、設定のほかの JSON。introspection かどうかは、まだ分からない。
+    files: Vec<PathBuf>,
     /// 設定のありうるもの。
     configs: Vec<PathBuf>,
 }
 
 impl Found {
     fn add(&mut self, path: PathBuf) {
-        // `codegen.ts` は、GraphQL を埋め込めるファイルでもある。
-        if config::is_config(&path) {
+        let is_config = config::is_config(&path);
+        if is_config {
             self.configs.push(path.clone());
         }
-        if is_source(&path) {
-            self.sources.push(path);
-        } else if config::is_config(&path) {
-        } else if is_introspection(&path) {
-            self.json.push(path);
+        // `codegen.ts` は、GraphQL を埋め込めるファイルでもある。
+        if is_source(&path) || is_introspection(&path) && !is_config {
+            self.files.push(path);
         }
     }
 
     fn append(&mut self, mut other: Self) {
-        self.sources.append(&mut other.sources);
-        self.json.append(&mut other.json);
+        self.files.append(&mut other.files);
         self.configs.append(&mut other.configs);
     }
 
     fn sort(&mut self) {
-        for files in [&mut self.sources, &mut self.json, &mut self.configs] {
+        for files in [&mut self.files, &mut self.configs] {
             files.par_sort_unstable();
             files.dedup();
         }
@@ -239,18 +220,17 @@ pub fn indexed(tree: &Tree) -> Option<FileSummary> {
 /// 読めないファイルと、大きすぎるファイルは、中身の分からない（`is_broken`）ものとして入れる。もうないものと、
 /// GraphQL のないものは除く。読めない TypeScript なども、GraphQL があるとは限らないので除く。
 /// `done` は、1 つ終わるごとに呼ぶ。
-pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
+fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
     let read = files.into_par_iter().map(|path| {
         // 読めなければ、外側が `None`。
-        let summary = if is_introspection(&path) {
-            let summary = read(&path).and_then(|source| {
-                let summary = AssertUnwindSafe(|| introspection::summarize(&source));
-                catch_unwind(summary).ok().flatten()
-            });
-            summary.map(Some)
-        } else {
-            read_tree(&path).map(|tree| indexed(&tree))
+        let summary = || {
+            if is_introspection(&path) {
+                introspection::summarize(&read(&path)?).map(Some)
+            } else {
+                read_tree(&path).map(|tree| indexed(&tree))
+            }
         };
+        let summary = catch_unwind(AssertUnwindSafe(summary)).ok().flatten();
         done();
         let summary = match summary {
             Some(summary) => summary?,
@@ -310,8 +290,8 @@ fn report(layout: &Layout) {
 
 /// `layout` の索引に入れるファイルすべて。`found` は、作業フォルダーの中で見つけたもの。
 fn wanted(layout: &Layout, found: Found) -> Vec<PathBuf> {
-    let found = found.sources.into_iter().chain(found.json);
-    let mut files: Vec<PathBuf> = found.filter(|path| layout.wants(path)).collect();
+    let mut files = found.files;
+    files.retain(|path| layout.wants(path));
     files.extend(named(layout, |_| true));
     files.sort_unstable();
     files.dedup();
@@ -335,8 +315,7 @@ fn named(layout: &Layout, is_relevant: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
             eprintln!("ignored {}: too many directories", base.display());
             continue;
         };
-        let found = found.sources.into_iter().chain(found.json);
-        files.extend(found.filter(|path| layout.wants(path)));
+        files.extend(found.files.into_iter().filter(|path| layout.wants(path)));
     }
     files
 }
@@ -384,8 +363,8 @@ pub fn reload(index: &Index, paths: &HashSet<PathBuf>) -> Reloaded {
     configs.extend(read_configs(take(&mut found.configs)));
     configs.sort_by(|a, b| a.path.cmp(&b.path));
     if configs == layout.configs() {
-        let found = found.sources.into_iter().chain(found.json);
-        let mut files: Vec<PathBuf> = found.filter(|path| layout.wants(path)).collect();
+        let mut files = found.files;
+        files.retain(|path| layout.wants(path));
         let is_relevant =
             |base: &Path| is_changed(base) || paths.iter().any(|path| path.starts_with(base));
         let named = named(layout, is_relevant).into_iter();

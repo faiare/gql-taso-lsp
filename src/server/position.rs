@@ -45,12 +45,8 @@ impl Encoding {
 
     /// 行や列が足りなければ行末か末尾に、文字の途中ならその文字の先頭に丸める。
     pub fn offset(self, text: &str, position: Position) -> usize {
-        let start = match position.line.checked_sub(1) {
-            None => 0,
-            Some(before) => match text.match_indices('\n').nth(before as usize) {
-                Some((newline, _)) => newline + 1,
-                None => return text.len(),
-            },
+        let Some(start) = line_start(text.as_bytes(), position.line as usize) else {
+            return text.len();
         };
         let line = text[start..].split('\n').next().unwrap_or_default();
         let line = line.trim_end_matches('\r');
@@ -106,6 +102,27 @@ impl Encoding {
         let end = self.offset(text, range.end).max(start);
         text.replace_range(start..end, &change.text);
     }
+}
+
+/// 0 から数えて `line` 番目の行の始まり。なければ `None`。
+fn line_start(text: &[u8], line: usize) -> Option<usize> {
+    const BLOCK: usize = 1024;
+    if line == 0 {
+        return Some(0);
+    }
+    let mut left = line;
+    for (at, block) in text.chunks(BLOCK).enumerate() {
+        // まとめて数えられるので、1 行ずつ探すより速い。
+        let count = block.iter().filter(|byte| **byte == b'\n').count();
+        if count >= left {
+            let mut newlines = block.iter().enumerate().filter(|(_, byte)| **byte == b'\n');
+            return newlines
+                .nth(left - 1)
+                .map(|(inner, _)| at * BLOCK + inner + 1);
+        }
+        left -= count;
+    }
+    None
 }
 
 fn written(line: usize, column: usize) -> Position {
@@ -201,6 +218,16 @@ mod tests {
                 assert_eq!(positions.range(range), encoding.range(&source, range));
             }
         }
+    }
+
+    #[test]
+    fn lines_are_found_in_long_texts() {
+        let text = "ab\n".repeat(2000);
+        for line in 0..=2000 {
+            assert_eq!(line_start(text.as_bytes(), line), Some(line * 3));
+        }
+        assert_eq!(line_start(text.as_bytes(), 2001), None);
+        assert_eq!(line_start(b"", 1), None);
     }
 
     #[test]

@@ -92,10 +92,14 @@ impl Legend {
 /// `range` に少しでも入る名前（`None` なら、すべて）。
 ///
 /// 名前は 1 行に収まり重ならないので、`multilineTokenSupport` と `overlappingTokenSupport` のない相手にも送れる。
-pub fn answer(snapshot: &Snapshot, path: &Path, range: Option<Range>, client: Client) -> Value {
-    let (Some(legend), Some(tree)) = (client.legend, snapshot.tree(path)) else {
-        return Value::Null;
-    };
+pub fn answer(
+    snapshot: &Snapshot,
+    path: &Path,
+    range: Option<Range>,
+    client: Client,
+) -> Option<SemanticTokens> {
+    let legend = client.legend?;
+    let tree = snapshot.tree(path)?;
     let mut found = tokens(&tree, snapshot.index.schema(path));
     if let Some(range) = range {
         let offset = |position| client.encoding.at(&tree.source, position);
@@ -128,7 +132,7 @@ pub fn answer(snapshot: &Snapshot, path: &Path, range: Option<Range>, client: Cl
         });
         (line, start) = (from.line, from.character);
     }
-    json!(SemanticTokens {
+    Some(SemanticTokens {
         result_id: None,
         data,
     })

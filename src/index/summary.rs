@@ -373,11 +373,7 @@ fn has_hidden_declarations(tree: &Tree) -> bool {
         let mut definitions = tree.document.definitions.iter();
         !section.holes.is_empty()
             && definitions.any(|definition| {
-                section.range.contains_range(definition.range())
-                    && !matches!(
-                        definition,
-                        Definition::Operation(_) | Definition::Fragment(_)
-                    )
+                section.range.contains_range(definition.range()) && !definition.is_query()
             })
     })
 }
@@ -572,19 +568,11 @@ fn hides_declarations(tree: &Tree) -> bool {
         while let Some(next) = definitions.next_if(|next| next.range().start <= error.range.start) {
             current = Some(next);
         }
-        !matches!(
-            current,
-            Some(Definition::Operation(_) | Definition::Fragment(_))
-        )
+        !current.is_some_and(Definition::is_query)
     })
 }
 
 fn hides_uses(tree: &Tree) -> bool {
     let mut definitions = tree.document.definitions.iter();
-    definitions.any(|definition| {
-        matches!(
-            definition,
-            Definition::Operation(_) | Definition::Fragment(_)
-        ) && tree.has_holes(definition.range())
-    })
+    definitions.any(|definition| definition.is_query() && tree.has_holes(definition.range()))
 }

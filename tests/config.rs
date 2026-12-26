@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gql_taso_lsp::folders::Folders;
 use gql_taso_lsp::index::{Index, Role, summarize};
@@ -51,9 +52,15 @@ fn fields(index: &Index, path: &Path, name: &str) -> Vec<String> {
     fields.map(|(_, field)| field.name.to_string()).collect()
 }
 
+/// `path` と同じスキーマを使うファイル。
 fn neighbors(index: &Index, root: &Path, path: &str) -> Vec<String> {
-    let found = index.neighbors(&root.join(path));
-    let names = found.map(|(path, _)| path.strip_prefix(root).unwrap_or(path));
+    let own = index.schemas(&root.join(path));
+    let found = index.files().map(|(path, _)| path).filter(|path| {
+        let schemas = index.schemas(path);
+        let mut schemas = schemas.iter();
+        schemas.any(|other| own.iter().any(|own| Arc::ptr_eq(own.schema, other.schema)))
+    });
+    let names = found.map(|path| path.strip_prefix(root).unwrap_or(path));
     names
         .map(|name| name.to_str().unwrap().to_owned())
         .collect()
@@ -275,7 +282,7 @@ documents: ../fragments/*.graphql",
     for path in [&query, &root.join("b/q.graphql")] {
         assert_eq!(both.schema(path).fragment("F").len(), 1);
     }
-    assert_eq!(both.neighbors(&root.join("fragments/f.graphql")).count(), 5);
+    assert_eq!(neighbors(&both, &root, "fragments/f.graphql").len(), 5);
     // 指していないファイルは、読まない。
     assert!(!update(&mut index, &[app.join("node_modules/y/y.graphql")]));
 }
