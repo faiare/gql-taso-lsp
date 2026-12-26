@@ -6,10 +6,10 @@ use std::ops::BitOr;
 
 use foldhash::HashSet;
 
-use crate::index::{BUILTIN, FileSummary, InputSummary, Schema, summarize};
+use crate::index::{BUILTIN, Schema};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol, walk};
 use crate::syntax::Tree;
-use crate::syntax::ast::TypeKind;
+use crate::syntax::ast::{Definition, Directive, InputValueDefinition, Name, TypeKind};
 use crate::text::TextRange;
 
 /// 色を分ける名前 1 つ。
@@ -70,7 +70,7 @@ impl BitOr for Modifiers {
 /// `tree` の名前すべて。ソースの順で、重ならない。
 #[must_use]
 pub fn tokens(tree: &Tree, schema: &Schema) -> Vec<Token> {
-    let deprecated = deprecated(&summarize(tree));
+    let deprecated = deprecated(tree);
     let mut found = Vec::new();
     walk(tree, schema, |occurrence| {
         let Occurrence {
@@ -115,30 +115,39 @@ fn with_sigil(tree: &Tree, range: TextRange, symbol: Symbol) -> TextRange {
 }
 
 /// `@deprecated` の付いた宣言の、名前の始まり。
-fn deprecated(file: &FileSummary) -> HashSet<u32> {
+fn deprecated(tree: &Tree) -> HashSet<u32> {
     let mut found = HashSet::default();
-    let mut add = |range: TextRange, reason: &Option<_>| {
-        if reason.is_some() {
-            found.insert(range.start);
+    let mut add = |name: Name, directives: &[Directive]| {
+        let mut names = directives.iter().filter_map(|node| node.name);
+        if names.any(|name| tree.text(name) == "deprecated") {
+            found.insert(name.range.start);
         }
     };
-    let inputs = |inputs: &[InputSummary], add: &mut dyn FnMut(TextRange, &Option<_>)| {
-        let inputs = inputs.iter();
-        inputs.for_each(|input| add(input.name_range, &input.deprecated));
+    let inputs = |nodes: &[InputValueDefinition], add: &mut dyn FnMut(Name, &[Directive])| {
+        nodes
+            .iter()
+            .for_each(|node| add(node.name, &node.directives));
     };
-    for ty in &file.types {
-        for field in &ty.fields {
-            add(field.name_range, &field.deprecated);
-            inputs(&field.arguments, &mut add);
+    for definition in &tree.document.definitions {
+        match definition {
+            Definition::Type(node) => {
+                for field in &node.fields {
+                    add(field.name, &field.directives);
+                    inputs(&field.arguments, &mut add);
+                }
+                inputs(&node.inputs, &mut add);
+                for value in &node.values {
+                    add(value.name, &value.directives);
+                }
+            }
+            Definition::Directive(node) => {
+                if let Some(name) = node.name {
+                    add(name, &node.directives);
+                }
+                inputs(&node.arguments, &mut add);
+            }
+            Definition::Operation(_) | Definition::Fragment(_) | Definition::Schema(_) => {}
         }
-        inputs(&ty.inputs, &mut add);
-        for value in &ty.values {
-            add(value.name_range, &value.deprecated);
-        }
-    }
-    for directive in &file.directives {
-        add(directive.name_range, &directive.deprecated);
-        inputs(&directive.arguments, &mut add);
     }
     found
 }
