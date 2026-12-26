@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Kind;
 use crate::declarations::{Place, declared as places};
-use crate::index::{FileSummary, Index, is_introspection};
+use crate::index::{FileSummary, Index, TypeEntry, is_introspection};
 use crate::resolve::Symbol;
 use crate::syntax::ast::TypeKind;
 use crate::text::TextRange;
@@ -114,10 +114,10 @@ fn each<'a>(
             is_deprecated,
         });
     };
+    let schema = index.schema(path);
+    let is_defined = |name| schema.ty(name).is_some_and(TypeEntry::is_defined);
     for ty in &file.types {
-        let entry = index.schema(path).ty(&ty.name);
-        let has_definition = entry.is_some_and(|entry| entry.is_defined());
-        if !ty.is_extension || !has_definition {
+        if !(ty.is_extension && is_defined(&ty.name)) {
             add(&*ty.name, ty.name_range, ty.kind.into(), None, false);
         }
         let container = Some(&*ty.name);

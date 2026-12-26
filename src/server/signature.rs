@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use lsp_types::{Position, SignatureHelpOptions};
+use lsp_types::Position;
 use serde_json::{Value, json};
 
 use super::completion::{markup, prefers_markdown};
@@ -37,12 +37,8 @@ impl Support {
     }
 }
 
-pub fn options() -> SignatureHelpOptions {
-    let characters = ["(", ",", ":"];
-    SignatureHelpOptions {
-        trigger_characters: Some(characters.map(str::to_owned).to_vec()),
-        ..SignatureHelpOptions::default()
-    }
+pub fn options() -> Value {
+    json!({ "triggerCharacters": ["(", ",", ":"] })
 }
 
 /// `lsp-types` は `null` の `activeParameter` を書けないので、JSON を組み立てる。

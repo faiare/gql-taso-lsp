@@ -9,7 +9,9 @@ use crate::resolve::{Symbol, walk_certain};
 
 pub fn check(checker: &Checker) {
     walk_certain(checker.tree, checker.schema, |occurrence| {
-        if occurrence.is_definition {
+        // 型とフラグメントには、`@deprecated` を付けられない。スキーマのファイルの名前のほとんどは型。
+        let is_never = matches!(occurrence.symbol, Symbol::Type(_) | Symbol::Fragment(_));
+        if occurrence.is_definition || is_never {
             return;
         }
         let Some(reason) = reason(checker, occurrence.symbol) else {

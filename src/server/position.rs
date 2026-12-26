@@ -77,6 +77,9 @@ impl Encoding {
 
     /// 1 行の中の `text` の長さ。
     fn length(self, text: &[u8]) -> usize {
+        if text.is_ascii() {
+            return text.len();
+        }
         let text = String::from_utf8_lossy(text);
         text.chars().map(|character| self.units(character)).sum()
     }

@@ -3,10 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use lsp_types::{
-    CodeActionKind, CodeActionOptions, CodeActionProviderCapability, Range, TextDocumentIdentifier,
-    Uri,
-};
+use lsp_types::{CodeActionKind, Range, TextDocumentIdentifier, Uri};
 use serde_json::{Value, json};
 
 use super::diagnostics::SOURCE;
@@ -51,13 +48,8 @@ impl Asked {
 }
 
 /// `CodeAction` を受け取れない相手には、返せるものがない。
-pub fn capabilities(client: Client) -> Option<CodeActionProviderCapability> {
-    client.code_actions.then(|| {
-        CodeActionProviderCapability::Options(CodeActionOptions {
-            code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
-            ..CodeActionOptions::default()
-        })
-    })
+pub fn options() -> Value {
+    json!({ "codeActionKinds": [CodeActionKind::QUICKFIX] })
 }
 
 /// ファイル `path` への提案。

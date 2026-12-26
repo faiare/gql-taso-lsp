@@ -3,9 +3,8 @@
 use std::path::Path;
 
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionItemTag, CompletionList, CompletionOptions,
-    CompletionTextEdit, Documentation, InsertTextFormat, MarkupContent, MarkupKind, Position,
-    TextEdit, Uri,
+    CompletionItem, CompletionItemKind, CompletionItemTag, CompletionList, CompletionTextEdit,
+    Documentation, InsertTextFormat, MarkupContent, MarkupKind, Position, TextEdit, Uri,
 };
 use serde_json::{Value, json};
 
@@ -64,12 +63,8 @@ pub fn markup(value: String, markdown: bool) -> MarkupContent {
     MarkupContent { kind, value }
 }
 
-pub fn options() -> CompletionOptions {
-    CompletionOptions {
-        resolve_provider: Some(true),
-        trigger_characters: Some(TRIGGERS.map(str::to_owned).to_vec()),
-        ..CompletionOptions::default()
-    }
+pub fn options() -> Value {
+    json!({ "resolveProvider": true, "triggerCharacters": TRIGGERS })
 }
 
 /// `after_space` は、空白を打って尋ねられたか。
