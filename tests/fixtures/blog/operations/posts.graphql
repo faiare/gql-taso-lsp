@@ -1,0 +1,46 @@
+query Posts($filter: PostFilter = { tags: ["graphql"] }, $first: Int = 10, $format: Format!) @cached {
+  posts(filter: $filter, first: $first) {
+    ...PostParts
+    comments(first: 3) {
+      id
+      text
+    }
+  }
+}
+
+query PostBySlug($slug: String!, $format: Format!, $withComments: Boolean = false) {
+  post(by: { slug: $slug }) {
+    ...PostParts
+    comments @include(if: $withComments) {
+      id
+    }
+  }
+}
+
+query Search($text: String!) {
+  results: search(text: $text) {
+    __typename
+    ... on Node {
+      id
+    }
+    ... on Post {
+      title
+    }
+    ... on User {
+      login
+    }
+  }
+}
+
+mutation CreatePost($input: CreatePostInput!, $format: Format! = MARKDOWN) {
+  createPost(input: $input) {
+    ...PostParts
+  }
+}
+
+subscription PostCreated($author: ID) {
+  postCreated(author: $author) {
+    id
+    title
+  }
+}

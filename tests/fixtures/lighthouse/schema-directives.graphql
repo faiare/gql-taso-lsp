@@ -1,0 +1,33 @@
+"Reference a class implementing a scalar definition."
+directive @scalar(class: String!) on SCALAR
+
+"Add a condition to the query."
+directive @where(operator: String = "=", key: String) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+
+"Sort a result list by one or more given columns."
+directive @orderBy(columns: [String!], columnsEnum: String) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | FIELD_DEFINITION
+
+"Query multiple entries as a paginated list."
+directive @paginate(type: PaginateType = PAGINATOR, defaultCount: Int, maxCount: Int) on FIELD_DEFINITION
+
+enum PaginateType {
+  PAGINATOR
+  SIMPLE
+  CONNECTION
+}
+
+directive @eq(key: String) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+directive @find(model: String) on FIELD_DEFINITION
+directive @spread on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+directive @create(model: String) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION
+directive @hasMany(relation: String, type: HasManyType) on FIELD_DEFINITION
+
+enum HasManyType {
+  PAGINATOR
+  SIMPLE
+  CONNECTION
+}
+
+directive @belongsTo(relation: String) on FIELD_DEFINITION
+directive @validator(class: String) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | INPUT_OBJECT
+directive @rules(apply: [String!]!, attribute: String) repeatable on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION

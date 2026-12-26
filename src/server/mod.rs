@@ -1,0 +1,868 @@
+//! 標準入出力で話す言語サーバー。
+//!
+//! 状態を変えるのはメインループだけで、入力と裏の仕事の結果を 1 本の列（[`Event`]）で受け取る。
+//! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
+
+mod capabilities;
+mod definition;
+mod diagnostics;
+mod folders;
+mod places;
+mod position;
+mod query;
+mod uri;
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufReader};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+
+use lsp_server::{ErrorCode, Message, Notification, Request, RequestId, Response, ResponseError};
+use lsp_types::notification::{
+    Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders,
+    DidCloseTextDocument, DidOpenTextDocument, Exit, Initialized, Notification as _, Progress,
+    ShowMessage,
+};
+use lsp_types::request::{
+    Initialize, RegisterCapability, Request as _, Shutdown, WorkDoneProgressCreate,
+    WorkspaceDiagnosticRefresh,
+};
+use lsp_types::{
+    DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern, MessageType,
+    NumberOrString, ProgressParams, ProgressParamsValue, Registration, RegistrationParams,
+    ShowMessageParams, Uri, VersionedTextDocumentIdentifier, WatchKind, WorkDoneProgress,
+    WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
+    WorkDoneProgressReport,
+};
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use serde_json::{Value, json};
+
+use crate::index::{FileSummary, Index, summarize};
+use crate::locale::{Locale, localized};
+use crate::project::{reload, source_files_in, summarize_files};
+use crate::syntax::{Language, Tree};
+use query::{Answer, Asked, Client, Document, Query, Snapshot, error};
+
+/// 構文木の深さには上限がある（[`crate::syntax::MAX_DEPTH`]）ので、これで足りる。
+const STACK: usize = 8 << 20;
+
+/// 操作への応答に使うスレッドの数。ホバーと定義を同時に尋ねられても待たせない。
+const RESPONDERS: usize = 2;
+
+/// 索引が変わったら、相手に尋ね直してもらうもの。相手の宣言（`workspace` の下）と、頼む要求。
+const REFRESHED: [(&str, &str); 1] = [("diagnostics", WorkspaceDiagnosticRefresh::METHOD)];
+
+/// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
+const INDEXING: &str = "gql-taso-lsp/indexing";
+
+/// ファイルの変更を知らせてもらう登録の印。登録の要求の番号にも使う。
+const WATCHING: &str = "gql-taso-lsp/watching";
+
+/// メインループが受け取るもの。
+enum Event {
+    Message(Message),
+    /// 標準入力が閉じた。
+    Disconnected,
+    /// 索引作りの進み具合（百分率）。
+    Indexing(u32),
+    Indexed(Box<Index>),
+    /// 読み直したファイル。`None` は、もうないもの。
+    Reloaded(Vec<(PathBuf, Option<FileSummary>)>),
+    Answered {
+        ticket: u64,
+        answer: Result<Answer, ResponseError>,
+    },
+}
+
+/// 標準入出力で、終わるまで話す。
+///
+/// # Errors
+///
+/// スレッドを作れないとき。
+pub fn run() -> io::Result<ExitCode> {
+    let (events, incoming) = channel();
+    let (outgoing, messages) = channel::<Message>();
+    let input = events.clone();
+    thread::Builder::new()
+        .name("reader".into())
+        .spawn(move || read(&input))?;
+    let writer = thread::Builder::new()
+        .name("writer".into())
+        .spawn(move || {
+            let mut output = io::stdout().lock();
+            messages
+                .into_iter()
+                .try_for_each(|message| message.write(&mut output))
+        })?;
+    let main = thread::Builder::new()
+        .name("main loop".into())
+        .stack_size(STACK)
+        .spawn(move || serve(events, &incoming, outgoing))?;
+    let code = main
+        .join()
+        .map_err(|_| io::Error::other("the main loop panicked"))??;
+    // 残りの応答を書き終えてから終わる。相手が先に閉じていれば、書けなくてよい。
+    writer.join().ok();
+    Ok(code)
+}
+
+fn read(events: &Sender<Event>) {
+    let mut input = BufReader::new(io::stdin());
+    loop {
+        let event = match Message::read(&mut input) {
+            Ok(Some(message)) => Event::Message(message),
+            // 壊れたメッセージは飛ばす。番号も読めないので、応えようがない。
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("skipped an unreadable message: {error}");
+                continue;
+            }
+            Ok(None) | Err(_) => Event::Disconnected,
+        };
+        let ended = matches!(event, Event::Disconnected);
+        if events.send(event).is_err() || ended {
+            return;
+        }
+    }
+}
+
+fn serve(
+    events: Sender<Event>,
+    incoming: &Receiver<Event>,
+    outgoing: Sender<Message>,
+) -> io::Result<ExitCode> {
+    let Some((id, params)) = await_initialize(incoming, &outgoing) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let mut server = Server::new(&params, events, outgoing)?;
+    let result = serde_json::to_value(capabilities::initialize_result(
+        server.client,
+        server.has_folders,
+    ))?;
+    server.respond(id, Ok(result));
+    server.start_indexing();
+    for event in incoming {
+        if let Some(code) = server.handle(event) {
+            return Ok(code);
+        }
+    }
+    Ok(ExitCode::FAILURE)
+}
+
+/// `initialize` を待つ。その前に終わったら `None`。
+///
+/// パラメーターは、届いたままの形で返す。`lsp-types` は 3.17 までで、3.18 の値を断ってしまう。使わない
+/// 項目のために話を始められなくならないよう、要るものだけを読む。
+fn await_initialize(
+    incoming: &Receiver<Event>,
+    outgoing: &Sender<Message>,
+) -> Option<(RequestId, Value)> {
+    for event in incoming {
+        let (id, code, message) = match event {
+            Event::Message(Message::Request(request)) if request.method == Initialize::METHOD => {
+                if request.params["capabilities"].is_object() {
+                    return Some((request.id, request.params));
+                }
+                let message = localized!(
+                    query::locale(&request.params),
+                    "`capabilities` is missing",
+                    "capabilities がない"
+                );
+                (request.id, ErrorCode::InvalidParams, message)
+            }
+            Event::Message(Message::Request(request)) => (
+                request.id,
+                ErrorCode::ServerNotInitialized,
+                // 相手の言語は、まだ分からない。
+                "The server is not initialized".into(),
+            ),
+            Event::Message(Message::Notification(sent)) if sent.method == Exit::METHOD => break,
+            Event::Disconnected => break,
+            _ => continue,
+        };
+        let response = Response::new_err(id, code as i32, message);
+        outgoing.send(response.into()).ok();
+    }
+    None
+}
+
+/// まだ応えていない要求。
+struct Pending {
+    id: RequestId,
+    query: Query,
+    /// 届いた時点で知らされていた、ファイルの変更の回。
+    needs: u64,
+    /// 答えを作り始めたときの状態の版。待っていれば `None`。
+    revision: Option<u64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// 答えを尋ね直すように頼むこと。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refreshing {
+    /// 相手が受け付けない。
+    Off,
+    Idle,
+    /// 相手の答えを待っている。
+    Asked,
+    /// 待つ間に、また索引が変わった。答えが届いたら、もう 1 度頼む。
+    Outdated,
+}
+
+/// 索引作りの進み具合を、相手に見せてよいか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reporting {
+    /// 知らせないか、もう終わった。
+    Off,
+    /// 相手の了承を待っている。
+    Asked,
+    Begun,
+}
+
+struct Server {
+    client: Client,
+    events: Sender<Event>,
+    outgoing: Sender<Message>,
+    responders: ThreadPool,
+    /// 参照の検索。長くかかっても、ほかの応答と、ファイルの読み直しを待たせない。
+    searchers: ThreadPool,
+    background: ThreadPool,
+
+    snapshot: Snapshot,
+    /// `snapshot` が変わるたびに増やす。
+    revision: u64,
+
+    requests: HashMap<u64, Pending>,
+    next_ticket: u64,
+
+    /// ディスクから読む回。最初の索引作りが 1 回目。
+    received: u64,
+    applied: u64,
+    /// 読んでいる回。1 度に 1 つずつ読み、古い内容で上書きしない。
+    reading: Option<u64>,
+    /// 次の回で読み直すパス。
+    changed: Vec<PathBuf>,
+
+    /// 知らせてほしいファイルの登録を、相手が受け付けるか。
+    registers_watchers: bool,
+    /// 作業フォルダーを、相手が扱うか。
+    has_folders: bool,
+    shows_progress: bool,
+    reporting: Reporting,
+    /// [`REFRESHED`] のそれぞれ。
+    refreshing: [Refreshing; REFRESHED.len()],
+    shut_down: bool,
+}
+
+impl Server {
+    fn new(params: &Value, events: Sender<Event>, outgoing: Sender<Message>) -> io::Result<Self> {
+        let capabilities = &params["capabilities"];
+        let workspace = &capabilities["workspace"];
+        let folders = folders::initial(params);
+        Ok(Self {
+            client: Client::new(params),
+            events,
+            outgoing,
+            responders: pool("responder", RESPONDERS)?,
+            // 0 は、CPU の数だけ。
+            searchers: pool("searcher", 0)?,
+            background: pool("background", 0)?,
+            snapshot: Snapshot {
+                index: Arc::new(Index::new(folders.clone(), Vec::new())),
+                folders,
+                documents: Arc::default(),
+            },
+            revision: 0,
+            requests: HashMap::new(),
+            next_ticket: 0,
+            received: 0,
+            applied: 0,
+            reading: None,
+            changed: Vec::new(),
+            registers_watchers: workspace["didChangeWatchedFiles"]["dynamicRegistration"] == true,
+            has_folders: workspace["workspaceFolders"] == true,
+            shows_progress: capabilities["window"]["workDoneProgress"] == true,
+            reporting: Reporting::Off,
+            refreshing: REFRESHED.map(|(feature, _)| {
+                if workspace[feature]["refreshSupport"] == true {
+                    Refreshing::Idle
+                } else {
+                    Refreshing::Off
+                }
+            }),
+            shut_down: false,
+        })
+    }
+
+    /// 起きたことを 1 つ扱う。終わるときは、終了コードを返す。
+    fn handle(&mut self, event: Event) -> Option<ExitCode> {
+        match event {
+            Event::Message(Message::Request(request)) => self.request(request),
+            Event::Message(Message::Notification(sent)) if sent.method != Exit::METHOD => {
+                self.notified(sent);
+            }
+            Event::Message(Message::Response(response)) => self.answered_by_client(&response),
+            Event::Message(Message::Notification(_)) | Event::Disconnected => {
+                return Some(if self.shut_down {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            Event::Indexing(percentage) => {
+                if self.reporting == Reporting::Begun {
+                    self.report(WorkDoneProgress::Report(WorkDoneProgressReport {
+                        percentage: Some(percentage),
+                        ..WorkDoneProgressReport::default()
+                    }));
+                }
+            }
+            Event::Indexed(index) => self.indexed(*index),
+            Event::Reloaded(reloaded) => self.reloaded(reloaded),
+            Event::Answered { ticket, answer } => self.answered(ticket, answer),
+        }
+        None
+    }
+
+    fn send(&self, message: impl Into<Message>) {
+        // 相手が閉じていれば、まもなく `Disconnected` が届く。
+        self.outgoing.send(message.into()).ok();
+    }
+
+    fn respond(&self, id: RequestId, response_result: Result<Value, ResponseError>) {
+        self.send(Response {
+            id,
+            response_result,
+        });
+    }
+
+    // 要求。
+
+    fn request(&mut self, request: Request) {
+        let id = request.id;
+        if self.shut_down {
+            let message = localized!(
+                self.client.locale,
+                "The server is shutting down",
+                "shutdown の後の要求"
+            );
+            let error = error(ErrorCode::InvalidRequest, &message);
+            return self.respond(id, Err(error));
+        }
+        let method = request.method.as_str();
+        let asked = match method {
+            Initialize::METHOD => {
+                let message = localized!(
+                    self.client.locale,
+                    "`initialize` can be sent only once",
+                    "initialize は 1 度だけ送れる"
+                );
+                Err(error(ErrorCode::InvalidRequest, &message))
+            }
+            Shutdown::METHOD => {
+                self.shut_down = true;
+                Ok(Asked::Known(Value::Null))
+            }
+            _ => query::read(method, request.params, &self.snapshot).unwrap_or_else(|| {
+                let message = localized!(
+                    self.client.locale,
+                    "Unsupported request: {method}",
+                    "扱わない要求: {method}"
+                );
+                Err(error(ErrorCode::MethodNotFound, &message))
+            }),
+        };
+        match asked {
+            Ok(Asked::Query(query)) => self.start(id, query),
+            Ok(Asked::Known(value)) => self.respond(id, Ok(value)),
+            Err(error) => self.respond(id, Err(error)),
+        }
+    }
+
+    fn start(&mut self, id: RequestId, query: Query) {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.requests.insert(
+            ticket,
+            Pending {
+                id,
+                query,
+                needs: self.received,
+                revision: None,
+                cancelled: Arc::default(),
+            },
+        );
+        self.start_ready();
+    }
+
+    /// 待っていた変更が索引に入った要求の、答えを作り始める。
+    fn start_ready(&mut self) {
+        for (ticket, request) in &mut self.requests {
+            if request.revision.is_some() || request.needs > self.applied {
+                continue;
+            }
+            request.revision = Some(self.revision);
+            let ticket = *ticket;
+            let query = request.query.clone();
+            let cancelled = request.cancelled.clone();
+            let snapshot = self.snapshot.clone();
+            let client = self.client;
+            let events = self.events.clone();
+            let pool = if query.is_slow() {
+                &self.searchers
+            } else {
+                &self.responders
+            };
+            pool.spawn(move || {
+                let answer = guarded(client.locale, || {
+                    query.answer(&snapshot, client, &cancelled)
+                });
+                // 写しを先に手放し、メインループが索引を複製せずに書き換えられるようにする。
+                drop(snapshot);
+                // 取り消された要求なら、メインループが捨てる。
+                let answer = answer.flatten();
+                events.send(Event::Answered { ticket, answer }).ok();
+            });
+        }
+    }
+
+    fn answered(&mut self, ticket: u64, answer: Result<Answer, ResponseError>) {
+        // 取り消したか、内容が変わったもの。応え終えている。
+        let Some(request) = self.requests.get_mut(&ticket) else {
+            return;
+        };
+        if request.revision != Some(self.revision) {
+            // ほかのファイルが変わった。尋ねられた位置は変わらないので、作り直す。
+            request.revision = None;
+            return self.start_ready();
+        }
+        if let Some(request) = self.requests.remove(&ticket) {
+            let answer = answer.map(|Answer { value, notice }| {
+                if let Some(message) = notice {
+                    self.send(Notification::new(
+                        ShowMessage::METHOD.into(),
+                        ShowMessageParams {
+                            typ: MessageType::WARNING,
+                            message,
+                        },
+                    ));
+                }
+                value
+            });
+            self.respond(request.id, answer);
+        }
+    }
+
+    /// `matches` に当たる要求をやめ、`code` で応える。
+    fn abandon(&mut self, code: ErrorCode, message: &str, matches: impl Fn(&Pending) -> bool) {
+        let abandoned: Vec<Pending> = self
+            .requests
+            .extract_if(|_, request| matches(request))
+            .map(|(_, request)| request)
+            .collect();
+        for request in abandoned {
+            request.cancelled.store(true, Ordering::Relaxed);
+            self.respond(request.id, Err(error(code, message)));
+        }
+    }
+
+    // 知らせ。
+
+    fn notified(&mut self, sent: Notification) {
+        let method = sent.method.clone();
+        if let Err(error) = self.notification(sent) {
+            eprintln!("cannot read {method}: {error}");
+        }
+    }
+
+    fn notification(&mut self, sent: Notification) -> serde_json::Result<()> {
+        fn params<N: lsp_types::notification::Notification>(
+            sent: Notification,
+        ) -> serde_json::Result<N::Params> {
+            serde_json::from_value(sent.params)
+        }
+
+        match sent.method.as_str() {
+            Initialized::METHOD => {
+                self.ask_to_watch();
+                self.ask_to_report();
+            }
+            Cancel::METHOD => {
+                let id = match params::<Cancel>(sent)?.id {
+                    NumberOrString::Number(id) => id.into(),
+                    NumberOrString::String(id) => id.into(),
+                };
+                let message = localized!(self.client.locale, "Cancelled", "取り消された");
+                self.abandon(ErrorCode::RequestCanceled, &message, |request| {
+                    request.id == id
+                });
+            }
+            DidOpenTextDocument::METHOD => {
+                let document = params::<DidOpenTextDocument>(sent)?.text_document;
+                let path = uri::opened(&document.uri, &document.language_id);
+                let edit = |_: Option<&str>| Some(document.text);
+                self.edit(path, &document.uri, edit);
+            }
+            DidChangeTextDocument::METHOD => {
+                let params = params::<DidChangeTextDocument>(sent)?;
+                let encoding = self.client.encoding;
+                let VersionedTextDocumentIdentifier { uri, .. } = &params.text_document;
+                self.edit(self.snapshot.path(uri), uri, |before| {
+                    let mut text = before?.to_owned();
+                    for change in &params.content_changes {
+                        encoding.apply(&mut text, change);
+                    }
+                    Some(text)
+                });
+            }
+            DidCloseTextDocument::METHOD => {
+                let uri = params::<DidCloseTextDocument>(sent)?.text_document.uri;
+                if let Some(path) = self.snapshot.path(&uri)
+                    && Arc::make_mut(&mut self.snapshot.documents)
+                        .remove(&path)
+                        .is_some()
+                {
+                    self.content_changed(&path);
+                    self.reload([path]);
+                }
+            }
+            DidChangeWatchedFiles::METHOD => {
+                let changes = params::<DidChangeWatchedFiles>(sent)?.changes;
+                self.reload(
+                    changes
+                        .iter()
+                        .filter_map(|change| uri::to_path(&change.uri)),
+                );
+            }
+            DidChangeWorkspaceFolders::METHOD => {
+                let event = params::<DidChangeWorkspaceFolders>(sent)?.event;
+                self.change_folders(
+                    &folders::paths(&event.removed),
+                    &folders::paths(&event.added),
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 開いている文書 `path` の内容を、`edit` の返すものにする。`path` がなければ、扱わない文書。
+    fn edit(
+        &mut self,
+        path: Option<PathBuf>,
+        uri: &Uri,
+        edit: impl FnOnce(Option<&str>) -> Option<String>,
+    ) {
+        let Some(path) = path else {
+            return;
+        };
+        let before = self.snapshot.documents.get(&path);
+        let before = before.map(|document| &*document.tree.source);
+        let Some(text) = edit(before) else {
+            return;
+        };
+        // Taso Code は、索引ができると全体を送り直してくる。答えを作っている要求を捨てない。
+        if before == Some(&text) {
+            return;
+        }
+        let Some(tree) = parse(&path, text) else {
+            return;
+        };
+        Arc::make_mut(&mut self.snapshot.index).set(&path, summarize(&tree));
+        let document = Document {
+            uri: uri.clone(),
+            tree: Arc::new(tree),
+        };
+        Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);
+        self.content_changed(&path);
+    }
+
+    /// 開いているファイルの内容が変わった。前の内容の位置を尋ねた要求には、もう答えられない。
+    ///
+    /// 位置を尋ねない要求（[`Query::survives_edits`]）は、いまの内容で作り直す。
+    fn content_changed(&mut self, path: &Path) {
+        self.revision += 1;
+        let message = localized!(self.client.locale, "Content modified", "内容が変わった");
+        self.abandon(ErrorCode::ContentModified, &message, |request| {
+            request.query.path == path && !request.query.survives_edits()
+        });
+    }
+
+    // ディスクの内容。
+
+    fn start_indexing(&mut self) {
+        let folders = self.snapshot.folders.clone();
+        self.received += 1;
+        self.reading = Some(self.received);
+        let events = self.events.clone();
+        self.background.spawn(move || {
+            let files = source_files_in(&folders);
+            let total = files.len();
+            let done = AtomicUsize::new(0);
+            let files = summarize_files(files, || {
+                let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+                // 1 割ごとに知らせる。
+                let tenths = done * 10 / total;
+                if tenths > (done - 1) * 10 / total
+                    && let Ok(tenths) = u32::try_from(tenths)
+                {
+                    events.send(Event::Indexing(tenths * 10)).ok();
+                }
+            });
+            let index = Box::new(Index::new(folders, files));
+            events.send(Event::Indexed(index)).ok();
+        });
+    }
+
+    fn indexed(&mut self, mut index: Index) {
+        index.set_folders(self.snapshot.folders.clone());
+        let documents = self.snapshot.documents.iter();
+        index.apply(
+            documents.map(|(path, document)| (path.clone(), Some(summarize(&document.tree)))),
+        );
+        self.snapshot.index = Arc::new(index);
+        if self.reporting == Reporting::Begun {
+            self.end_report();
+        }
+        self.finish_reading();
+        self.refresh();
+    }
+
+    /// 開いたファイルの編集のほかで索引が変わったので、[`REFRESHED`] を尋ね直すように頼む。
+    fn refresh(&mut self) {
+        (0..REFRESHED.len()).for_each(|at| self.ask_again(at));
+    }
+
+    /// `REFRESHED[at]` を尋ね直すように頼む。
+    ///
+    /// 相手が答えるまでに続けて変わったら、答えの後に 1 度だけ頼む。
+    fn ask_again(&mut self, at: usize) {
+        match self.refreshing[at] {
+            Refreshing::Idle if !self.shut_down => {
+                self.refreshing[at] = Refreshing::Asked;
+                let (_, method) = REFRESHED[at];
+                self.send(Request::new(refresh_id(method), method.into(), ()));
+            }
+            Refreshing::Asked => self.refreshing[at] = Refreshing::Outdated,
+            Refreshing::Off | Refreshing::Idle | Refreshing::Outdated => {}
+        }
+    }
+
+    /// 索引に関わるファイルの変更を、知らせるように頼む。断られても、開いたファイルの変更は分かる。
+    fn ask_to_watch(&self) {
+        if !self.registers_watchers {
+            return;
+        }
+        let watcher = |glob: &str, kind| FileSystemWatcher {
+            glob_pattern: GlobPattern::String(glob.into()),
+            kind,
+        };
+        let options = DidChangeWatchedFilesRegistrationOptions {
+            watchers: vec![
+                watcher("**/*.{graphql,graphqls,gql}", None),
+                // ディレクトリごと消えると、中のファイルは知らされないことがある。
+                watcher("**", Some(WatchKind::Delete)),
+            ],
+        };
+        self.send(Request::new(
+            WATCHING.to_owned().into(),
+            RegisterCapability::METHOD.into(),
+            RegistrationParams {
+                registrations: vec![Registration {
+                    id: WATCHING.into(),
+                    method: DidChangeWatchedFiles::METHOD.into(),
+                    register_options: Some(json!(options)),
+                }],
+            },
+        ));
+    }
+
+    /// 作業フォルダーを足し引きし、除いたものと加えたものの下を読み直す。
+    fn change_folders(&mut self, removed: &[PathBuf], added: &[PathBuf]) {
+        let folders = self.snapshot.folders.changed(removed, added);
+        if folders == self.snapshot.folders {
+            return;
+        }
+        Arc::make_mut(&mut self.snapshot.index).set_folders(folders.clone());
+        self.snapshot.folders = folders;
+        self.revision += 1;
+        self.reload(removed.iter().chain(added).cloned());
+        // 索引が変わらなくても、どのファイルを調べるかは変わる。
+        self.refresh();
+    }
+
+    /// `paths` をディスクから読み直す。
+    fn reload(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let before = self.changed.len();
+        self.changed.extend(paths);
+        if self.changed.len() > before {
+            self.received += 1;
+            self.start_reading();
+        }
+    }
+
+    fn start_reading(&mut self) {
+        if self.reading.is_some() || self.changed.is_empty() {
+            return;
+        }
+        self.reading = Some(self.received);
+        let changed: HashSet<PathBuf> = self.changed.drain(..).collect();
+        let folders = self.snapshot.folders.clone();
+        let index = self.snapshot.index.clone();
+        let events = self.events.clone();
+        self.background.spawn(move || {
+            let known = index.files().map(|(path, _)| &**path);
+            let reloaded = reload(&folders, &changed, known);
+            // 写しを先に手放し、メインループが索引を複製せずに書き換えられるようにする。
+            drop(index);
+            events.send(Event::Reloaded(reloaded)).ok();
+        });
+    }
+
+    fn reloaded(&mut self, mut reloaded: Vec<(PathBuf, Option<FileSummary>)>) {
+        // 開いている文書は、ディスクより優先する。
+        reloaded.retain(|(path, _)| !self.snapshot.documents.contains_key(path));
+        let is_changed = Arc::make_mut(&mut self.snapshot.index).apply(reloaded);
+        self.finish_reading();
+        if is_changed {
+            self.refresh();
+        }
+    }
+
+    fn finish_reading(&mut self) {
+        self.revision += 1;
+        if let Some(read) = self.reading.take() {
+            self.applied = read;
+        }
+        self.start_reading();
+        self.start_ready();
+    }
+
+    // 索引作りの進み具合。
+
+    fn ask_to_report(&mut self) {
+        if !self.shows_progress {
+            return;
+        }
+        self.reporting = Reporting::Asked;
+        self.send(Request::new(
+            INDEXING.to_owned().into(),
+            WorkDoneProgressCreate::METHOD.into(),
+            WorkDoneProgressCreateParams {
+                token: NumberOrString::String(INDEXING.into()),
+            },
+        ));
+    }
+
+    fn answered_by_client(&mut self, response: &Response) {
+        let mut refreshed = REFRESHED.iter();
+        if let Some(at) = refreshed.position(|(_, method)| response.id == refresh_id(method)) {
+            let before = self.refreshing[at];
+            if matches!(before, Refreshing::Asked | Refreshing::Outdated) {
+                self.refreshing[at] = Refreshing::Idle;
+            }
+            if before == Refreshing::Outdated {
+                self.ask_again(at);
+            }
+            return;
+        }
+        if self.reporting != Reporting::Asked || response.id != INDEXING.to_owned().into() {
+            return;
+        }
+        if response.response_result.is_err() {
+            self.reporting = Reporting::Off;
+            return;
+        }
+        self.reporting = Reporting::Begun;
+        self.report(WorkDoneProgress::Begin(WorkDoneProgressBegin {
+            title: localized!(
+                self.client.locale,
+                "Indexing workspace",
+                "ワークスペースの索引を作成中"
+            ),
+            percentage: Some(0),
+            ..WorkDoneProgressBegin::default()
+        }));
+        // 了承より先に、索引ができていた。
+        if self.applied > 0 {
+            self.end_report();
+        }
+    }
+
+    fn end_report(&mut self) {
+        self.report(WorkDoneProgress::End(WorkDoneProgressEnd::default()));
+        self.reporting = Reporting::Off;
+    }
+
+    fn report(&self, progress: WorkDoneProgress) {
+        self.send(Notification::new(
+            Progress::METHOD.into(),
+            ProgressParams {
+                token: NumberOrString::String(INDEXING.into()),
+                value: ProgressParamsValue::WorkDone(progress),
+            },
+        ));
+    }
+}
+
+/// 尋ね直すように頼む要求 `method` の番号。
+fn refresh_id(method: &str) -> RequestId {
+    format!("gql-taso-lsp/{method}").into()
+}
+
+fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |number| format!("{name} {number}"))
+        .stack_size(STACK)
+        .build()
+        .map_err(io::Error::other)
+}
+
+/// 開いた文書の構文木。扱わない種類か、解析が落ちたら `None`。
+fn parse(path: &Path, text: String) -> Option<Tree> {
+    let language = Language::of(path)?;
+    catch_unwind(AssertUnwindSafe(|| Tree::parse(text, language))).ok()
+}
+
+/// `work` が落ちても、サーバーを続ける。落ちた場所は標準エラーに出る。
+fn guarded<T>(locale: Locale, work: impl FnOnce() -> T) -> Result<T, ResponseError> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|_| {
+        let message = localized!(
+            locale,
+            "The server crashed while preparing the answer",
+            "答えを作る途中で落ちた"
+        );
+        error(ErrorCode::InternalError, &message)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_becomes_an_error_and_the_thread_survives() {
+        let (sender, results) = channel();
+        let pool = pool("test", 1).unwrap();
+        for panics in [true, false] {
+            let sender = sender.clone();
+            pool.spawn(move || {
+                let result = guarded(Locale::default(), || {
+                    assert!(!panics, "わざと落とす");
+                    1
+                });
+                sender.send(result.map_err(|error| error.code)).unwrap();
+            });
+        }
+        assert_eq!(
+            results.recv().unwrap(),
+            Err(ErrorCode::InternalError as i32)
+        );
+        assert_eq!(results.recv().unwrap(), Ok(1));
+    }
+}

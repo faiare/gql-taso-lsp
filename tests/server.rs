@@ -1,0 +1,230 @@
+//! 実行ファイルを起動し、LSP で話す。機能ごとの答えの中身は、それぞれのテストで確かめる。
+
+use std::fs;
+
+use serde_json::{Value, json};
+
+use client::{Client, project, uri, write_file};
+
+#[allow(dead_code, reason = "一部の項目だけを使う")]
+mod client;
+
+/// 閉じていない定義。誤りが、名前の長さで見分けられる。
+const BROKEN: &str = "type A {\n  a: Int\n";
+
+/// 索引ができるまで待つ。診断は、届いている変更が索引に入ってから答える。
+fn ready(client: &mut Client, path: &std::path::Path) {
+    client.diagnostics(path);
+}
+
+#[test]
+fn only_what_is_used_is_announced() {
+    let root = project("announced", &[]);
+    let mut client = Client::start();
+    let result = client.initialize(&root, &json!({}));
+    assert_eq!(result["serverInfo"]["name"], "gql-taso-lsp");
+    let announced = &result["capabilities"];
+    assert_eq!(announced["positionEncoding"], "utf-16");
+    assert!(announced["workspace"].get("workspaceFolders").is_none());
+
+    let mut client = Client::start();
+    let declared = json!({
+        "general": {"positionEncodings": ["utf-16", "utf-8"]},
+        "workspace": {"workspaceFolders": true},
+    });
+    let result = client.initialize(&root, &declared);
+    let announced = &result["capabilities"];
+    assert_eq!(announced["positionEncoding"], "utf-8");
+    assert_eq!(
+        announced["workspace"]["workspaceFolders"]["supported"],
+        true
+    );
+}
+
+#[test]
+fn edits_are_applied_in_order() {
+    let root = project("edits", &[("a.graphql", "")]);
+    let path = root.join("a.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, "# あ😀\ntype A { a: Int }\n");
+    assert_eq!(client.diagnostics(&path), []);
+    let range = |line: u32, start: u32, end: u32| {
+        json!({
+            "start": {"line": line, "character": start}, "end": {"line": line, "character": end},
+        })
+    };
+    client.did_change(
+        &path,
+        &json!([
+            {"range": range(1, 16, 17), "text": ""},
+            {"range": range(0, 2, 5), "text": "b\n\n"},
+        ]),
+    );
+    let expected = (3, "`{` が閉じていない".to_owned());
+    assert_eq!(client.diagnostics(&path), [expected]);
+}
+
+#[test]
+fn open_files_win_over_the_disk() {
+    let root = project("open", &[("a.graphql", BROKEN)]);
+    let path = root.join("a.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    assert_eq!(client.diagnostics(&path).len(), 1);
+    client.did_open(&path, "type A { a: Int }");
+    assert_eq!(client.diagnostics(&path).len(), 0);
+    client.did_close(&path);
+    assert_eq!(client.diagnostics(&path).len(), 1);
+}
+
+#[test]
+fn messages_follow_the_locale() {
+    let root = project("locale", &[("a.graphql", BROKEN)]);
+    let path = root.join("a.graphql");
+    for (locale, expected) in [
+        (Some("ja-JP"), "`{` が閉じていない"),
+        (Some("fr"), "Unclosed `{`"),
+        (None, "Unclosed `{`"),
+    ] {
+        let mut client = Client::start();
+        client.initialize_in(locale, &root, &json!({}));
+        assert_eq!(client.diagnostics(&path)[0].1, expected);
+    }
+}
+
+#[test]
+fn changes_of_files_are_asked_for_when_the_client_registers_them() {
+    let root = project("watch", &[("a.graphql", "")]);
+    let path = root.join("a.graphql");
+    let declared = json!({"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": true}}});
+    let mut client = Client::open(&root, &declared);
+    ready(&mut client, &path);
+    let registered = client.others.iter();
+    let mut registered = registered.filter(|sent| sent["method"] == "client/registerCapability");
+    let sent = registered.next().unwrap();
+    let registration = &sent["params"]["registrations"][0];
+    assert_eq!(registration["method"], "workspace/didChangeWatchedFiles");
+    assert!(registered.next().is_none());
+
+    let mut client = Client::open(&root, &json!({}));
+    ready(&mut client, &path);
+    assert!(client.others.is_empty(), "{:?}", client.others);
+}
+
+/// 索引が変わったときだけ、診断を尋ね直すように頼む。
+#[test]
+fn diagnostics_are_refreshed_when_the_index_changes() {
+    let root = project("refresh", &[("a.graphql", "type A { a: Int }")]);
+    let path = root.join("a.graphql");
+    let declared = json!({"workspace": {"diagnostics": {"refreshSupport": true}}});
+    let mut client = Client::open(&root, &declared);
+    let refreshed = |client: &mut Client| {
+        ready(client, &path);
+        let others = std::mem::take(&mut client.others);
+        for asked in &others {
+            assert_eq!(asked["method"], "workspace/diagnostic/refresh");
+            let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": null});
+            client.write(&answer.to_string());
+        }
+        others.len()
+    };
+    assert_eq!(refreshed(&mut client), 1);
+    client.file_changed(&path, 2);
+    assert_eq!(refreshed(&mut client), 0);
+    write_file(&root.join("sub/b.graphql"), "type B { b: Int }");
+    client.file_changed(&root.join("sub/b.graphql"), 1);
+    assert_eq!(refreshed(&mut client), 1);
+    // ディレクトリごと消えたとき。
+    fs::remove_dir_all(root.join("sub")).unwrap();
+    client.file_changed(&root.join("sub"), 3);
+    assert_eq!(refreshed(&mut client), 1);
+    // 見ないディレクトリ。
+    write_file(&root.join("node_modules/c.graphql"), "type C { c: Int }");
+    client.file_changed(&root.join("node_modules/c.graphql"), 1);
+    assert_eq!(refreshed(&mut client), 0);
+}
+
+#[test]
+fn indexing_is_reported_only_when_it_can_be_shown() {
+    let root = project("progress", &[("a.graphql", "")]);
+    let path = root.join("a.graphql");
+    let declared = json!({"window": {"workDoneProgress": true}});
+    let mut client = Client::open(&root, &declared);
+    ready(&mut client, &path);
+    let asked = client.others.remove(0);
+    assert_eq!(asked["method"], "window/workDoneProgress/create");
+    let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": null});
+    client.write(&answer.to_string());
+    ready(&mut client, &path);
+    let kinds = client.others.iter();
+    let kinds: Vec<_> = kinds.map(|sent| &sent["params"]["value"]["kind"]).collect();
+    assert_eq!(kinds, ["begin", "end"]);
+}
+
+#[test]
+fn abandoned_requests_are_answered_once_with_an_error() {
+    let root = project("cancel", &[("a.graphql", BROKEN)]);
+    let document = json!({"textDocument": {"uri": uri(&root.join("a.graphql"))}});
+    let mut client = Client::open(&root, &json!({}));
+    for _ in 0..50 {
+        let id = client.send("textDocument/diagnostic", &document);
+        client.notify("$/cancelRequest", &json!({"id": id}));
+        let answer = client.response(id);
+        let is_answered = answer.get("result").is_some();
+        assert!(is_answered || answer["error"]["code"] == -32800, "{answer}");
+    }
+}
+
+#[test]
+fn broken_input_does_not_stop_the_server() {
+    let root = project("broken", &[("a.graphql", BROKEN)]);
+    let path = root.join("a.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    client.write("{");
+    client.write("{\"jsonrpc\": \"2.0\"}");
+    client.notify("textDocument/didOpen", &json!({"textDocument": 1}));
+    let id = client.send("textDocument/diagnostic", &json!({"textDocument": 1}));
+    assert_eq!(client.response(id)["error"]["code"], -32602);
+    assert_eq!(client.diagnostics(&path).len(), 1);
+    // 開いていない文書の変更と、扱わない種類のファイル。
+    client.did_change(&root.join("none.graphql"), &json!([{"text": "type"}]));
+    let other = root.join("a.txt");
+    client.did_open_as("plaintext", &other, "type");
+    assert_eq!(client.diagnostics(&other), []);
+    let deep = "{a".repeat(200_000);
+    client.did_open(&path, &deep);
+    assert!(!client.diagnostics(&path).is_empty());
+    let errors = client.finish();
+    assert!(errors.contains("unreadable") && errors.contains("cannot read"));
+}
+
+#[test]
+fn a_closed_input_ends_the_server() {
+    let root = project("closed", &[]);
+    let mut client = Client::open(&root, &json!({}));
+    let (_, writer) = std::io::pipe().unwrap();
+    drop(writer);
+    client.request("shutdown", &Value::Null);
+    client.notify("exit", &Value::Null);
+    assert_eq!(client.exit_code(), Some(0));
+}
+
+/// 保存していない文書と、作業フォルダーの足し引き。
+#[test]
+fn documents_and_folders_come_and_go() {
+    let root = project(
+        "folders",
+        &[("a/a.graphql", BROKEN), ("b/b.graphql", BROKEN)],
+    );
+    let declared = json!({"workspace": {"workspaceFolders": true}});
+    let mut client = Client::open(&root.join("a"), &declared);
+    let unsaved = std::path::Path::new("untitled:Untitled-1");
+    client.did_open(unsaved, BROKEN);
+    assert_eq!(client.diagnostics(unsaved).len(), 1);
+    let folder = |name: &str| json!({"uri": uri(&root.join(name)), "name": name});
+    client.notify(
+        "workspace/didChangeWorkspaceFolders",
+        &json!({"event": {"added": [folder("b")], "removed": [folder("a")]}}),
+    );
+    assert_eq!(client.diagnostics(&root.join("b/b.graphql")).len(), 1);
+    assert_eq!(client.diagnostics(unsaved).len(), 1);
+}

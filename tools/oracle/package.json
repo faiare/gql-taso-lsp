@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "公式の実装 graphql-js との突き合わせ。開発のときだけ使う。",
+  "dependencies": {
+    "graphql": "latest"
+  }
+}

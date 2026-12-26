@@ -1,0 +1,7 @@
+# フィクスチャ
+
+- `syntax/kitchen_sink.graphql`: 仕様のすべての書き方。構文解析と整形に使う。
+- `blog/`: 設定のないプロジェクト。スキーマは複数のファイルに分かれ、`extend` を含む。誤りは 1 つもない。
+- `lighthouse/`: Laravel の Lighthouse のスキーマ。`schema-directives.graphql` は、`php artisan lighthouse:ide-helper` の書き出す形に倣って自作したもの。誤りは 1 つもない。
+
+`blog` と `lighthouse` の誤検出が 0 であることを、診断のテストで確かめる。`blog` は、公式の実装でも誤りにならない（`node tools/oracle/validate.mjs tests/fixtures/blog`）。

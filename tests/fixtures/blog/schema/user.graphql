@@ -1,0 +1,57 @@
+"""
+ブログの利用者。
+
+`role` で、できることが変わる。
+"""
+type User implements Node & Timestamped @audit {
+  id: ID!
+  createdAt: DateTime!
+  login: String!
+  name: String
+  email: String! @deprecated(reason: "`contact.email` を使う。")
+  contact: Contact!
+  role: Role!
+  friends(first: Int = 10, after: String): UserConnection!
+}
+
+type Contact {
+  email: String!
+  url: String
+}
+
+type UserConnection {
+  edges: [UserEdge!]!
+  pageInfo: PageInfo!
+  totalCount: Int!
+}
+
+type UserEdge {
+  cursor: String!
+  node: User!
+}
+
+type PageInfo {
+  hasNextPage: Boolean!
+  endCursor: String
+}
+
+"利用者の役割。"
+enum Role {
+  "すべてできる。"
+  ADMIN
+  "記事を書ける。"
+  AUTHOR
+  "読むだけ。"
+  READER
+  GUEST @deprecated(reason: "`READER` と同じ。")
+}
+
+input UpdateProfileInput {
+  name: String
+  contact: ContactInput
+}
+
+input ContactInput {
+  email: String!
+  url: String
+}

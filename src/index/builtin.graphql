@@ -1,0 +1,180 @@
+"""
+Text, written as UTF-8 characters.
+"""
+scalar String
+
+"""
+A whole number between -(2^31) and 2^31 - 1.
+"""
+scalar Int
+
+"""
+A double-precision number, as specified by IEEE 754.
+"""
+scalar Float
+
+"""
+`true` or `false`.
+"""
+scalar Boolean
+
+"""
+A unique identifier. It is written as a string, and an integer is also accepted as input.
+"""
+scalar ID
+
+"""
+Includes the field or fragment only when the `if` argument is true.
+"""
+directive @include("Included when true." if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+
+"""
+Skips the field or fragment when the `if` argument is true.
+"""
+directive @skip("Skipped when true." if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+
+"""
+Marks an element of the schema as no longer supported.
+"""
+directive @deprecated(
+  "Why it is deprecated and what to use instead, written in Markdown."
+  reason: String! = "No longer supported"
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE | DIRECTIVE_DEFINITION
+
+"""
+Gives a URL that specifies the behavior of the custom scalar.
+"""
+directive @specifiedBy("The URL of the specification." url: String!) on SCALAR
+
+"""
+Marks an input object of which exactly one field must be given, and not be null.
+"""
+directive @oneOf on INPUT_OBJECT
+
+"""
+A schema: its types, directives and root operation types.
+"""
+type __Schema {
+  description: String
+  "All types of the schema."
+  types: [__Type!]!
+  "The root type of queries."
+  queryType: __Type!
+  "The root type of mutations, if they are supported."
+  mutationType: __Type
+  "The root type of subscriptions, if they are supported."
+  subscriptionType: __Type
+  "All directives of the schema."
+  directives: [__Directive!]!
+}
+
+"""
+A type. Which fields are not null depends on `kind`.
+"""
+type __Type {
+  kind: __TypeKind!
+  name: String
+  description: String
+  "For custom scalars only."
+  specifiedByURL: String
+  "For objects and interfaces only."
+  fields(includeDeprecated: Boolean! = false): [__Field!]
+  "For objects and interfaces only."
+  interfaces: [__Type!]
+  "For interfaces and unions only."
+  possibleTypes: [__Type!]
+  "For enums only."
+  enumValues(includeDeprecated: Boolean! = false): [__EnumValue!]
+  "For input objects only."
+  inputFields(includeDeprecated: Boolean! = false): [__InputValue!]
+  "For lists and non-null types only."
+  ofType: __Type
+  "For input objects only."
+  isOneOf: Boolean
+}
+
+"""
+The kind of a type.
+"""
+enum __TypeKind {
+  SCALAR
+  OBJECT
+  INTERFACE
+  UNION
+  ENUM
+  INPUT_OBJECT
+  LIST
+  NON_NULL
+}
+
+"""
+A field of an object or interface.
+"""
+type __Field {
+  name: String!
+  description: String
+  args(includeDeprecated: Boolean! = false): [__InputValue!]!
+  type: __Type!
+  isDeprecated: Boolean!
+  deprecationReason: String
+}
+
+"""
+An argument, or a field of an input object.
+"""
+type __InputValue {
+  name: String!
+  description: String
+  type: __Type!
+  "The default value, written in GraphQL."
+  defaultValue: String
+  isDeprecated: Boolean!
+  deprecationReason: String
+}
+
+"""
+A value of an enum.
+"""
+type __EnumValue {
+  name: String!
+  description: String
+  isDeprecated: Boolean!
+  deprecationReason: String
+}
+
+"""
+A directive.
+"""
+type __Directive {
+  name: String!
+  description: String
+  isRepeatable: Boolean!
+  locations: [__DirectiveLocation!]!
+  args(includeDeprecated: Boolean! = false): [__InputValue!]!
+}
+
+"""
+A place where a directive can be written.
+"""
+enum __DirectiveLocation {
+  QUERY
+  MUTATION
+  SUBSCRIPTION
+  FIELD
+  FRAGMENT_DEFINITION
+  FRAGMENT_SPREAD
+  INLINE_FRAGMENT
+  VARIABLE_DEFINITION
+  SCHEMA
+  SCALAR
+  OBJECT
+  FIELD_DEFINITION
+  ARGUMENT_DEFINITION
+  INTERFACE
+  UNION
+  ENUM
+  ENUM_VALUE
+  INPUT_OBJECT
+  INPUT_FIELD_DEFINITION
+  DIRECTIVE_DEFINITION
+}

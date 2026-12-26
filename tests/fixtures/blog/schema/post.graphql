@@ -1,0 +1,69 @@
+"記事。"
+type Post implements Node & Timestamped {
+  id: ID!
+  createdAt: DateTime!
+  title: String!
+  body(format: Format! = HTML): String!
+  author: User!
+  tags: [String!]!
+  comments(first: Int): [Comment!]!
+}
+
+type Comment implements Node {
+  id: ID!
+  text: String!
+  author: User
+  post: Post!
+}
+
+enum Format {
+  HTML
+  MARKDOWN
+}
+
+"検索で見つかるもの。"
+union SearchResult = Post | User | Comment
+
+"記事の絞り込み。条件は、すべて満たすもの。"
+input PostFilter {
+  author: ID
+  tags: [String!]
+  range: DateRange
+  not: PostFilter
+}
+
+input DateRange {
+  from: DateTime
+  to: DateTime
+}
+
+"記事を指す方法。どれか 1 つを書く。"
+input PostLocator @oneOf {
+  id: ID
+  slug: String
+}
+
+input CreatePostInput {
+  title: String!
+  body: String!
+  tags: [String!]! = []
+}
+
+extend type Query {
+  posts(filter: PostFilter, first: Int! = 20, after: String): [Post!]!
+  post(by: PostLocator!): Post
+  search(text: String!): [SearchResult!]!
+}
+
+extend type Mutation {
+  createPost(input: CreatePostInput!): Post! @audit(level: DETAILED)
+  deletePost(id: ID!): Boolean!
+}
+
+extend type Subscription {
+  postCreated(author: ID): Post!
+}
+
+extend type User {
+  posts(first: Int = 20): [Post!]!
+}

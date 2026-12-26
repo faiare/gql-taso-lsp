@@ -1,0 +1,52 @@
+# 仕様のすべての書き方を 1 度ずつ使う。
+
+"""
+クエリの説明。
+"""
+query Search($id: ID!, "変数の説明" $filter: [Filter!]! = [{ name: "a", tags: [] }] @trace, $n: Int = -1) @trace {
+  # 別名と引数
+  first: node(id: $id, scale: 1.5e3, on: true, none: null, color: RED, text: """ブロック "文字列" """) @include(if: $flag) {
+    ...NodeParts @skip(if: false)
+    ... on User @trace { name(style: { upper: true, nested: { deep: [[1], [2, 3]] } }) }
+    ... @include(if: true) { __typename }
+    ... { type query fragment on }
+  }
+}
+
+{ anonymous { } }
+
+mutation Save { save(input: { text: "é \u{1F600} \" \\" }) { ok } }
+
+subscription OnSave { saved { id } }
+
+fragment NodeParts on Node @trace { id }
+
+"スキーマの説明"
+schema @trace { query: Query mutation: Mutation }
+
+extend schema @link(url: "https://example.com") { subscription: Subscription }
+
+"""
+型の説明。 \""" を含む。
+"""
+type User implements Node & Named @key(fields: "id") {
+  "フィールドの説明"
+  id: ID!
+  name("引数の説明" style: Style = { upper: false } @trace, lang: [[String!]!]): String @deprecated(reason: "古い")
+}
+
+extend type User @trace
+extend type User implements Dated { at: Date }
+interface Node { id: ID! }
+interface Named implements Node { id: ID! name: String }
+union Result @trace = | User | Post
+extend union Result = Comment
+enum Color { "赤" RED GREEN @deprecated BLUE }
+extend enum Color { BLACK }
+input Style @oneOf { upper: Boolean = true, nested: Style }
+extend input Style { deep: [Int] = [1, 2] }
+scalar Date @specifiedBy(url: "https://example.com/date")
+extend scalar Date @trace
+directive @trace(level: Int = 1) @deprecated(reason: "古い") repeatable on QUERY | FIELD | OBJECT
+directive @key(fields: String!) on | OBJECT
+extend directive @key @trace

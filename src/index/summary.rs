@@ -1,0 +1,442 @@
+//! 1 つのファイルの宣言の要約。構文木を手放した後も、索引に残す。
+//!
+//! 説明と既定の値は、範囲だけを持つ。読むときは、ソースから取り出す。
+
+use std::fmt;
+use std::sync::Arc;
+
+use foldhash::{HashSet, HashSetExt as _};
+
+use crate::syntax::ast::{self, Definition, DirectiveLocation, OperationKind, TypeKind};
+use crate::syntax::{Tree, strings};
+use crate::text::TextRange;
+
+/// 名前。1 つのファイルの中では、同じ文字列を共有する。
+pub type Name = Arc<str>;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileSummary {
+    pub types: Vec<Arc<TypeSummary>>,
+    pub directives: Vec<Arc<DirectiveSummary>>,
+    pub schemas: Vec<SchemaSummary>,
+    pub operations: Vec<Arc<OperationSummary>>,
+    pub fragments: Vec<Arc<FragmentSummary>>,
+    /// スキーマの側で使っているディレクティブの名前。重ならない。
+    pub applied: Vec<Name>,
+    /// 構文の誤りがあり、読めていない宣言があるかもしれない。
+    pub is_broken: bool,
+}
+
+/// 書かれた名前。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub name: Name,
+    pub range: TextRange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrapper {
+    List,
+    NonNull,
+}
+
+/// 型の参照。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeRef {
+    /// リストと `!` を外した名前。
+    pub name: Name,
+    pub name_range: TextRange,
+    /// 外側から順の、リストと `!`。
+    pub wrappers: Box<[Wrapper]>,
+}
+
+impl TypeRef {
+    #[must_use]
+    pub fn is_non_null(&self) -> bool {
+        self.wrappers.first() == Some(&Wrapper::NonNull)
+    }
+
+    /// 書き方が同じか。位置は比べない。
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.name == other.name && self.wrappers == other.wrappers
+    }
+}
+
+impl fmt::Display for TypeRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for wrapper in &self.wrappers {
+            if *wrapper == Wrapper::List {
+                f.write_str("[")?;
+            }
+        }
+        f.write_str(&self.name)?;
+        for wrapper in self.wrappers.iter().rev() {
+            f.write_str(match wrapper {
+                Wrapper::List => "]",
+                Wrapper::NonNull => "!",
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeSummary {
+    pub kind: TypeKind,
+    /// `extend` か。
+    pub is_extension: bool,
+    pub name: Name,
+    pub name_range: TextRange,
+    pub range: TextRange,
+    pub description: Option<TextRange>,
+    pub interfaces: Box<[Reference]>,
+    pub directives: Box<[Name]>,
+    pub fields: Box<[FieldSummary]>,
+    pub inputs: Box<[InputSummary]>,
+    pub values: Box<[ValueSummary]>,
+    pub members: Box<[Reference]>,
+}
+
+/// type か interface のフィールド。
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldSummary {
+    pub name: Name,
+    pub name_range: TextRange,
+    pub description: Option<TextRange>,
+    pub arguments: Box<[InputSummary]>,
+    /// 書きかけなら `None`。
+    pub ty: Option<TypeRef>,
+    pub directives: Box<[Name]>,
+    /// `@deprecated` の理由。理由を書いていなければ空。
+    pub deprecated: Option<Name>,
+}
+
+/// 引数か、input のフィールド。
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputSummary {
+    pub name: Name,
+    pub name_range: TextRange,
+    pub description: Option<TextRange>,
+    pub ty: Option<TypeRef>,
+    /// 既定の値の書かれた範囲。
+    pub default: Option<TextRange>,
+    pub directives: Box<[Name]>,
+    pub deprecated: Option<Name>,
+}
+
+impl InputSummary {
+    /// 省けないか。
+    #[must_use]
+    pub fn is_required(&self) -> bool {
+        self.default.is_none() && self.ty.as_ref().is_some_and(TypeRef::is_non_null)
+    }
+}
+
+/// enum の値。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValueSummary {
+    pub name: Name,
+    pub name_range: TextRange,
+    pub description: Option<TextRange>,
+    pub directives: Box<[Name]>,
+    pub deprecated: Option<Name>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectiveSummary {
+    pub name: Name,
+    pub name_range: TextRange,
+    pub range: TextRange,
+    pub description: Option<TextRange>,
+    pub arguments: Box<[InputSummary]>,
+    pub directives: Box<[Name]>,
+    pub deprecated: Option<Name>,
+    pub is_repeatable: bool,
+    pub locations: Box<[DirectiveLocation]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchemaSummary {
+    pub is_extension: bool,
+    pub range: TextRange,
+    pub keyword: TextRange,
+    pub description: Option<TextRange>,
+    pub roots: Box<[(OperationKind, Reference)]>,
+    pub directives: Box<[Name]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OperationSummary {
+    pub kind: OperationKind,
+    /// 名前がなければ `None`。
+    pub name: Option<Reference>,
+    pub range: TextRange,
+    /// 直接に使うフラグメントの名前。重ならない。
+    pub spreads: Box<[Name]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FragmentSummary {
+    pub name: Name,
+    pub name_range: TextRange,
+    pub range: TextRange,
+    pub description: Option<TextRange>,
+    pub type_condition: Option<Reference>,
+    /// 直接に使うフラグメントの名前。重ならない。
+    pub spreads: Box<[Name]>,
+}
+
+/// 構文木の宣言の要約。名前のない宣言は入れない。
+#[must_use]
+pub fn summarize(tree: &Tree) -> FileSummary {
+    let mut names = Names {
+        tree,
+        known: HashSet::new(),
+    };
+    let mut file = FileSummary {
+        is_broken: !tree.errors.is_empty(),
+        ..FileSummary::default()
+    };
+    let mut applied = HashSet::new();
+    for definition in &tree.document.definitions {
+        match definition {
+            Definition::Operation(node) => file.operations.push(Arc::new(OperationSummary {
+                kind: node.kind,
+                name: node.name.map(|name| names.reference(name)),
+                range: node.range,
+                spreads: names.spreads(node.selection_set.as_ref()),
+            })),
+            Definition::Fragment(node) => {
+                let Some(name) = node.name else {
+                    continue;
+                };
+                file.fragments.push(Arc::new(FragmentSummary {
+                    name: names.get(name),
+                    name_range: name.range,
+                    range: node.range,
+                    description: description(node.description),
+                    type_condition: node.type_condition.map(|name| names.reference(name)),
+                    spreads: names.spreads(node.selection_set.as_ref()),
+                }));
+            }
+            Definition::Schema(node) => {
+                let roots = node.roots.iter().filter_map(|root| {
+                    let kind = OperationKind::of(tree.text(root.operation))?;
+                    Some((kind, names.reference(root.ty?)))
+                });
+                let roots = roots.collect();
+                let directives = names.applied(&node.directives, &mut applied);
+                file.schemas.push(SchemaSummary {
+                    is_extension: node.extend.is_some(),
+                    range: node.range,
+                    keyword: node.keyword,
+                    description: description(node.description),
+                    roots,
+                    directives,
+                });
+            }
+            Definition::Type(node) => {
+                if let Some(name) = node.name {
+                    let summary = names.ty(node, name, &mut applied);
+                    file.types.push(Arc::new(summary));
+                }
+            }
+            Definition::Directive(node) => {
+                let Some(name) = node.name else {
+                    continue;
+                };
+                let directives = names.applied(&node.directives, &mut applied);
+                // 拡張は、ディレクティブを足すだけ。
+                if node.extend.is_some() {
+                    continue;
+                }
+                let locations = node.locations.iter();
+                file.directives.push(Arc::new(DirectiveSummary {
+                    name: names.get(name),
+                    name_range: name.range,
+                    range: node.range,
+                    description: description(node.description),
+                    arguments: names.inputs(&node.arguments, &mut applied),
+                    directives,
+                    deprecated: names.deprecated(&node.directives),
+                    is_repeatable: node.repeatable.is_some(),
+                    locations: locations
+                        .filter_map(|name| DirectiveLocation::of(tree.text(*name)))
+                        .collect(),
+                }));
+            }
+        }
+    }
+    file.applied = applied.into_iter().collect();
+    file.applied.sort_unstable();
+    file.types.shrink_to_fit();
+    file
+}
+
+fn description(string: Option<ast::StringValue>) -> Option<TextRange> {
+    string.map(|string| string.range)
+}
+
+struct Names<'a> {
+    tree: &'a Tree,
+    known: HashSet<Name>,
+}
+
+impl Names<'_> {
+    fn share(&mut self, text: &str) -> Name {
+        if let Some(known) = self.known.get(text) {
+            return known.clone();
+        }
+        let name = Name::from(text);
+        self.known.insert(name.clone());
+        name
+    }
+
+    fn get(&mut self, name: ast::Name) -> Name {
+        let tree = self.tree;
+        self.share(tree.text(name))
+    }
+
+    fn reference(&mut self, name: ast::Name) -> Reference {
+        Reference {
+            name: self.get(name),
+            range: name.range,
+        }
+    }
+
+    fn references(&mut self, names: &[ast::Name]) -> Box<[Reference]> {
+        names.iter().map(|name| self.reference(*name)).collect()
+    }
+
+    fn type_ref(&mut self, ty: Option<&ast::Type>) -> Option<TypeRef> {
+        let mut wrappers = Vec::new();
+        let mut ty = ty?;
+        let name = loop {
+            match ty {
+                ast::Type::Named(name) => break *name,
+                ast::Type::List { item, .. } => {
+                    wrappers.push(Wrapper::List);
+                    ty = item.as_ref()?;
+                }
+                ast::Type::NonNull { item, .. } => {
+                    wrappers.push(Wrapper::NonNull);
+                    ty = item;
+                }
+            }
+        };
+        Some(TypeRef {
+            name: self.get(name),
+            name_range: name.range,
+            wrappers: wrappers.into(),
+        })
+    }
+
+    fn applied(&mut self, nodes: &[ast::Directive], all: &mut HashSet<Name>) -> Box<[Name]> {
+        let names = nodes.iter().filter_map(|node| node.name);
+        let names: Box<[Name]> = names.map(|name| self.get(name)).collect();
+        all.extend(names.iter().cloned());
+        names
+    }
+
+    fn deprecated(&mut self, nodes: &[ast::Directive]) -> Option<Name> {
+        let tree = self.tree;
+        let node = nodes.iter().find(|node| {
+            node.name
+                .is_some_and(|name| tree.text(name) == "deprecated")
+        })?;
+        let mut arguments = node.arguments.items.iter();
+        let reason = arguments.find(|argument| tree.text(argument.name) == "reason");
+        Some(match reason.and_then(|reason| reason.value.as_ref()) {
+            Some(ast::Value::String(string)) => {
+                let reason = strings::value(&tree.source, *string);
+                self.share(&reason)
+            }
+            _ => self.share(""),
+        })
+    }
+
+    fn inputs(
+        &mut self,
+        nodes: &[ast::InputValueDefinition],
+        applied: &mut HashSet<Name>,
+    ) -> Box<[InputSummary]> {
+        let inputs = nodes.iter().map(|node| InputSummary {
+            name: self.get(node.name),
+            name_range: node.name.range,
+            description: description(node.description),
+            ty: self.type_ref(node.ty.as_ref()),
+            default: node.default.as_ref().map(ast::Value::range),
+            directives: self.applied(&node.directives, applied),
+            deprecated: self.deprecated(&node.directives),
+        });
+        inputs.collect()
+    }
+
+    fn ty(
+        &mut self,
+        node: &ast::TypeDefinition,
+        name: ast::Name,
+        applied: &mut HashSet<Name>,
+    ) -> TypeSummary {
+        let fields = node.fields.iter().map(|field| FieldSummary {
+            name: self.get(field.name),
+            name_range: field.name.range,
+            description: description(field.description),
+            arguments: self.inputs(&field.arguments, applied),
+            ty: self.type_ref(field.ty.as_ref()),
+            directives: self.applied(&field.directives, applied),
+            deprecated: self.deprecated(&field.directives),
+        });
+        let fields = fields.collect();
+        let values = node.values.iter().map(|value| ValueSummary {
+            name: self.get(value.name),
+            name_range: value.name.range,
+            description: description(value.description),
+            directives: self.applied(&value.directives, applied),
+            deprecated: self.deprecated(&value.directives),
+        });
+        let values = values.collect();
+        TypeSummary {
+            kind: node.kind,
+            is_extension: node.extend.is_some(),
+            name: self.get(name),
+            name_range: name.range,
+            range: node.range,
+            description: description(node.description),
+            interfaces: self.references(&node.interfaces),
+            directives: self.applied(&node.directives, applied),
+            fields,
+            inputs: self.inputs(&node.inputs, applied),
+            values,
+            members: self.references(&node.members),
+        }
+    }
+
+    fn spreads(&mut self, set: Option<&ast::SelectionSet>) -> Box<[Name]> {
+        let mut found = Vec::new();
+        self.collect_spreads(set, &mut found);
+        found.into()
+    }
+
+    fn collect_spreads(&mut self, set: Option<&ast::SelectionSet>, found: &mut Vec<Name>) {
+        for selection in set.iter().flat_map(|set| &set.selections) {
+            match selection {
+                ast::Selection::Field(node) => {
+                    self.collect_spreads(node.selection_set.as_ref(), found);
+                }
+                ast::Selection::Inline(node) => {
+                    self.collect_spreads(node.selection_set.as_ref(), found);
+                }
+                ast::Selection::Spread(node) => {
+                    if let Some(name) = node.name {
+                        let name = self.get(name);
+                        if !found.contains(&name) {
+                            found.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

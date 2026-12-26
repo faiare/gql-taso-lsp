@@ -1,0 +1,131 @@
+//! テストの書き方の共通部分。
+//!
+//! ソースの中の `$0` はカーソル、`«…»` は範囲を表す。どちらも GraphQL には書けない。
+
+#![allow(dead_code, reason = "テストごとに一部だけを使う")]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gql_taso_lsp::folders::Folders;
+use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, Index, Schema, summarize};
+use gql_taso_lsp::project::{read_tree, source_files_in, summarize_files};
+use gql_taso_lsp::sources::Sources;
+use gql_taso_lsp::syntax::{Language, Tree};
+use gql_taso_lsp::text::TextRange;
+
+/// 印を取り除いたソース。
+pub struct Marked {
+    pub text: String,
+    /// `$0` の位置。
+    pub cursors: Vec<u32>,
+    /// `«…»` の範囲。始まりの順。
+    pub ranges: Vec<TextRange>,
+}
+
+pub fn marked(source: &str) -> Marked {
+    let mut found = Marked {
+        text: String::new(),
+        cursors: Vec::new(),
+        ranges: Vec::new(),
+    };
+    let mut open = Vec::new();
+    let mut rest = source;
+    while let Some(character) = rest.chars().next() {
+        let at = u32::try_from(found.text.len()).unwrap();
+        if let Some(after) = rest.strip_prefix("$0") {
+            found.cursors.push(at);
+            rest = after;
+            continue;
+        }
+        match character {
+            '«' => {
+                open.push(found.ranges.len());
+                found.ranges.push(TextRange::new(at, at));
+            }
+            '»' => found.ranges[open.pop().expect("« がない")].end = at,
+            _ => found.text.push(character),
+        }
+        rest = &rest[character.len_utf8()..];
+    }
+    assert!(open.is_empty(), "» がない");
+    found
+}
+
+/// 1 つのカーソルのあるソース。
+pub fn cursor(source: &str) -> (String, u32) {
+    let marked = marked(source);
+    assert_eq!(marked.cursors.len(), 1, "$0 は 1 つ書く");
+    (marked.text, marked.cursors[0])
+}
+
+pub fn parse(source: &str) -> Tree {
+    Tree::parse(source, Language::GraphQl)
+}
+
+/// 作業フォルダー `/p` に、`files`（フォルダーからのパスと内容）があるときの索引。
+pub fn index(files: &[(&str, &str)]) -> Index {
+    let folders = Folders::new(["/p"]);
+    let files = files
+        .iter()
+        .map(|(name, text)| (path(name), summarize(&parse(text))));
+    Index::new(folders, files.collect())
+}
+
+pub fn path(name: &str) -> PathBuf {
+    Path::new("/p").join(name)
+}
+
+/// 1 つのファイルだけのスキーマ。
+pub fn schema(source: &str) -> Arc<Schema> {
+    let index = index(&[("schema.graphql", source)]);
+    index.schema(&path("schema.graphql")).clone()
+}
+
+/// メモリの中のファイル。名前は `/p` からのパス。
+pub struct Files(HashMap<PathBuf, Arc<Tree>>);
+
+impl Files {
+    pub fn new(files: &[(&str, &str)]) -> Self {
+        let files = files.iter();
+        let mut files: HashMap<_, _> = files
+            .map(|(name, text)| (path(name), Arc::new(parse(text))))
+            .collect();
+        files.insert(BUILTIN.into(), Arc::new(parse(BUILTIN_SOURCE)));
+        Self(files)
+    }
+}
+
+impl Sources for Files {
+    fn text(&self, path: &Path) -> Option<Arc<str>> {
+        Some(self.0.get(path)?.source.clone())
+    }
+
+    fn tree(&self, path: &Path) -> Option<Arc<Tree>> {
+        self.0.get(path).cloned()
+    }
+}
+
+/// ディスクのファイルを、そのまま読む。
+pub struct Disk;
+
+impl Sources for Disk {
+    fn text(&self, path: &Path) -> Option<Arc<str>> {
+        Some(self.tree(path)?.source.clone())
+    }
+
+    fn tree(&self, path: &Path) -> Option<Arc<Tree>> {
+        read_tree(path).map(Arc::new)
+    }
+}
+
+/// `tests/fixtures/<name>` を作業フォルダーにした索引。中身は [`Disk`] で読む。
+pub fn fixture(name: &str) -> Index {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let folders = Folders::new([root]);
+    let files = summarize_files(source_files_in(&folders), || {});
+    Index::new(folders, files)
+}

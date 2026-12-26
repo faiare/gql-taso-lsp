@@ -1,0 +1,24 @@
+query Viewer {
+  viewer {
+    ...UserParts
+    role
+    friends(first: 5) {
+      totalCount
+      edges {
+        node {
+          login
+        }
+      }
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+    }
+  }
+}
+
+mutation UpdateProfile($name: String, $email: String!) {
+  updateProfile(input: { name: $name, contact: { email: $email } }) {
+    ...UserParts
+  }
+}

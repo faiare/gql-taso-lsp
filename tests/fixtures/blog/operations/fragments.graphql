@@ -1,0 +1,19 @@
+fragment UserParts on User {
+  id
+  login
+  name
+  ...Dates
+}
+
+fragment Dates on Timestamped {
+  createdAt
+}
+
+fragment PostParts on Post {
+  id
+  title
+  body(format: $format)
+  author {
+    ...UserParts
+  }
+}

@@ -1,0 +1,12 @@
+# どの型の宣言にも書かれないのに、選べるフィールド。
+type Any {
+  "The name of the object type."
+  __typename: String!
+}
+
+type Query {
+  "The schema of this service."
+  __schema: __Schema!
+  "The type with the given name."
+  __type(name: String!): __Type
+}

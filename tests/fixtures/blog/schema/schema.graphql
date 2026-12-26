@@ -1,0 +1,53 @@
+"""
+ブログの API。
+"""
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
+
+"記録に残す。"
+directive @audit(
+  "残す詳しさ。"
+  level: AuditLevel! = NORMAL
+) repeatable on FIELD_DEFINITION | OBJECT
+
+"問い合わせの結果を、しばらく取っておく。"
+directive @cached(seconds: Int = 60) on QUERY | FIELD
+
+enum AuditLevel {
+  NORMAL
+  DETAILED
+}
+
+"ISO 8601 の日時。"
+scalar DateTime @specifiedBy(url: "https://scalars.graphql.org/andimarek/date-time")
+
+"識別できるもの。"
+interface Node {
+  "全体で重ならない番号。"
+  id: ID!
+}
+
+"作った日時の分かるもの。"
+interface Timestamped implements Node {
+  id: ID!
+  createdAt: DateTime!
+}
+
+type Query {
+  "番号で 1 つ探す。"
+  node(id: ID!): Node
+  "いまの利用者。ログインしていなければ `null`。"
+  viewer: User
+  user(login: String!): User
+}
+
+type Mutation {
+  updateProfile(input: UpdateProfileInput!): User! @audit
+}
+
+type Subscription {
+  notified: String!
+}
