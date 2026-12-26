@@ -72,15 +72,15 @@ impl Snapshot {
     }
 
     /// 開いている文書の、GraphQL の外の位置か。
-    fn is_outside(&self, params: &TextDocumentPositionParams, encoding: Encoding) -> bool {
-        let path = self.path(&params.text_document.uri);
+    fn is_outside(&self, uri: &Uri, position: Position, encoding: Encoding) -> bool {
+        let path = self.path(uri);
         // `.graphql` は、全体が GraphQL。
         let path = path.filter(|path| Language::of(path) != Some(Language::GraphQl));
         let Some(document) = path.and_then(|path| self.documents.get(&path)) else {
             return false;
         };
         let tree = &document.tree;
-        let offset = encoding.offset(&tree.source, params.position);
+        let offset = encoding.offset(&tree.source, position);
         let offset = u32::try_from(offset).unwrap_or(u32::MAX);
         tree.section_at(offset).is_none()
     }
@@ -163,15 +163,17 @@ pub fn read(
         Some(path) if snapshot.has_graphql(&path) => Asked::Query(Query { kind, path }),
         _ => Asked::Known(unknown),
     };
-    let at = |params: TextDocumentPositionParams, kind: fn(Position) -> Kind| {
-        if snapshot.is_outside(&params, encoding) {
-            return Asked::Known(Value::Null);
+    // 位置を尋ねる要求は、必ずこれを通す。GraphQL の外では `null` と答える。
+    let placed = |uri: &Uri, position: Position, kind: Kind| {
+        if snapshot.is_outside(uri, position, encoding) {
+            Asked::Known(Value::Null)
+        } else {
+            about(uri, kind, Value::Null)
         }
-        about(
-            &params.text_document.uri,
-            kind(params.position),
-            Value::Null,
-        )
+    };
+    let at = |params: TextDocumentPositionParams, kind: fn(Position) -> Kind| {
+        let position = params.position;
+        placed(&params.text_document.uri, position, kind(position))
     };
     Some(match method {
         GotoDefinition::METHOD => parsed::<GotoDefinition>(params)
