@@ -8,13 +8,18 @@ mod completion;
 mod definition;
 mod diagnostics;
 mod folders;
+mod folding;
+mod formatting;
 mod hover;
 mod places;
 mod pointed;
 mod position;
 mod query;
 mod references;
+mod selection;
 mod signature;
+mod symbols;
+mod tokens;
 mod uri;
 mod writer;
 
@@ -35,8 +40,8 @@ use lsp_types::notification::{
     ShowMessage,
 };
 use lsp_types::request::{
-    Initialize, RegisterCapability, Request as _, Shutdown, WorkDoneProgressCreate,
-    WorkspaceDiagnosticRefresh,
+    Initialize, RegisterCapability, Request as _, SemanticTokensRefresh, Shutdown,
+    WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
 };
 use lsp_types::{
     DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern, MessageType,
@@ -61,7 +66,10 @@ const STACK: usize = 8 << 20;
 const RESPONDERS: usize = 2;
 
 /// 索引が変わったら、相手に尋ね直してもらうもの。相手の宣言（`workspace` の下）と、頼む要求。
-const REFRESHED: [(&str, &str); 1] = [("diagnostics", WorkspaceDiagnosticRefresh::METHOD)];
+const REFRESHED: [(&str, &str); 2] = [
+    ("diagnostics", WorkspaceDiagnosticRefresh::METHOD),
+    ("semanticTokens", SemanticTokensRefresh::METHOD),
+];
 
 /// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
 const INDEXING: &str = "gql-taso-lsp/indexing";

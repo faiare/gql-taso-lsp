@@ -10,16 +10,23 @@ use std::sync::atomic::AtomicBool;
 
 use lsp_server::{ErrorCode, ResponseError};
 use lsp_types::request::{
-    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition,
-    GotoImplementation, GotoTypeDefinition, HoverRequest, PrepareRenameRequest, References, Rename,
-    Request, ResolveCompletionItem, SignatureHelpRequest,
+    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, DocumentSymbolRequest,
+    FoldingRangeRequest, Formatting, GotoDefinition, GotoImplementation, GotoTypeDefinition,
+    HoverRequest, PrepareRenameRequest, RangeFormatting, References, Rename, Request,
+    ResolveCompletionItem, SelectionRangeRequest, SemanticTokensFullRequest,
+    SemanticTokensRangeRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
-use lsp_types::{Position, TextDocumentPositionParams, Uri};
+use lsp_types::{FormattingOptions, Position, Range, TextDocumentPositionParams, Uri};
 use serde_json::Value;
 
+use super::folding::{self, Folding};
 use super::pointed::Pointed;
 use super::position::Encoding;
-use super::{completion, definition, diagnostics, hover, references, signature, uri};
+use super::symbols::{self, Support};
+use super::tokens::{self, Legend};
+use super::{
+    completion, definition, diagnostics, formatting, hover, references, selection, signature, uri,
+};
 use crate::folders::Folders;
 use crate::index::{BUILTIN, BUILTIN_SOURCE, Index};
 use crate::locale::Locale;
@@ -99,6 +106,11 @@ pub struct Client {
     pub prepares_rename: bool,
     /// 編集を `documentChanges` で受け取る。
     pub document_changes: bool,
+    pub folding: Folding,
+    /// 色分けに使える種類と修飾。
+    pub legend: Option<Legend>,
+    pub outline: Support,
+    pub search: Support,
 }
 
 impl Client {
@@ -119,6 +131,10 @@ impl Client {
             document_changes: edit["documentChanges"] == true,
             completion: completion::Support::new(&document["completion"]),
             signature: signature::Support::new(&document["signatureHelp"]),
+            folding: Folding::new(&document["foldingRange"]),
+            legend: Legend::new(&document["semanticTokens"]),
+            outline: Support::new(&document["documentSymbol"]),
+            search: Support::new(&capabilities["workspace"]["symbol"]),
         }
     }
 }
@@ -158,6 +174,15 @@ pub enum Kind {
     PrepareRename(Position),
     /// 新しい名前。
     Rename(Position, String),
+    Folding,
+    /// 範囲がなければ、文書の全体。
+    Format(Option<Range>, FormattingOptions),
+    Outline,
+    /// 名前による、プロジェクト全体の宣言の検索。
+    Search(String),
+    Selection(Vec<Position>),
+    /// 範囲がなければ、文書の全体。
+    Tokens(Option<Range>),
 }
 
 #[derive(Clone)]
@@ -243,6 +268,36 @@ pub fn read(
                 about(&params.text_document.uri, Kind::Diagnostics, nothing)
             })
         }
+        DocumentSymbolRequest::METHOD => parsed::<DocumentSymbolRequest>(params)
+            .map(|params| about(&params.text_document.uri, Kind::Outline, Value::Null)),
+        FoldingRangeRequest::METHOD => parsed::<FoldingRangeRequest>(params)
+            .map(|params| about(&params.text_document.uri, Kind::Folding, Value::Null)),
+        Formatting::METHOD => parsed::<Formatting>(params).map(|params| {
+            let kind = Kind::Format(None, params.options);
+            about(&params.text_document.uri, kind, Value::Null)
+        }),
+        RangeFormatting::METHOD => parsed::<RangeFormatting>(params).map(|params| {
+            let kind = Kind::Format(Some(params.range), params.options);
+            about(&params.text_document.uri, kind, Value::Null)
+        }),
+        SelectionRangeRequest::METHOD => parsed::<SelectionRangeRequest>(params).map(|params| {
+            let kind = Kind::Selection(params.positions);
+            about(&params.text_document.uri, kind, Value::Null)
+        }),
+        SemanticTokensFullRequest::METHOD => parsed::<SemanticTokensFullRequest>(params)
+            .map(|params| about(&params.text_document.uri, Kind::Tokens(None), Value::Null)),
+        SemanticTokensRangeRequest::METHOD => {
+            parsed::<SemanticTokensRangeRequest>(params).map(|params| {
+                let kind = Kind::Tokens(Some(params.range));
+                about(&params.text_document.uri, kind, Value::Null)
+            })
+        }
+        WorkspaceSymbolRequest::METHOD => parsed::<WorkspaceSymbolRequest>(params).map(|params| {
+            Asked::Query(Query {
+                kind: Kind::Search(params.query),
+                path: PathBuf::new(),
+            })
+        }),
         _ => return None,
     })
 }
@@ -279,7 +334,7 @@ impl Query {
     /// 多くのファイルを読むので、時間がかかりうるか。
     pub fn is_slow(&self) -> bool {
         match self.kind {
-            Kind::References(..) | Kind::Rename(..) => true,
+            Kind::References(..) | Kind::Rename(..) | Kind::Search(_) => true,
             Kind::Diagnostics
             | Kind::Definition(_)
             | Kind::Completion { .. }
@@ -289,14 +344,24 @@ impl Query {
             | Kind::Implementation(_)
             | Kind::Hover(_)
             | Kind::Highlight(_)
-            | Kind::PrepareRename(_) => false,
+            | Kind::PrepareRename(_)
+            | Kind::Folding
+            | Kind::Format(..)
+            | Kind::Outline
+            | Kind::Selection(_)
+            | Kind::Tokens(_) => false,
         }
     }
 
     /// 文書の内容が変わっても、いまの内容で答え直せるか。位置を尋ねるものは、前の内容の位置なので、できない。
     pub fn survives_edits(&self) -> bool {
         match self.kind {
-            Kind::Diagnostics | Kind::ResolveCompletion(_) => true,
+            Kind::Diagnostics
+            | Kind::ResolveCompletion(_)
+            | Kind::Folding
+            | Kind::Outline
+            | Kind::Search(_)
+            | Kind::Tokens(None) => true,
             Kind::Definition(_)
             | Kind::Completion { .. }
             | Kind::Signature(_)
@@ -306,7 +371,10 @@ impl Query {
             | Kind::Highlight(_)
             | Kind::References(..)
             | Kind::PrepareRename(_)
-            | Kind::Rename(..) => false,
+            | Kind::Rename(..)
+            | Kind::Format(..)
+            | Kind::Selection(_)
+            | Kind::Tokens(Some(_)) => false,
         }
     }
 
@@ -341,6 +409,16 @@ impl Query {
             }
             Kind::PrepareRename(position) => references::prepare(&pointed(*position))?.into(),
             Kind::Rename(position, new) => references::rename(&pointed(*position), new, cancelled)?,
+            Kind::Folding => folding::answer(snapshot, &self.path, client).into(),
+            Kind::Format(range, options) => {
+                formatting::edits(snapshot, &self.path, *range, options, client).into()
+            }
+            Kind::Outline => symbols::document(snapshot, &self.path, client).into(),
+            Kind::Search(query) => symbols::search(snapshot, query, client, cancelled).into(),
+            Kind::Selection(positions) => {
+                selection::answer(snapshot, &self.path, positions, client).into()
+            }
+            Kind::Tokens(range) => tokens::answer(snapshot, &self.path, *range, client).into(),
         })
     }
 }
