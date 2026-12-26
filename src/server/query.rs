@@ -76,6 +76,10 @@ impl Sources for Snapshot {
             None => project::read_tree(path).map(Arc::new),
         }
     }
+
+    fn is_open(&self, path: &Path) -> bool {
+        self.documents.contains_key(path)
+    }
 }
 
 impl Snapshot {

@@ -12,4 +12,9 @@ pub trait Sources: Sync {
 
     /// 扱わない種類のファイルなら `None`。
     fn tree(&self, path: &Path) -> Option<Arc<Tree>>;
+
+    /// 利用者がいま開いている文書か。
+    fn is_open(&self, _path: &Path) -> bool {
+        false
+    }
 }
