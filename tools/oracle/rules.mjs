@@ -239,6 +239,9 @@ const isIntended = (group, isExtra, theirs, ours, isQuery, text) => {
   if (!isQuery && !isExtra && has('duplicate-type', 'duplicate-directive', 'duplicate-schema')) {
     return '重複した定義は、別のものとみなす。どれとも合わないときだけ誤りとする';
   }
+  if (group === 'duplicate-interface' && isExtra && has('invalid-interface')) {
+    return '公式の実装は、interface でないものを実装していれば、その重複を調べない';
+  }
   if (!isQuery && /\b(type|interface|union|enum|input) (Int|Float|String|Boolean|ID)\b/.test(text)) {
     return '公式の実装は、初めからあるスカラーと同じ名前の型を、組み立てるときに捨てる';
   }
