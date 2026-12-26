@@ -21,7 +21,7 @@ pub use schema::{
 pub use summary::{
     DirectiveSummary, FieldSummary, FileSummary, FragmentSummary, InputSummary, Name,
     OperationSummary, Reference, SchemaSummary, TypeRef, TypeSummary, ValueSummary, Wrapper,
-    summarize,
+    summarize, unwrapped,
 };
 
 use crate::config::Config;
@@ -35,6 +35,14 @@ pub const BUILTIN: &str = "\0builtin.graphql";
 pub fn is_introspection(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension == "json")
+}
+
+/// 1 つのファイルから見た、プロジェクトの 1 つ。
+#[derive(Clone, Copy, Debug)]
+pub struct View<'a> {
+    pub schema: &'a Arc<Schema>,
+    /// ファイルに書かれた型が、`schema` に入っているか。
+    pub declares: bool,
 }
 
 /// 索引。写しは安い。
@@ -232,6 +240,21 @@ impl Index {
     #[must_use]
     pub fn schema(&self, path: &Path) -> &Arc<Schema> {
         &self.projects[self.membership(path).home].schema
+    }
+
+    /// `path` を使うすべてのプロジェクトのスキーマ。初めのものは [`Self::schema`]。
+    #[must_use]
+    pub fn schemas(&self, path: &Path) -> Vec<View<'_>> {
+        let own = self.membership(path);
+        let others = 0..self.projects.len();
+        let others =
+            others.filter(|project| *project != own.home && self.is_in(*project, path, &own));
+        let projects = [own.home].into_iter().chain(others);
+        let views = projects.map(|project| View {
+            schema: &self.projects[project].schema,
+            declares: own.schemas.contains(&project) || self.is_substitute(project, path),
+        });
+        views.collect()
     }
 
     /// `path` の、プロジェクトの中の役目。[`Role::Schema`] でなければ、`path` に書かれた型は

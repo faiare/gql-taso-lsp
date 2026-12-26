@@ -17,15 +17,23 @@ use crate::syntax::ast::{OperationKind, TypeKind};
 use crate::syntax::{Language, Tree};
 
 /// GraphQL に初めからある型とディレクティブの宣言。[`BUILTIN`] の中身。
-pub const BUILTIN_SOURCE: &str = include_str!("builtin.graphql");
+///
+/// [`META_SOURCE`] を続けて置く。別の中身にすると、[`BUILTIN`] から説明を読むときに位置がずれる。
+pub const BUILTIN_SOURCE: &str = concat!(
+    include_str!("builtin.graphql"),
+    include_str!("meta.graphql")
+);
 
-/// [`BUILTIN_SOURCE`] に続けて置く、どの型にも書かれないフィールド。
+/// どの型にも書かれないフィールド。
 pub const META_SOURCE: &str = include_str!("meta.graphql");
 
 static BUILTINS: LazyLock<Builtins> = LazyLock::new(|| {
-    let read = |source: &str| summarize(&Tree::parse(source, Language::GraphQl));
-    let file = read(BUILTIN_SOURCE);
-    let meta = read(META_SOURCE);
+    let file = summarize(&Tree::parse(BUILTIN_SOURCE, Language::GraphQl));
+    let meta = BUILTIN_SOURCE.len() - META_SOURCE.len();
+    let (types, meta): (Vec<_>, Vec<_>) = file
+        .types
+        .iter()
+        .partition(|item| (item.range.start as usize) < meta);
     let path: Arc<Path> = Path::new(BUILTIN).into();
     let declared = |item: &Arc<TypeSummary>| {
         let entry = TypeEntry(vec![Declared {
@@ -35,7 +43,7 @@ static BUILTINS: LazyLock<Builtins> = LazyLock::new(|| {
         (item.name.clone(), entry)
     };
     Builtins {
-        types: file.types.iter().map(declared).collect(),
+        types: types.into_iter().map(declared).collect(),
         directives: file
             .directives
             .iter()
@@ -47,7 +55,7 @@ static BUILTINS: LazyLock<Builtins> = LazyLock::new(|| {
                 (item.name.clone(), vec![declared])
             })
             .collect(),
-        meta: meta.types.iter().map(declared).collect(),
+        meta: meta.into_iter().map(declared).collect(),
     }
 });
 
@@ -56,6 +64,18 @@ struct Builtins {
     directives: HashMap<Name, Vec<Declared<DirectiveSummary>>>,
     /// `Any` と `Query` の、書かれないフィールド。
     meta: HashMap<Name, TypeEntry>,
+}
+
+/// GraphQL に初めからある型の名前か。プロジェクトに同じ名前の宣言があっても変わらない。
+#[must_use]
+pub fn is_builtin_type(name: &str) -> bool {
+    BUILTINS.types.contains_key(name)
+}
+
+/// GraphQL に初めからあるディレクティブの名前か。
+#[must_use]
+pub fn is_builtin_directive(name: &str) -> bool {
+    BUILTINS.directives.contains_key(name)
 }
 
 /// 宣言と、その書かれたファイル。
@@ -157,18 +177,6 @@ impl TypeEntry {
         let mut names = self.0.iter().flat_map(|part| &part.item.directives);
         names.any(|directive| **directive == *name)
     }
-}
-
-/// 初めからある型の名前か。
-#[must_use]
-pub fn is_builtin_type(name: &str) -> bool {
-    BUILTINS.types.contains_key(name)
-}
-
-/// 初めからあるディレクティブの名前か。
-#[must_use]
-pub fn is_builtin_directive(name: &str) -> bool {
-    BUILTINS.directives.contains_key(name)
 }
 
 /// 重ねた宣言。

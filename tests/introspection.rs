@@ -3,11 +3,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gql_taso_lsp::declarations::declarations;
+use gql_taso_lsp::declarations::{Origin, declarations};
 use gql_taso_lsp::describe::Describer;
 use gql_taso_lsp::index::{FileSummary, Name, TypeSummary, is_builtin_directive};
 use gql_taso_lsp::introspection::summarize;
-use gql_taso_lsp::resolve::Symbol;
 use gql_taso_lsp::sources::Sources as _;
 use gql_taso_lsp::text::TextRange;
 
@@ -114,7 +113,15 @@ fn the_sdl_is_shown_when_both_are_there() {
     let post = schema.ty("Post").unwrap();
     assert!(post.has_one_kind() && *post.main().path == *sdl);
     assert_eq!(schema.implementers("Node").len(), 1);
-    let found = declarations(Symbol::Type("Post"), &sdl, &parse(&source), schema);
+    let tree = parse(&source);
+    let origin = Origin {
+        index: &index,
+        sources: &Disk,
+        path: &sdl,
+        tree: &tree,
+    };
+    let occurrence = origin.at(post.main().item.name_range.start).unwrap();
+    let found = declarations(occurrence, &origin);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].path, sdl);
     // JSON は、GraphQL としては読まない。

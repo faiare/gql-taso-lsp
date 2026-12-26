@@ -145,25 +145,17 @@ impl Client {
         let Some(text) = uri.and_then(|uri| self.documents.get(uri)) else {
             return;
         };
-        let Some(line) = params["position"]["line"].as_u64() else {
-            return;
-        };
-        let lines: Vec<&str> = text.split('\n').collect();
-        let last = lines.len() - 1;
-        let is_after = line > last as u64;
-        let line = usize::try_from(line).unwrap_or(last).min(last);
-        let line_text = lines[line].trim_end_matches('\r');
         // サーバーは、受け付ける相手には UTF-8 を選ぶ。
         let encodings = &self.capabilities["general"]["positionEncodings"];
         let accepted = encodings.as_array().into_iter().flatten();
-        let length = if accepted.into_iter().any(|encoding| encoding == "utf-8") {
-            line_text.len()
-        } else {
-            line_text.encode_utf16().count()
-        } as u64;
-        let column = params["position"]["character"].as_u64();
-        let column = column.filter(|_| !is_after).unwrap_or(length);
-        params["position"] = json!({"line": line, "character": column.min(length)});
+        let is_utf8 = accepted.into_iter().any(|encoding| encoding == "utf-8");
+        if let Some(position) = params.get_mut("position") {
+            clamp_position(position, text, is_utf8);
+        }
+        let positions = params.get_mut("positions").and_then(Value::as_array_mut);
+        for position in positions.into_iter().flatten() {
+            clamp_position(position, text, is_utf8);
+        }
     }
 
     pub fn receive(&mut self) -> Value {
@@ -353,6 +345,25 @@ impl Client {
         errors.read_to_string(&mut written).unwrap();
         written
     }
+}
+
+fn clamp_position(position: &mut Value, text: &str, is_utf8: bool) {
+    let Some(line) = position["line"].as_u64() else {
+        return;
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let last = lines.len() - 1;
+    let is_after = line > last as u64;
+    let line = usize::try_from(line).unwrap_or(last).min(last);
+    let line_text = lines[line].trim_end_matches('\r');
+    let length = if is_utf8 {
+        line_text.len()
+    } else {
+        line_text.encode_utf16().count()
+    } as u64;
+    let column = position["character"].as_u64();
+    let column = column.filter(|_| !is_after).unwrap_or(length);
+    *position = json!({"line": line, "character": column.min(length)});
 }
 
 impl Drop for Client {

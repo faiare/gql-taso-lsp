@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gql_taso_lsp::declarations::{Origin, Place};
 use gql_taso_lsp::folders::Folders;
 use gql_taso_lsp::index::{BUILTIN, BUILTIN_SOURCE, Index, Schema, summarize};
 use gql_taso_lsp::project::{load, read, read_tree};
@@ -104,6 +105,72 @@ impl Sources for Files {
 
     fn tree(&self, path: &Path) -> Option<Arc<Tree>> {
         self.0.get(path).cloned()
+    }
+}
+
+/// メモリの中のプロジェクト。どれか 1 つのファイルに、カーソルが 1 つある。
+pub struct Project {
+    pub index: Index,
+    pub files: Files,
+    /// `«…»` の範囲。ファイルの順。
+    pub places: Vec<Place>,
+    path: PathBuf,
+    tree: Arc<Tree>,
+    pub offset: u32,
+}
+
+impl Project {
+    pub fn new(files: &[(&str, &str)]) -> Self {
+        let files = files.iter().map(|(name, source)| (*name, marked(source)));
+        let mut files: Vec<_> = files.collect();
+        files.sort_by_key(|(name, _)| *name);
+        let texts = files.iter().map(|(name, marked)| (*name, &*marked.text));
+        let texts: Vec<(&str, &str)> = texts.collect();
+        let mut cursors = files
+            .iter()
+            .filter(|(_, marked)| !marked.cursors.is_empty());
+        let (name, asked) = cursors.next().expect("$0 がない");
+        assert!(
+            cursors.next().is_none() && asked.cursors.len() == 1,
+            "$0 は 1 つ書く"
+        );
+        let read = Files::new(&texts);
+        let places = files.iter().flat_map(|(name, marked)| {
+            let path: Arc<Path> = path(name).into();
+            let ranges = marked.ranges.iter();
+            ranges.map(move |range| Place {
+                path: path.clone(),
+                range: *range,
+            })
+        });
+        Self {
+            index: index(&texts),
+            places: places.collect(),
+            path: path(name),
+            tree: read.tree(&path(name)).unwrap(),
+            offset: asked.cursors[0],
+            files: read,
+        }
+    }
+
+    pub fn origin(&self) -> Origin<'_> {
+        Origin {
+            index: &self.index,
+            sources: &self.files,
+            path: &self.path,
+            tree: &self.tree,
+        }
+    }
+
+    /// 場所を、`ファイル:行:書かれたもの` の形にしたもの。
+    pub fn shown(&self, places: &[Place]) -> Vec<String> {
+        let places = places.iter().map(|place| {
+            let source = self.files.text(&place.path).unwrap();
+            let line = source[..place.range.start as usize].matches('\n').count();
+            let name = place.path.file_name().unwrap().to_str().unwrap();
+            format!("{name}:{line}:{}", place.range.of(&source))
+        });
+        places.collect()
     }
 }
 

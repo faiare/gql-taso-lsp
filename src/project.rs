@@ -194,28 +194,40 @@ pub fn read_tree(path: &Path) -> Option<Tree> {
     catch_unwind(AssertUnwindSafe(|| Tree::parse(source, language))).ok()
 }
 
+/// 索引に入れる要約。入れるもののないファイルなら `None`。
+///
+/// 開いている文書も、ディスクのファイルも、これで決める。
+#[must_use]
+pub fn indexed(tree: &Tree) -> Option<FileSummary> {
+    Some(summarize(tree))
+}
+
 /// ファイルを並列に読んで、宣言を集める。
 ///
 /// 読めないファイルと、大きすぎるファイルは、中身の分からない（`is_broken`）ものとして入れる。もうないものは除く。
 /// `done` は、1 つ終わるごとに呼ぶ。
 pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
     let read = files.into_par_iter().map(|path| {
+        // 読めなければ、外側が `None`。
         let summary = if is_introspection(&path) {
-            read(&path).and_then(|source| {
+            let summary = read(&path).and_then(|source| {
                 let summary = AssertUnwindSafe(|| introspection::summarize(&source));
                 catch_unwind(summary).ok().flatten()
-            })
+            });
+            summary.map(Some)
         } else {
-            read_tree(&path).map(|tree| summarize(&tree))
+            read_tree(&path).map(|tree| indexed(&tree))
         };
         done();
-        let summary = summary.or_else(|| {
-            path.exists().then(|| FileSummary {
+        let summary = match summary {
+            Some(summary) => summary?,
+            None if path.exists() => FileSummary {
                 is_broken: true,
                 ..FileSummary::default()
-            })
-        });
-        Some((path, summary?))
+            },
+            None => return None,
+        };
+        Some((path, summary))
     });
     read.flatten().collect()
 }
