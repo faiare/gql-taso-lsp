@@ -20,7 +20,7 @@ use crate::index::{BUILTIN, BUILTIN_SOURCE, Index};
 use crate::locale::Locale;
 use crate::project;
 use crate::sources::Sources;
-use crate::syntax::Tree;
+use crate::syntax::{Language, Tree};
 
 /// 開いているファイル。
 #[derive(Clone)]
@@ -63,6 +63,26 @@ impl Snapshot {
     pub fn path(&self, uri: &Uri) -> Option<PathBuf> {
         let path = uri::name(uri, |name| self.documents.contains_key(name))?;
         project::is_source(&path).then_some(path)
+    }
+
+    /// 開いている文書 `path` に、GraphQL があるか。開いていなければ、読むまで分からないので真。
+    fn has_graphql(&self, path: &Path) -> bool {
+        let document = self.documents.get(path);
+        document.is_none_or(|document| document.tree.has_graphql())
+    }
+
+    /// 開いている文書の、GraphQL の外の位置か。
+    fn is_outside(&self, params: &TextDocumentPositionParams, encoding: Encoding) -> bool {
+        let path = self.path(&params.text_document.uri);
+        // `.graphql` は、全体が GraphQL。
+        let path = path.filter(|path| Language::of(path) != Some(Language::GraphQl));
+        let Some(document) = path.and_then(|path| self.documents.get(&path)) else {
+            return false;
+        };
+        let tree = &document.tree;
+        let offset = encoding.offset(&tree.source, params.position);
+        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        tree.section_at(offset).is_none()
     }
 
     /// 文書の、相手に伝える URI。開いていれば、相手の書いたままのもの。
@@ -135,13 +155,18 @@ pub fn read(
     method: &str,
     params: Value,
     snapshot: &Snapshot,
+    encoding: Encoding,
 ) -> Option<Result<Asked, ResponseError>> {
-    // 文書 `uri` について尋ねる。扱わない文書なら `unknown` と答える。
+    // 文書 `uri` について尋ねる。扱わない文書と、GraphQL のない TypeScript などなら `unknown` と答える。
+    // ほかの言語サーバーと一緒に使われるので、索引ができるまで待たせない。
     let about = |uri: &Uri, kind: Kind, unknown: Value| match snapshot.path(uri) {
-        Some(path) => Asked::Query(Query { kind, path }),
-        None => Asked::Known(unknown),
+        Some(path) if snapshot.has_graphql(&path) => Asked::Query(Query { kind, path }),
+        _ => Asked::Known(unknown),
     };
     let at = |params: TextDocumentPositionParams, kind: fn(Position) -> Kind| {
+        if snapshot.is_outside(&params, encoding) {
+            return Asked::Known(Value::Null);
+        }
         about(
             &params.text_document.uri,
             kind(params.position),

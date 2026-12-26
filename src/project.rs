@@ -1,6 +1,8 @@
 //! 作業フォルダーのファイルを集めて、索引を作る。
 //!
 //! `.gitignore` には従わない。Lighthouse などの書き出すスキーマは、入れるよう勧められている。
+//!
+//! TypeScript などは、GraphQL を埋め込んだものだけを索引に入れる。
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -23,12 +25,55 @@ const MAX_SIZE: u64 = 16 * 1024 * 1024;
 /// 中を見ないディレクトリ。依存パッケージと、作り直せるもの。ほかに、`.` で始まるものも見ない。
 const SKIPPED: [&str; 3] = ["node_modules", "vendor", "target"];
 
+/// ビルドの結果を置くディレクトリ。中の `.js` は、束ねたものか、元のファイルの写し。
+///
+/// 元と同じ操作が重なるうえ、大きいので見ない。スキーマはここにだけ書き出すこともあるので、`.graphql` は見る。
+const OUTPUTS: [&str; 4] = ["build", "coverage", "dist", "out"];
+
 fn is_skipped(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     name.starts_with('.') || SKIPPED.contains(&&*name)
 }
 
-/// 索引に入れるファイルか。
+fn is_output(name: &OsStr) -> bool {
+    OUTPUTS.iter().any(|output| name == *output)
+}
+
+/// [`is_source`] のうち、作業フォルダーから集めるもの。`is_in_output` は、[`OUTPUTS`] の中か。
+fn is_collected(path: &Path, is_in_output: bool) -> bool {
+    match Language::of(path) {
+        Some(Language::GraphQl) => true,
+        Some(Language::Embedded(_)) => {
+            // `a.min.js` は、縮めた写し。
+            let stem = path.file_stem().map(Path::new);
+            let is_minified = stem.and_then(Path::extension) == Some(OsStr::new("min"));
+            !is_in_output && !is_minified
+        }
+        None => false,
+    }
+}
+
+/// `path` の変更が、索引に関わらないか。
+///
+/// ビルドや依存の更新は、一度に多くのファイルを変える。
+#[must_use]
+pub fn is_ignored(folders: &Folders, path: &Path) -> bool {
+    let Some((_, inner)) = folders.split(path) else {
+        return false;
+    };
+    let is_script = matches!(Language::of(path), Some(Language::Embedded(_)));
+    let is_hidden = inner.iter().any(is_skipped) || is_script && !is_collected_at(path, inner);
+    // 作業フォルダーそのものが、見ないディレクトリの中にあることもある。
+    is_hidden && !folders.iter().any(|folder| folder.starts_with(path))
+}
+
+/// `inner` は、作業フォルダーからのパス。
+fn is_collected_at(path: &Path, inner: &Path) -> bool {
+    let mut above = inner.parent().into_iter().flatten();
+    is_collected(path, above.any(is_output))
+}
+
+/// 扱うファイルか。開けば、どこにあっても答える。
 #[must_use]
 pub fn is_source(path: &Path) -> bool {
     Language::of(path).is_some()
@@ -60,9 +105,11 @@ pub fn source_files_under(folders: &Folders, path: &Path) -> Vec<PathBuf> {
         match fs::symlink_metadata(path) {
             _ if !is_visible => {}
             Ok(found) if found.is_dir() && !inner.file_name().is_some_and(is_skipped) => {
-                files.extend(files_below(path));
+                files.extend(files_in(path, inner.iter().any(is_output)));
             }
-            Ok(found) if found.is_file() && is_source(path) => files.push(path.to_owned()),
+            Ok(found) if found.is_file() && is_collected_at(path, inner) => {
+                files.push(path.to_owned());
+            }
             _ => {}
         }
     }
@@ -71,14 +118,24 @@ pub fn source_files_under(folders: &Folders, path: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// `directory` の下のファイル。シンボリックリンクはたどらない。読めないディレクトリは飛ばす。
+/// 作業フォルダー `directory` の下のファイル。
 fn files_below(directory: &Path) -> Vec<PathBuf> {
+    files_in(directory, false)
+}
+
+/// `directory` の下のファイル。シンボリックリンクはたどらない。読めないディレクトリは飛ばす。
+fn files_in(directory: &Path, is_in_output: bool) -> Vec<PathBuf> {
     let found = Mutex::new(Vec::new());
-    rayon::scope(|scope| collect(directory, scope, &found));
+    rayon::scope(|scope| collect(directory, is_in_output, scope, &found));
     found.into_inner().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn collect<'scope>(directory: &Path, scope: &Scope<'scope>, found: &'scope Mutex<Vec<PathBuf>>) {
+fn collect<'scope>(
+    directory: &Path,
+    is_in_output: bool,
+    scope: &Scope<'scope>,
+    found: &'scope Mutex<Vec<PathBuf>>,
+) {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => {
@@ -93,10 +150,12 @@ fn collect<'scope>(directory: &Path, scope: &Scope<'scope>, found: &'scope Mutex
         };
         let path = entry.path();
         if kind.is_dir() {
-            if !is_skipped(&entry.file_name()) {
-                scope.spawn(move |scope| collect(&path, scope, found));
+            let name = entry.file_name();
+            if !is_skipped(&name) {
+                let is_in_output = is_in_output || is_output(&name);
+                scope.spawn(move |scope| collect(&path, is_in_output, scope, found));
             }
-        } else if kind.is_file() && is_source(&path) {
+        } else if kind.is_file() && is_collected(&path, is_in_output) {
             files.push(path);
         }
     }
@@ -136,12 +195,19 @@ pub fn read_tree(path: &Path) -> Option<Tree> {
     catch_unwind(AssertUnwindSafe(|| Tree::parse(source, language))).ok()
 }
 
-/// ファイルを並列に読んで、宣言を集める。読めないファイルと、大きすぎるファイルは飛ばす。
+/// 索引に入れる要約。GraphQL のない TypeScript などなら `None`。
+#[must_use]
+pub fn indexed(tree: &Tree) -> Option<FileSummary> {
+    tree.has_graphql().then(|| summarize(tree))
+}
+
+/// ファイルを並列に読んで、宣言を集める。読めないファイルと、大きすぎるファイルと、GraphQL のない
+/// ファイルは飛ばす。
 ///
 /// `done` は、1 つ終わるごとに呼ぶ。
 pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
     let read = files.into_par_iter().map(|path| {
-        let summary = read_tree(&path).map(|tree| summarize(&tree));
+        let summary = read_tree(&path).and_then(|tree| indexed(&tree));
         done();
         Some((path, summary?))
     });

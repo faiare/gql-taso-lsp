@@ -42,9 +42,9 @@ use lsp_types::{
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Value, json};
 
-use crate::index::{FileSummary, Index, summarize};
+use crate::index::{FileSummary, Index};
 use crate::locale::{Locale, localized};
-use crate::project::{reload, source_files_in, summarize_files};
+use crate::project::{indexed, is_ignored, reload, source_files_in, summarize_files};
 use crate::syntax::{Language, Tree};
 use query::{Answer, Asked, Client, Document, Query, Snapshot, error};
 
@@ -367,14 +367,15 @@ impl Server {
                 self.shut_down = true;
                 Ok(Asked::Known(Value::Null))
             }
-            _ => query::read(method, request.params, &self.snapshot).unwrap_or_else(|| {
-                let message = localized!(
-                    self.client.locale,
-                    "Unsupported request: {method}",
-                    "扱わない要求: {method}"
-                );
-                Err(error(ErrorCode::MethodNotFound, &message))
-            }),
+            _ => query::read(method, request.params, &self.snapshot, self.client.encoding)
+                .unwrap_or_else(|| {
+                    let message = localized!(
+                        self.client.locale,
+                        "Unsupported request: {method}",
+                        "扱わない要求: {method}"
+                    );
+                    Err(error(ErrorCode::MethodNotFound, &message))
+                }),
         };
         match asked {
             Ok(Asked::Query(query)) => self.start(id, query),
@@ -532,11 +533,11 @@ impl Server {
             }
             DidChangeWatchedFiles::METHOD => {
                 let changes = params::<DidChangeWatchedFiles>(sent)?.changes;
-                self.reload(
-                    changes
-                        .iter()
-                        .filter_map(|change| uri::to_path(&change.uri)),
-                );
+                let paths = changes
+                    .iter()
+                    .filter_map(|change| uri::to_path(&change.uri));
+                let folders = self.snapshot.folders.clone();
+                self.reload(paths.filter(|path| !is_ignored(&folders, path)));
             }
             DidChangeWorkspaceFolders::METHOD => {
                 let event = params::<DidChangeWorkspaceFolders>(sent)?.event;
@@ -561,6 +562,7 @@ impl Server {
             return;
         };
         let before = self.snapshot.documents.get(&path);
+        let had_graphql = before.is_none_or(|document| document.tree.has_graphql());
         let before = before.map(|document| &*document.tree.source);
         let Some(text) = edit(before) else {
             return;
@@ -572,13 +574,21 @@ impl Server {
         let Some(tree) = parse(&path, text) else {
             return;
         };
-        Arc::make_mut(&mut self.snapshot.index).set(&path, summarize(&tree));
+        let summary = indexed(&tree);
+        let has_graphql = had_graphql || summary.is_some();
+        // 答えを作っている間は、書き換えるときに索引が複製される。GraphQL のないファイルでは触れない。
+        if summary.is_some() || self.snapshot.index.file(&path).is_some() {
+            Arc::make_mut(&mut self.snapshot.index).apply([(path.clone(), summary)]);
+        }
         let document = Document {
             uri: uri.clone(),
             tree: Arc::new(tree),
         };
         Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);
-        self.content_changed(&path);
+        // TypeScript だけの編集で、ほかの答えを作り直さない。
+        if has_graphql {
+            self.content_changed(&path);
+        }
     }
 
     /// 開いているファイルの内容が変わった。前の内容の位置を尋ねた要求には、もう答えられない。
@@ -621,9 +631,7 @@ impl Server {
     fn indexed(&mut self, mut index: Index) {
         index.set_folders(self.snapshot.folders.clone());
         let documents = self.snapshot.documents.iter();
-        index.apply(
-            documents.map(|(path, document)| (path.clone(), Some(summarize(&document.tree)))),
-        );
+        index.apply(documents.map(|(path, document)| (path.clone(), indexed(&document.tree))));
         self.snapshot.index = Arc::new(index);
         if self.reporting == Reporting::Begun {
             self.end_report();
@@ -664,6 +672,7 @@ impl Server {
         let options = DidChangeWatchedFilesRegistrationOptions {
             watchers: vec![
                 watcher("**/*.{graphql,graphqls,gql}", None),
+                watcher("**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,vue,svelte}", None),
                 // ディレクトリごと消えると、中のファイルは知らされないことがある。
                 watcher("**", Some(WatchKind::Delete)),
             ],
