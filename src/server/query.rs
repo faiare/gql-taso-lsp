@@ -253,8 +253,11 @@ pub fn read(
                 position: params.text_document_position.position,
                 after_space: typed.as_deref() == Some(" "),
             };
-            let uri = &params.text_document_position.text_document.uri;
-            about(uri, kind, Value::Null)
+            let TextDocumentPositionParams {
+                text_document,
+                position,
+            } = &params.text_document_position;
+            placed(&text_document.uri, *position, kind)
         }),
         // 相手の候補をそのまま返すので、読めるかだけを確かめる。
         ResolveCompletionItem::METHOD => {
@@ -278,7 +281,7 @@ pub fn read(
         References::METHOD => parsed::<References>(params).map(|params| {
             let place = params.text_document_position;
             let kind = Kind::References(place.position, params.context.include_declaration);
-            about(&place.text_document.uri, kind, Value::Null)
+            placed(&place.text_document.uri, place.position, kind)
         }),
         PrepareRenameRequest::METHOD => {
             parsed::<PrepareRenameRequest>(params).map(|params| at(params, Kind::PrepareRename))
@@ -286,7 +289,7 @@ pub fn read(
         Rename::METHOD => parsed::<Rename>(params).map(|params| {
             let place = params.text_document_position;
             let kind = Kind::Rename(place.position, params.new_name);
-            about(&place.text_document.uri, kind, Value::Null)
+            placed(&place.text_document.uri, place.position, kind)
         }),
         DocumentDiagnosticRequest::METHOD => {
             parsed::<DocumentDiagnosticRequest>(params).map(|params| {

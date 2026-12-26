@@ -1,6 +1,6 @@
 //! TypeScript などに埋め込んだ GraphQL。
 
-use gql_taso_lsp::declarations::declarations;
+use gql_taso_lsp::declarations::{Origin, declarations};
 use gql_taso_lsp::embedded::{Host, sections};
 use gql_taso_lsp::folders::Folders;
 use gql_taso_lsp::index::{Index, summarize};
@@ -474,13 +474,19 @@ fn definitions_are_found_from_components() {
         let tree = gql_taso_lsp::project::read_tree(path).unwrap();
         assert_eq!(errors(&tree), [], "{}", path.display());
         let schema = index.schema(path);
+        let origin = Origin {
+            index: &index,
+            sources: &support::Disk,
+            path,
+            tree: &tree,
+        };
         resolve::walk(&tree, schema, |occurrence| {
             let written = matches!(
                 occurrence.symbol,
                 Symbol::Type("Int" | "ID" | "String" | "Boolean") | Symbol::Directive("include")
             );
             if !written && !occurrence.symbol.name().starts_with("__") {
-                let places = declarations(occurrence.symbol, path, &tree, schema);
+                let places = declarations(occurrence, &origin);
                 let is_known =
                     !places.is_empty() || occurrence.symbol == Symbol::Directive("include");
                 assert!(is_known, "{}: {:?}", path.display(), occurrence.symbol);

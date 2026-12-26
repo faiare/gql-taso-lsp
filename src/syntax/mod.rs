@@ -109,6 +109,12 @@ impl Tree {
         !self.sections.is_empty()
     }
 
+    /// TypeScript などに埋め込んだものか。GraphQL のないファイルも含む。
+    #[must_use]
+    pub fn is_embedded(&self) -> bool {
+        self.sections != [Section::whole(&self.source)]
+    }
+
     /// カーソル `offset` のある文書。`${…}` の中では、そこに埋め込まれたもの。GraphQL の外なら `None`。
     #[must_use]
     pub fn section_at(&self, offset: u32) -> Option<&Section> {
@@ -122,9 +128,23 @@ impl Tree {
     /// 空でなければ、知らないフラグメントが、そこで足されているかもしれない。
     #[must_use]
     pub fn has_holes(&self, range: TextRange) -> bool {
-        let sections = self.sections.iter();
-        let mut holes = sections.flat_map(|section| &section.holes);
-        holes.any(|hole| range.contains_range(*hole))
+        self.holes().any(|hole| range.contains_range(*hole))
+    }
+
+    /// `range` が、`${…}` の中か。
+    #[must_use]
+    pub fn has_holes_around(&self, range: TextRange) -> bool {
+        self.holes().any(|hole| hole.contains_range(range))
+    }
+
+    /// `range` が `${…}` で終わるか。閉じる括弧に見えても、JavaScript のもの。
+    #[must_use]
+    pub fn ends_with_hole(&self, range: TextRange) -> bool {
+        self.holes().any(|hole| hole.end == range.end)
+    }
+
+    fn holes(&self) -> impl Iterator<Item = &TextRange> {
+        self.sections.iter().flat_map(|section| &section.holes)
     }
 
     /// 文字列の表す値。テンプレートの中なら、JavaScript のエスケープも読む。

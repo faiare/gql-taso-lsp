@@ -45,6 +45,13 @@ impl Section {
         }
     }
 
+    /// `range` が、この文書のものか。`${…}` の中のものは、別の文書のもの。
+    #[must_use]
+    pub fn owns(&self, range: TextRange) -> bool {
+        let mut holes = self.holes.iter();
+        self.range.contains_range(range) && !holes.any(|hole| hole.contains_range(range))
+    }
+
     /// カーソル `offset` が、`${…}` の外の GraphQL にあるか。端も含む。
     #[must_use]
     pub fn touches(&self, offset: u32) -> bool {

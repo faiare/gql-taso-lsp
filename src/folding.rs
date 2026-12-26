@@ -50,7 +50,7 @@ impl Fold {
 pub fn folds(tree: &Tree) -> Vec<Fold> {
     let mut found = Vec::new();
     for definition in &tree.document.definitions {
-        collect(&tree.source, Node::Definition(definition), &mut found);
+        collect(tree, Node::Definition(definition), &mut found);
     }
     comments(tree, &mut found);
     found.retain(|fold| fold.range.of(&tree.source).contains('\n'));
@@ -59,7 +59,8 @@ pub fn folds(tree: &Tree) -> Vec<Fold> {
     found
 }
 
-fn collect(source: &str, node: Node, found: &mut Vec<Fold>) {
+fn collect(tree: &Tree, node: Node, found: &mut Vec<Fold>) {
+    let source = &*tree.source;
     let string = match node {
         Node::Description(string) => Some((string.range, FoldKind::Description)),
         Node::Value(Value::String(string)) => Some((string.range, FoldKind::String)),
@@ -76,12 +77,13 @@ fn collect(source: &str, node: Node, found: &mut Vec<Fold>) {
         let kind = if text.starts_with('=') {
             Some(FoldKind::Members)
         } else {
-            text.ends_with([')', '}', ']']).then_some(FoldKind::Group)
+            let is_closed = text.ends_with([')', '}', ']']) && !tree.ends_with_hole(range);
+            is_closed.then_some(FoldKind::Group)
         };
         found.extend(kind.map(|kind| Fold { range, kind }));
     }
     for child in node.children() {
-        collect(source, child, found);
+        collect(tree, child, found);
     }
 }
 

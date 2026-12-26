@@ -1,5 +1,6 @@
 //! 整形。
 
+use gql_taso_lsp::embedded::Section;
 use gql_taso_lsp::formatting::{Edit, Options, apply, format};
 use gql_taso_lsp::syntax::lexer::{Kind, lex};
 use gql_taso_lsp::text::TextRange;
@@ -335,7 +336,7 @@ fn any_range_is_safe() {
 }
 
 fn words(source: &str) -> Vec<&str> {
-    let tokens = lex(source, TextRange::at(0, source.len())).tokens;
+    let tokens = lex(source, &Section::whole(source)).tokens;
     let tokens = tokens.iter().filter(|token| token.kind != Kind::Eof);
     tokens.map(|token| token.range.of(source)).collect()
 }
