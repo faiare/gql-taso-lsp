@@ -51,12 +51,20 @@ pub(super) struct Membership {
     pub home: usize,
     /// このファイルをスキーマに含むプロジェクト。番号の順。
     pub schemas: Box<[usize]>,
+    /// このファイルを `documents` で指すプロジェクト。フラグメントは、いくつかで共通に使うことがある。
+    pub documents: Box<[usize]>,
     pub role: Role,
 }
 
 impl Membership {
+    /// 重なることがある。
+    pub fn projects(&self) -> impl Iterator<Item = usize> {
+        let others = self.schemas.iter().chain(&self.documents);
+        others.copied().chain([self.home])
+    }
+
     pub fn is_in(&self, project: usize) -> bool {
-        self.home == project || self.schemas.contains(&project)
+        self.projects().any(|known| known == project)
     }
 }
 
@@ -141,28 +149,46 @@ impl Layout {
         {
             return self.membership(&folder.join(path));
         }
-        let projects = self.projects.iter().enumerate();
-        let schemas = projects.filter(|(_, project)| project.schema.names(path));
-        let schemas: Box<[usize]> = schemas.map(|(number, _)| number).collect();
-        let (home, role) = self.home(path, &schemas);
+        let named = |is_named: &dyn Fn(&Project) -> bool| -> Box<[usize]> {
+            let projects = self.projects.iter().enumerate();
+            let named = projects.filter(|(_, project)| is_named(project));
+            named.map(|(number, _)| number).collect()
+        };
+        let schemas = named(&|project| project.schema.names(path));
+        // 外側の設定の `**/*.graphql` は、内側に別の設定のある所のファイルにも当たってしまう。
+        let nearest = path.ancestors().skip(1).find(|directory| {
+            let known = self.directories.get(*directory);
+            known.is_some_and(Option::is_some)
+        });
+        let is_outer = |project: &Project| {
+            nearest.is_some_and(|nearest| {
+                *nearest != *project.directory && nearest.starts_with(&project.directory)
+            })
+        };
+        let documents = named(&|project| {
+            project.documents.names(path) && !project.exclude.matches(path) && !is_outer(project)
+        });
+        let (home, role) = self.home(path, &schemas, &documents);
         if home >= self.projects.len() {
             return Membership {
                 home,
                 schemas: [home].into(),
+                documents,
                 role: Role::Schema,
             };
         }
         Membership {
             home,
             schemas,
+            documents,
             role,
         }
     }
 
     /// いちばん近い設定のプロジェクト。
     ///
-    /// その設定がこのファイルを指していなくても、ほかの設定がスキーマとして指していれば、そちらを選ぶ。
-    fn home(&self, path: &Path, schemas: &[usize]) -> (usize, Role) {
+    /// その設定がこのファイルを指していなくても、ほかの設定が指していれば、そちらを選ぶ。
+    fn home(&self, path: &Path, schemas: &[usize], documents: &[usize]) -> (usize, Role) {
         let mut nearest = None;
         let mut is_known = true;
         let directories = path.ancestors().skip(1);
@@ -177,8 +203,8 @@ impl Layout {
                 if schemas.contains(&number) {
                     return (number, Role::Schema);
                 }
-                let is_listed = project.documents.names(path) || project.include.names(path);
-                if is_listed && !project.exclude.matches(path) {
+                let is_included = project.include.names(path) && !project.exclude.matches(path);
+                if is_included || documents.contains(&number) {
                     return (number, Role::Document);
                 }
             }
@@ -193,6 +219,9 @@ impl Layout {
         }
         if let Some(schema) = schemas.first() {
             return (*schema, Role::Schema);
+        }
+        if let Some(document) = documents.first() {
+            return (*document, Role::Document);
         }
         match nearest {
             Some(nearest) => (nearest, Role::Nearby),

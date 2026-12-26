@@ -1,0 +1,474 @@
+//! 設定のあるプロジェクトの、ファイルの割り当てと読み直し。
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use gql_taso_lsp::folders::Folders;
+use gql_taso_lsp::index::{Index, Role, summarize};
+use gql_taso_lsp::project::{load, reload};
+
+mod support;
+use support::{fixture, parse};
+
+/// `files` の書かれた、新しいディレクトリ。
+fn root(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("config");
+    let root = root.join(name);
+    fs::remove_dir_all(&root).ok();
+    fs::create_dir_all(&root).unwrap();
+    for (name, text) in files {
+        write(&root.join(name), text);
+    }
+    root
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn open(root: &Path) -> Index {
+    load(Folders::new([root]), |_, _| {})
+}
+
+/// サーバーと同じ手順で、`paths` を読み直す。
+fn update(index: &mut Index, paths: &[PathBuf]) -> bool {
+    let reloaded = reload(index, &paths.iter().cloned().collect::<HashSet<_>>());
+    match reloaded.configs {
+        Some(configs) => {
+            index.set_configs(configs, reloaded.files);
+            true
+        }
+        None => index.apply(reloaded.files),
+    }
+}
+
+/// `path` から見える、型 `name` のフィールド。
+fn fields(index: &Index, path: &Path, name: &str) -> Vec<String> {
+    let entry = index.schema(path).ty(name);
+    let fields = entry.into_iter().flat_map(|entry| entry.fields());
+    fields.map(|(_, field)| field.name.to_string()).collect()
+}
+
+fn neighbors(index: &Index, root: &Path, path: &str) -> Vec<String> {
+    let found = index.neighbors(&root.join(path));
+    let names = found.map(|(path, _)| path.strip_prefix(root).unwrap_or(path));
+    names
+        .map(|name| name.to_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn projects_of_a_monorepo_do_not_mix() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/monorepo");
+    let index = fixture("monorepo");
+    let (shop, admin) = (root.join("apps/shop"), root.join("apps/admin"));
+    let query = |app: &Path, name: &str| app.join("src").join(name);
+    let cart = query(&shop, "cart.graphql");
+    let users = query(&admin, "users.graphql");
+    assert_eq!(fields(&index, &cart, "User"), ["id", "cart"]);
+    assert_eq!(
+        fields(&index, &users, "User"),
+        ["id", "role", "lastLoginAt"]
+    );
+    for path in [&cart, &users] {
+        let schema = index.schema(path);
+        assert!(schema.is_configured() && schema.is_closed());
+        assert!(schema.ty("DateTime").is_some());
+        assert_eq!(schema.ty("User").unwrap().parts().len(), 1);
+        assert_eq!(index.role(path), Role::Document);
+    }
+    assert!(index.schema(&users).ty("Product").is_none());
+    assert!(index.schema(&users).fragment("ProductItem").is_empty());
+    // `documents` に当たらない、新しいファイルも、近い設定のスキーマで答える。
+    let new = shop.join("new.graphql");
+    assert_eq!(fields(&index, &new, "User"), ["id", "cart"]);
+    assert_eq!(index.role(&new), Role::Nearby);
+    // 共通のスキーマからは、どちらのプロジェクトも見える。
+    let shared = "packages/shared/scalars.graphql";
+    assert_eq!(index.role(&root.join(shared)), Role::Schema);
+    assert_eq!(neighbors(&index, &root, shared).len(), 5);
+    let own = [
+        "apps/admin/schema.graphql",
+        "apps/admin/src/users.graphql",
+        shared,
+    ];
+    assert_eq!(
+        neighbors(&index, &root, "apps/admin/src/users.graphql"),
+        own
+    );
+    // どの設定にも当たらない所は、設定のないプロジェクト。
+    let other = root.join("docs/a.graphql");
+    assert!(!index.schema(&other).is_configured() && index.schema(&other).is_empty());
+}
+
+#[test]
+fn the_nearest_config_decides() {
+    let root = root(
+        "nearest",
+        &[
+            (
+                ".graphqlrc",
+                "schema: a.graphql\ndocuments: '**/q.graphql'\ninclude: '**/*.graphql'",
+            ),
+            ("a.graphql", "type A { a: Int }"),
+            ("b/.graphqlrc.json", r#"{"schema": "b.graphql"}"#),
+            ("b/codegen.yml", "schema: ../a.graphql"),
+            ("b/b.graphql", "type B { b: Int }"),
+            (
+                "c/package.json",
+                r#"{"graphql": {"schema": "../d/public.graphql"}}"#,
+            ),
+            ("d/codegen.yml", "schema: d.graphql"),
+            ("d/d.graphql", "type D { d: Int }"),
+            ("d/q.graphql", "fragment Inner on D { d }"),
+            ("d/public.graphql", "type P { p: Int }"),
+            ("e/graphql.config.ts", "export default {}"),
+            ("f/graphql.config.ts", "export default {}"),
+            ("f/codegen.json", r#"{"schema": ["../b/b.graphql"]}"#),
+        ],
+    );
+    let index = open(&root);
+    let has = |path: &str, name: &str| index.schema(&root.join(path)).ty(name).is_some();
+    assert!(has("x.graphql", "A") && !has("x.graphql", "B"));
+    assert!(has("b/x/y.graphql", "B") && !has("b/x/y.graphql", "A"));
+    assert!(has("c/x.graphql", "P") && has("d/x.graphql", "D"));
+    assert!(!has("d/x.graphql", "P"));
+    // ほかの設定がスキーマとして指すファイルは、近い設定が指していなければ、そちらのもの。
+    assert!(has("d/public.graphql", "P") && !has("d/public.graphql", "D"));
+    // 内側に設定のある所のファイルは、外側の `documents` に当たっても、内側だけのもの。
+    assert!(
+        index
+            .schema(&root.join("q.graphql"))
+            .fragment("Inner")
+            .is_empty()
+    );
+    assert_eq!(
+        index
+            .schema(&root.join("d/x.graphql"))
+            .fragment("Inner")
+            .len(),
+        1
+    );
+    // 読めない設定の所でも、外側の設定がはっきり指していれば、外側のもの。
+    assert!(has("e/x.graphql", "A"));
+    // 同じ所に読めるものがあれば、それを使う。
+    assert!(has("f/x.graphql", "B"));
+
+    // 外側の設定が指していなければ、どのスキーマかは分からない。
+    write(&root.join(".graphqlrc"), "schema: a.graphql");
+    let index = open(&root);
+    assert!(index.schema(&root.join("x.graphql")).ty("A").is_some());
+    let unknown = index.schema(&root.join("e/x.graphql"));
+    assert!(unknown.is_empty() && !unknown.is_configured());
+}
+
+#[test]
+fn several_projects_of_one_config_are_told_apart() {
+    let config = "projects:
+  z:
+    schema: z.graphql
+    documents: src/**/*.graphql
+    exclude: src/a/**
+  a:
+    schema: [a.graphql, common.graphql]
+    documents: src/a/*.graphql
+  rest:
+    schema: common.graphql
+    include: other/**
+";
+    let root = root(
+        "several",
+        &[
+            ("graphql.config.yml", config),
+            ("z.graphql", "type Z { z: Int }"),
+            ("a.graphql", "type A { a: Int }"),
+            ("common.graphql", "type C { c: Int }"),
+            ("src/z.graphql", "{ z }"),
+            ("src/a/a.graphql", "{ a }"),
+        ],
+    );
+    let index = open(&root);
+    let types = |path: &str| {
+        let schema = index.schema(&root.join(path));
+        ["A", "C", "Z"].map(|name| schema.ty(name).is_some())
+    };
+    assert_eq!(types("src/z.graphql"), [false, false, true]);
+    assert_eq!(types("src/a/a.graphql"), [true, true, false]);
+    assert_eq!(types("other/x/y.graphql"), [false, true, false]);
+    assert_eq!(types("common.graphql"), [true, true, false]);
+    // どれにも当たらなければ、公式の実装と同じく、範囲を決めていない初めのもの。
+    assert_eq!(types("x.graphql"), [true, true, false]);
+    let near = neighbors(&index, &root, "common.graphql");
+    assert_eq!(near, ["a.graphql", "common.graphql", "src/a/a.graphql"]);
+}
+
+#[test]
+fn files_outside_the_folder_are_read_when_they_are_named() {
+    let root = root(
+        "outside",
+        &[
+            ("schema.graphql", "type Out { a: Int }"),
+            ("other/b.graphql", "type Other { a: Int }"),
+            ("other/node_modules/c.graphql", "type Skipped { a: Int }"),
+            ("fragments/f.graphql", "fragment F on Out { a }"),
+            (
+                "app/.graphqlrc",
+                "schema: [../schema.graphql, '../other/**/*.graphql', node_modules/x/*.graphql]
+documents: ../fragments/*.graphql",
+            ),
+            ("app/node_modules/x/x.graphql", "type Dependency { a: Int }"),
+            ("app/node_modules/y/y.graphql", "type Unnamed { a: Int }"),
+        ],
+    );
+    let app = root.join("app");
+    let mut index = open(&app);
+    let query = app.join("q.graphql");
+    let schema = index.schema(&query);
+    for (name, expected) in [
+        ("Out", true),
+        ("Other", true),
+        ("Dependency", true),
+        ("Skipped", false),
+        ("Unnamed", false),
+    ] {
+        assert_eq!(schema.ty(name).is_some(), expected, "{name}");
+    }
+    assert!(schema.is_closed());
+    assert!(!schema.fragment("F").is_empty());
+    // 外のファイルを開いても、同じスキーマで答える。
+    assert!(
+        index
+            .schema(&root.join("schema.graphql"))
+            .ty("Dependency")
+            .is_some()
+    );
+    let watched = index.layout().watched().into_iter();
+    let watched: Vec<_> = watched
+        .map(|watched| (watched.directory, watched.is_deep))
+        .collect();
+    let expected = [
+        (root.clone(), false),
+        (app.join("node_modules/x"), true),
+        (root.join("fragments"), true),
+        (root.join("other"), true),
+    ];
+    assert_eq!(watched, expected);
+
+    // 外のファイルの変更・追加・削除。
+    write(&root.join("schema.graphql"), "type Changed { a: Int }");
+    write(&root.join("other/d/n.graphql"), "type New { a: Int }");
+    fs::remove_file(root.join("other/b.graphql")).unwrap();
+    let changed = ["schema.graphql", "other/d/n.graphql", "other/b.graphql"];
+    assert!(update(&mut index, &changed.map(|name| root.join(name))));
+    let schema = index.schema(&query);
+    assert!(schema.ty("Changed").is_some() && schema.ty("New").is_some());
+    assert!(schema.ty("Out").is_none() && schema.ty("Other").is_none());
+    // 共通のフラグメントは、指しているどのプロジェクトからも見える。
+    write(
+        &root.join("b/.graphqlrc"),
+        "schema: b.graphql\ndocuments: ../fragments/*.graphql",
+    );
+    write(&root.join("b/b.graphql"), "type Out { a: Int }");
+    let both = load(Folders::new([&app, &root.join("b")]), |_, _| {});
+    for path in [&query, &root.join("b/q.graphql")] {
+        assert_eq!(both.schema(path).fragment("F").len(), 1);
+    }
+    assert_eq!(both.neighbors(&root.join("fragments/f.graphql")).count(), 5);
+    // 指していないファイルは、読まない。
+    assert!(!update(&mut index, &[app.join("node_modules/y/y.graphql")]));
+}
+
+#[test]
+fn missing_schemas_leave_the_project_open() {
+    let root = root(
+        "open",
+        &[
+            ("a.graphql", "type A { a: Int }"),
+            ("q.graphql", "{ a"),
+            (".graphqlrc", ""),
+        ],
+    );
+    let closed = |schema: &str| {
+        write(&root.join(".graphqlrc"), &format!("schema: {schema}"));
+        let index = open(&root);
+        let schema = index.schema(&root.join("q.graphql"));
+        assert!(schema.is_configured() && !schema.has_all_fragments());
+        assert!(schema.ty("A").is_some());
+        schema.is_closed()
+    };
+    // クエリの書きかけは、スキーマには関わらない。
+    assert!(closed("a.graphql"));
+    assert!(closed("'[a-p].graphql'"));
+    for schema in [
+        "[a.graphql, none.graphql]",
+        "[a.graphql, 'none/*.graphql']",
+        "[a.graphql, 'http://localhost/graphql']",
+        "'${SCHEMA:a.graphql}'",
+        "[a.graphql, .graphqlrc]",
+        "'*'",
+    ] {
+        assert!(!closed(schema), "{schema}");
+    }
+    // 読めない JSON。
+    write(&root.join("api.json"), "{");
+    assert!(!closed("[a.graphql, api.json]"));
+    write(&root.join("api.json"), r#"{"__schema": {"types": []}}"#);
+    assert!(closed("[a.graphql, api.json]"));
+}
+
+#[test]
+fn introspection_results_are_found_by_name_or_by_config() {
+    let json = |name: &str| {
+        format!(r#"{{"__schema": {{"types": [{{"kind": "SCALAR", "name": "{name}"}}]}}}}"#)
+    };
+    let (a, b, c, d) = (json("A"), json("B"), json("C"), json("D"));
+    let root = root(
+        "introspection",
+        &[
+            ("schema.json", &a),
+            ("x/api.introspection.json", &b),
+            ("x/other.json", &c),
+            ("y/tool.schema.json", r#"{"type": "object"}"#),
+            ("z/schema.json", &d),
+        ],
+    );
+    let has = |index: &Index, path: &str| {
+        let schema = index.schema(&root.join(path));
+        ["A", "B", "C", "D"].map(|name| schema.ty(name).is_some())
+    };
+    let mut index = open(&root);
+    assert_eq!(index.files().count(), 3);
+    assert_eq!(has(&index, "q.graphql"), [true, true, false, true]);
+    assert!(index.schema(&root.join("q.graphql")).is_closed());
+
+    // 設定があれば、指しているものだけ。
+    write(&root.join("x/.graphqlrc"), "schema: other.json");
+    write(&root.join("z/.graphqlrc"), "schema: '**/*.graphql'");
+    let configs = ["x/.graphqlrc", "z/.graphqlrc"].map(|name| root.join(name));
+    assert!(update(&mut index, &configs));
+    assert_eq!(has(&index, "x/q.graphql"), [false, false, true, false]);
+    assert_eq!(has(&index, "z/q.graphql"), [false; 4]);
+    assert_eq!(has(&index, "q.graphql"), [true, false, false, false]);
+    assert_eq!(index.files().count(), 2);
+
+    // 中身が introspection でなくなった。
+    write(&root.join("schema.json"), "{}");
+    assert!(update(&mut index, &[root.join("schema.json")]));
+    assert_eq!(has(&index, "q.graphql"), [false; 4]);
+}
+
+#[test]
+fn changes_of_configs_move_the_files() {
+    let root = root(
+        "moved",
+        &[
+            ("a/a.graphql", "type A { a: Int }"),
+            ("b/b.graphql", "type B { b: Int }"),
+            ("package.json", r#"{"name": "a"}"#),
+        ],
+    );
+    let mut index = open(&root);
+    let has = |index: &Index| {
+        let schema = index.schema(&root.join("a/q.graphql"));
+        ["A", "B"].map(|name| schema.ty(name).is_some())
+    };
+    assert_eq!(has(&index), [true, true]);
+    let config = root.join("a/.graphqlrc.yml");
+    let mut change = |text: Option<&str>| {
+        match text {
+            Some(text) => write(&config, text),
+            None => fs::remove_file(&config).unwrap(),
+        }
+        let is_changed = update(&mut index, std::slice::from_ref(&config));
+        (is_changed, has(&index))
+    };
+    assert_eq!(change(Some("schema: a.graphql")), (true, [true, false]));
+    assert_eq!(
+        change(Some("schema: a.graphql # x")),
+        (false, [true, false])
+    );
+    assert_eq!(
+        change(Some("schema: ../b/*.graphql")),
+        (true, [false, true])
+    );
+    // 読めない間は、設定のないもの。
+    assert_eq!(change(Some("schema: [a.graphql")), (true, [true, true]));
+    assert_eq!(change(Some("schema: a.graphql")), (true, [true, false]));
+    assert_eq!(change(None), (true, [true, true]));
+    // 関わりのない `package.json` の変更では、何も変わらない。
+    write(&root.join("package.json"), r#"{"name": "b"}"#);
+    assert!(!update(&mut index, &[root.join("package.json")]));
+    // ディレクトリごと消えたとき。
+    write(&config, "schema: a.graphql");
+    assert!(update(&mut index, std::slice::from_ref(&config)));
+    fs::remove_dir_all(root.join("a")).unwrap();
+    assert!(update(&mut index, &[root.join("a")]));
+    assert_eq!(index.layout().configs().len(), 0);
+    assert_eq!(index.files().count(), 1);
+}
+
+/// クエリの編集では、スキーマの側を作り直さない。
+#[test]
+fn edits_reach_only_what_they_change() {
+    let mut index = fixture("monorepo");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/monorepo/apps");
+    let (shop, admin) = (root.join("shop/q.graphql"), root.join("admin/q.graphql"));
+    let before = [&shop, &admin].map(|path| index.schema(path).clone());
+    let ty =
+        |index: &Index, path: &Path| std::ptr::from_ref(index.schema(path).ty("User").unwrap());
+    let user = ty(&index, &shop);
+    index.set(&shop, summarize(&parse("fragment New on User { id }")));
+    assert_eq!(index.schema(&shop).fragment("New").len(), 1);
+    assert_eq!(ty(&index, &shop), user);
+    assert!(std::sync::Arc::ptr_eq(index.schema(&admin), &before[1]));
+    // `documents` のファイルに書かれた型は、スキーマに入らない。
+    index.set(&shop, summarize(&parse("type New { a: Int }")));
+    assert!(index.schema(&shop).ty("New").is_none());
+    let shared = root.join("../packages/shared/scalars.graphql");
+    let shared = fs::canonicalize(shared).unwrap();
+    index.set(&shared, summarize(&parse("scalar Date")));
+    for path in [&shop, &admin] {
+        assert!(index.schema(path).ty("Date").is_some());
+        assert!(index.schema(path).ty("DateTime").is_none());
+    }
+}
+
+#[test]
+fn huge_and_broken_configs_are_harmless() {
+    let many: String = (0..40_000)
+        .map(|at| format!("  - s{at}.graphql\n"))
+        .collect();
+    let projects: String = (0..900)
+        .map(|at| format!("  p{at}:\n    schema: d{at}/*.graphql\n    documents: q{at}/**\n"))
+        .collect();
+    let root = root(
+        "huge",
+        &[
+            ("a/.graphqlrc", &format!("schema:\n{many}")),
+            ("b/.graphqlrc", &format!("projects:\n{projects}")),
+            ("b/d899/s.graphql", "type A { a: Int }"),
+            ("c/.graphqlrc.json", &"[".repeat(1_000_000)),
+            ("d/.graphqlrc.yml", &"- ".repeat(1_000_000)),
+            (
+                "e/codegen.yml",
+                "schema: ['../../../../../../../../../../../nowhere/**/*.graphql']",
+            ),
+        ],
+    );
+    for at in 0..300 {
+        write(
+            &root.join(format!("a/s{at}.graphql")),
+            &format!("type T{at} {{ a: Int }}"),
+        );
+    }
+    let index = open(&root);
+    let types = |path: &str| index.schema(&root.join(path)).types().count() - 13;
+    assert_eq!(types("a/q.graphql"), 300);
+    assert_eq!(types("b/q899/q.graphql"), 1);
+    for path in ["c/q.graphql", "d/q.graphql"] {
+        assert!(!index.schema(&root.join(path)).is_configured());
+    }
+    assert!(!index.schema(&root.join("e/q.graphql")).is_closed());
+}

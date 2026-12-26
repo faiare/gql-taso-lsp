@@ -183,13 +183,16 @@ impl Index {
 
     /// `path` と同じスキーマを使うファイル。`path` の順。
     ///
-    /// `path` がいくつかのプロジェクトの共通のスキーマなら、そのすべてのファイル。それぞれのファイルの名前は、
+    /// `path` がいくつかのプロジェクトに共通のものなら、そのすべてのファイル。それぞれのファイルの名前は、
     /// そのファイルの [`Self::schema`] で読む。
-    pub fn neighbors(&self, path: &Path) -> impl Iterator<Item = (&Arc<Path>, &Arc<FileSummary>)> {
+    pub fn neighbors<'s>(
+        &'s self,
+        path: &Path,
+    ) -> impl Iterator<Item = (&'s Arc<Path>, &'s Arc<FileSummary>)> + use<'s> {
         let own = self.membership(path);
         let files = self.files.iter().filter(move |(_, file)| {
-            let mut projects = own.schemas.iter().chain([&own.home]);
-            projects.any(|project| file.membership.is_in(*project))
+            let mut projects = own.projects();
+            projects.any(|project| file.membership.is_in(project))
         });
         files.map(|(path, file)| (path, &file.summary))
     }
@@ -234,7 +237,9 @@ impl Index {
             for project in &membership.schemas {
                 stale[*project] = stale[*project].max(declarations);
             }
-            stale[membership.home] = stale[membership.home].max(Stale::Documents);
+            for project in membership.projects() {
+                stale[project] = stale[project].max(Stale::Documents);
+            }
             match after {
                 Some(summary) => {
                     let summary = Arc::new(summary);

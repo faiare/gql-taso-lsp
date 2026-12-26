@@ -80,6 +80,8 @@ pub enum Content {
 /// 同じスキーマを使うファイルの範囲。
 #[derive(Debug, Default, PartialEq)]
 pub struct Project {
+    /// 設定のあるディレクトリ。
+    pub directory: PathBuf,
     pub schema: Patterns,
     pub documents: Patterns,
     pub include: Patterns,
@@ -163,6 +165,7 @@ impl Config {
 /// `projects` か、名前のない 1 つ。スキーマの書かれていないものは、設定とみなさない。
 fn graphql_config(directory: &Path, node: &Node) -> Vec<Project> {
     let read = |node: &Node| Project {
+        directory: directory.to_owned(),
         schema: Patterns::schema(directory, &[node.get("schema")]),
         documents: Patterns::files(directory, &[node.get("documents")]),
         include: Patterns::files(directory, &[node.get("include")]),
@@ -190,6 +193,7 @@ fn codegen(directory: &Path, node: &Node) -> Vec<Project> {
         projects.push(Project {
             schema: Patterns::schema(directory, &[schema]),
             documents: Patterns::files(directory, &all),
+            directory: directory.to_owned(),
             ..Project::default()
         });
     }
@@ -197,6 +201,7 @@ fn codegen(directory: &Path, node: &Node) -> Vec<Project> {
         let project = Project {
             schema: Patterns::schema(directory, &[schema, output.get("schema")]),
             documents: Patterns::files(directory, &[documents, output.get("documents")]),
+            directory: directory.to_owned(),
             ..Project::default()
         };
         // 同じスキーマから、いくつも書き出すことが多い。

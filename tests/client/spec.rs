@@ -256,6 +256,14 @@ pub fn check_sent(message: &Value, capabilities: &Value) -> Checked {
                 .iter()
                 .try_for_each(|registration| check_registration(registration, capabilities))
         }
+        // 登録できる相手だけが、外せる。
+        "client/unregisterCapability" => {
+            let removed = list(&message["params"]["unregisterations"]);
+            removed.into_iter().try_for_each(|removed| {
+                let method = removed["method"].as_str().unwrap();
+                check_registration(&json!({"method": method}), capabilities)
+            })
+        }
         "$/progress" => {
             let value = &message["params"]["value"];
             check(
@@ -280,8 +288,18 @@ fn check_registration(registration: &Value, capabilities: &Value) -> Checked {
     if at_path(capabilities, feature)["dynamicRegistration"] != true {
         return Err(format!("相手が {method} の登録を受け付けない"));
     }
+    // 外すときには書かない。
+    let Some(options) = registration.get("registerOptions") else {
+        return Ok(());
+    };
+    let mut watchers = list(&options["watchers"]);
+    if watchers.any(|watcher| watcher["globPattern"].is_object())
+        && at_path(capabilities, feature)["relativePatternSupport"] != true
+    {
+        return Err(format!("相手が RelativePattern を受け付けない: {method}"));
+    }
     match definition.get("registrationOptions") {
-        Some(r#type) => check_type(r#type, &registration["registerOptions"], method),
+        Some(r#type) => check_type(r#type, options, method),
         None => Ok(()),
     }
 }
