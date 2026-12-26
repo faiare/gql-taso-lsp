@@ -461,7 +461,7 @@ pub fn rename(
     })
 }
 
-/// `edits` の名前を変えても、結果の中の名前がぶつからないか。読まず、確かめられなかったファイルを返す。
+/// `edits` の名前を変えても、結果の中の名前がぶつからないか。確かめきれなかったファイルを返す。
 fn check_responses(
     origin: &Origin,
     edits: &[Place],
@@ -482,7 +482,7 @@ fn check_responses(
     if files.is_empty() || !queries.any(|(path, _)| is_known(path)) {
         return Ok(BTreeSet::new());
     }
-    let unread = Mutex::default();
+    let unread: Mutex<BTreeSet<Arc<Path>>> = Mutex::default();
     let renaming = Renaming {
         places: &places,
         new,
@@ -491,10 +491,14 @@ fn check_responses(
         if cancelled.load(Ordering::Relaxed) {
             return Some(Refusal::Cancelled);
         }
-        // 読めなければ、編集を作るときに分かる。
-        let size = origin.sources.text(path)?.len() as u64;
-        let _pass = gate::reserve(size);
-        let tree = origin.sources.tree(path)?;
+        let size = origin.sources.text(path).map(|text| text.len() as u64);
+        let _pass = size.map(gate::reserve);
+        let Some(tree) = size.and_then(|_| origin.sources.tree(path)) else {
+            let unread = unread.lock();
+            let mut unread = unread.unwrap_or_else(PoisonError::into_inner);
+            unread.insert((*path).into());
+            return None;
+        };
         let target = Target {
             path,
             tree: &tree,

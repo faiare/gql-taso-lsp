@@ -83,7 +83,8 @@ pub fn check(checker: &Checker) {
     check_renamed(checker, None);
 }
 
-pub fn check_renamed<'a>(checker: &Checker<'a>, renaming: Option<Renaming<'a>>) {
+/// 最後まで調べたか。多すぎれば、途中でやめる。
+pub fn check_renamed<'a>(checker: &Checker<'a>, renaming: Option<Renaming<'a>>) -> bool {
     let mut merger = Merger {
         checker,
         renaming,
@@ -122,9 +123,10 @@ pub fn check_renamed<'a>(checker: &Checker<'a>, renaming: Option<Renaming<'a>>) 
             merger.run();
         }
         if merger.left == 0 {
-            return;
+            return false;
         }
     }
+    !checker.is_done()
 }
 
 /// まとめて調べる選択と、広げた所。並びによらず、同じものは 1 度だけ調べる。

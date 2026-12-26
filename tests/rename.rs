@@ -1,7 +1,7 @@
 //! 名前の変更。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -785,4 +785,62 @@ fn files_too_large_to_check_are_told() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// 1 つのファイルの選択が多すぎるか、元からの誤りが多すぎて、最後まで調べられないときも、同じ。
+#[test]
+fn files_with_too_much_to_check_are_told() {
+    let conflicts = |count| -> String {
+        let one = |at| format!("c{at}: a c{at}: b ");
+        (0..count).map(one).collect()
+    };
+    for (before, is_checked) in [
+        ("a ".repeat(1000), true),
+        ("a ".repeat(600_000), false),
+        (conflicts(10), true),
+        (conflicts(1100), false),
+    ] {
+        let query = format!("{{ {before} x$0: b zz: a }}");
+        let schema = ("s.graphql", "type Query { a: Int b: Int }");
+        let project = Project::new(&[schema, ("q.graphql", &query)]);
+        match renamed(&project, "zz") {
+            Err(Refusal::Clash(..)) => assert!(is_checked),
+            Ok(found) => assert!(!is_checked && found.unreadable.len() == 1),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// 変える所のないファイルが、ぶつかりを調べるときに読めなくても、同じ。
+#[test]
+fn unreadable_files_that_use_the_fragment_are_told() {
+    struct Without<'a>(&'a dyn Sources, PathBuf);
+
+    impl Sources for Without<'_> {
+        fn text(&self, path: &Path) -> Option<Arc<str>> {
+            (path != self.1).then(|| self.0.text(path)).flatten()
+        }
+
+        fn tree(&self, path: &Path) -> Option<Arc<Tree>> {
+            (path != self.1).then(|| self.0.tree(path)).flatten()
+        }
+    }
+
+    let project = Project::new(&[
+        ("s.graphql", "type Query { a: Int b: Int }"),
+        (
+            "f.graphql",
+            "fragment F on Query { x$0: b } fragment G on Query { zz: a }",
+        ),
+        ("q.graphql", "{ ...F zz: a }"),
+    ]);
+    let origin = project.origin();
+    let sources = Without(origin.sources, support::path("q.graphql"));
+    let origin = Origin {
+        sources: &sources,
+        ..origin
+    };
+    let occurrence = origin.at(project.offset).unwrap();
+    let found = rename(&origin, occurrence, "zz", &AtomicBool::new(false)).unwrap();
+    assert_eq!(found.unreadable, [Arc::from(support::path("q.graphql"))]);
 }

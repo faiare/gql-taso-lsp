@@ -28,6 +28,7 @@ mod variables;
 pub(crate) use merging::Renaming;
 
 use std::collections::BTreeSet;
+use std::iter;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -208,7 +209,7 @@ fn is_in_declaration(tree: &Tree, found: &Diagnostic) -> bool {
 
 /// 名前を変えると、`target` で新しくぶつかる、結果の同じ所のフィールド。
 ///
-/// 読まなかったファイルの中とぶつかるかは分からないので、`unread` に足す。
+/// 読まなかったファイルと、最後まで調べられなかったファイルは、ぶつかるか分からないので、`unread` に足す。
 pub(crate) fn clash(
     target: Target,
     renaming: Renaming,
@@ -223,9 +224,11 @@ pub(crate) fn clash(
     let mut views = target.index.schemas(target.path).into_iter();
     views.find_map(|view| {
         let library = Library::load(target, view.schema);
-        let mut unread = unread.lock().unwrap_or_else(PoisonError::into_inner);
-        unread.extend(library.unread().cloned());
-        drop(unread);
+        let add = |paths: &mut dyn Iterator<Item = Arc<Path>>| {
+            let unread = unread.lock();
+            unread.unwrap_or_else(PoisonError::into_inner).extend(paths);
+        };
+        add(&mut library.unread().cloned());
         let checker = Checker::new(
             target,
             view,
@@ -236,7 +239,9 @@ pub(crate) fn clash(
         );
         merging::check(&checker);
         let known: Vec<TextRange> = checker.take().iter().map(|one| one.range).collect();
-        merging::check_renamed(&checker, Some(renaming));
+        if !merging::check_renamed(&checker, Some(renaming)) {
+            add(&mut iter::once(target.path.into()));
+        }
         let mut found = checker.take().into_iter();
         let new = found.find(|one| !known.contains(&one.range))?;
         // 変えない方を見せる。
