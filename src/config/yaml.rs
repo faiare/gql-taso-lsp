@@ -16,8 +16,10 @@ const MAX_DEPTH: usize = 64;
 pub fn parse(source: &str) -> Option<Node> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let source = source.replace("\r\n", "\n");
+    let breaks = source.match_indices('\n').map(|(at, _)| at);
     let mut parser = Parser {
         source: &source,
+        breaks: &breaks.collect::<Vec<_>>(),
         at: 0,
         depth: 0,
     };
@@ -36,6 +38,8 @@ pub fn parse(source: &str) -> Option<Node> {
 
 struct Parser<'a> {
     source: &'a str,
+    /// 改行の位置。長い行で、いつも端まで探さない。
+    breaks: &'a [usize],
     at: usize,
     depth: usize,
 }
@@ -59,8 +63,13 @@ impl<'a> Parser<'a> {
         matches!(next, None | Some(b' ' | b'\t' | b'\n'))
     }
 
+    fn breaks_before(&self) -> usize {
+        self.breaks.partition_point(|at| *at < self.at)
+    }
+
     fn line_start(&self) -> usize {
-        self.source[..self.at].rfind('\n').map_or(0, |at| at + 1)
+        let line = self.breaks_before();
+        line.checked_sub(1).map_or(0, |line| self.breaks[line] + 1)
     }
 
     fn column(&self) -> usize {
@@ -74,7 +83,8 @@ impl<'a> Parser<'a> {
 
     /// 行の残りの、行末を除いたもの。
     fn line(&self) -> &'a str {
-        self.rest().split('\n').next().unwrap_or_default()
+        let end = self.breaks.get(self.breaks_before());
+        &self.source[self.at..end.copied().unwrap_or(self.source.len())]
     }
 
     /// 同じ行の空白を飛ばす。

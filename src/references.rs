@@ -359,7 +359,9 @@ fn scan(path: &Arc<Path>, tree: &Tree, views: &[View], targets: &[Target]) -> Re
                 }
                 Match::Yes | Match::Maybe => reading.is_unclear = true,
                 Match::No => {
-                    reading.is_other |= !is_apart && is_declared(occurrence.symbol, view.schema);
+                    // 宣言を数えるのは重い。1 つのスキーマでは、別の読み方がない。
+                    reading.is_other |=
+                        views.len() > 1 && !is_apart && is_declared(occurrence.symbol, view.schema);
                 }
             }
         });

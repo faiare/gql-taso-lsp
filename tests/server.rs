@@ -527,3 +527,21 @@ fn embedded_documents_follow_the_config() {
     );
     client.finish();
 }
+
+/// 絵文字の片側だけを消した途中などで、JavaScript のエディターは、対のないサロゲートを送る。
+#[test]
+fn unpaired_surrogates_do_not_lose_an_edit() {
+    let root = project("surrogates", &[]);
+    let path = root.join("a.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, "# 😀\ntype A { a: Int }\n");
+    let uri = uri(&path);
+    client.write(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":2}},"contentChanges":[{{"range":{{"start":{{"line":0,"character":2}},"end":{{"line":0,"character":4}}}},"text":"\ud83d"}},{{"range":{{"start":{{"line":0,"character":3}},"end":{{"line":1,"character":0}}}},"text":" "}}]}}}}"#
+    ));
+    let symbols = client.request(
+        "textDocument/documentSymbol",
+        &json!({"textDocument": {"uri": uri}}),
+    );
+    assert_eq!(symbols, json!([]));
+}

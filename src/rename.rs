@@ -18,7 +18,7 @@ use crate::index::{
 use crate::locale::{Locale, localized};
 use crate::references::{self, References, find, has_word, linked, with};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol};
-use crate::syntax::ast::{Definition, OperationKind, TypeKind};
+use crate::syntax::ast::{Definition, OperationKind};
 use crate::text::TextRange;
 use crate::variables::{self, Users};
 
@@ -276,20 +276,25 @@ fn check_free_in(target: &references::Target, new: &str) -> Result<(), Refusal> 
     let (schema, symbol) = (target.schema, target.symbol);
     let taken = |place| Err(Refusal::Taken(new.to_owned(), place));
     let same: Vec<Symbol> = match symbol {
-        Symbol::Type(name) => {
+        Symbol::Type(_) => {
             if schema.ty(new).is_some() {
                 let mut places = declared(Symbol::Type(new), schema).into_iter();
                 return taken(places.find(|place| *place.path != *Path::new(BUILTIN)));
             }
+            // 宣言のないまま `schema` に書かれた、ルートの型になってしまう。
+            for (path, written) in schema.schemas() {
+                let mut roots = written.roots.iter();
+                if let Some((_, root)) = roots.find(|(_, root)| *root.name == *new) {
+                    let (path, range) = (path.clone(), root.range);
+                    return taken(Some(Place { path, range }));
+                }
+            }
             // ルートの型でなかったものが、名前でルートの型になる。
-            let is_object = schema
-                .ty(name)
-                .is_some_and(|entry| entry.kind() == TypeKind::Object);
             let is_defined = schema.schemas().iter().any(|(_, it)| !it.is_extension);
             let mut kinds = OperationKind::ALL.into_iter();
             let is_root =
                 |kind: OperationKind| kind.default_type() == new && !has_root(schema, kind);
-            if is_object && !is_defined && kinds.any(is_root) {
+            if !is_defined && kinds.any(is_root) {
                 return Err(Refusal::DefaultRoot(new.to_owned()));
             }
             Vec::new()

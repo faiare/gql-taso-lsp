@@ -180,6 +180,10 @@ impl<'scope> Walk<'scope> {
 /// ファイルの内容。読めないか、[`MAX_SIZE`] を超えるなら `None`。UTF-8 でない所は、置き換え文字にする。
 #[must_use]
 pub fn read(path: &Path) -> Option<String> {
+    // 名前付きパイプは、開くだけで、書く相手が現れるまで返らない。
+    if !path.is_file() {
+        return None;
+    }
     let mut source = Vec::new();
     // 読む間に増えても、上限までしか読まない。
     let file = File::open(path).ok()?;

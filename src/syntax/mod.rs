@@ -118,8 +118,22 @@ impl Tree {
     /// カーソル `offset` のある文書。`${…}` の中では、そこに埋め込まれたもの。GraphQL の外なら `None`。
     #[must_use]
     pub fn section_at(&self, offset: u32) -> Option<&Section> {
-        let mut sections = self.sections.iter().rev();
+        let mut sections = self.sections_before(offset);
         sections.find(|section| section.touches(offset))
+    }
+
+    /// `range` のものである文書。`${…}` の中のものは、そこに埋め込まれたもの。
+    #[must_use]
+    pub fn section_of(&self, range: TextRange) -> Option<&Section> {
+        let mut sections = self.sections_before(range.start);
+        sections.find(|section| section.owns(range))
+    }
+
+    /// `offset` までに始まる文書。近い順。
+    fn sections_before(&self, offset: u32) -> impl Iterator<Item = &Section> {
+        let sections = &self.sections;
+        let end = sections.partition_point(|section| section.range.start <= offset);
+        sections[..end].iter().rev()
     }
 
     /// `range` の中に `${…}` があるか。
@@ -128,7 +142,16 @@ impl Tree {
     /// 空でなければ、知らないフラグメントが、そこで足されているかもしれない。
     #[must_use]
     pub fn has_holes(&self, range: TextRange) -> bool {
-        self.holes().any(|hole| range.contains_range(*hole))
+        // 中の文書の `${…}` は、それを含む `${…}` の中にある。
+        let mut around = self.sections_before(range.start);
+        let around = around.find(|section| section.range.contains_range(range));
+        around.is_some_and(|section| {
+            let holes = &section.holes;
+            let after = holes.partition_point(|hole| hole.start < range.start);
+            holes[after..]
+                .first()
+                .is_some_and(|hole| hole.end <= range.end)
+        })
     }
 
     /// `range` が、`${…}` の中か。

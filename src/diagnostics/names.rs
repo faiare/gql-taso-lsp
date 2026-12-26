@@ -20,7 +20,7 @@ pub fn check(checker: &Checker) {
         let Some(definition) = definitions.peek() else {
             return;
         };
-        if occurrence.is_definition || !definition.range().contains(start) {
+        if checker.is_done() || occurrence.is_definition || !definition.range().contains(start) {
             return;
         }
         let knows = if definition.is_query() {

@@ -47,7 +47,38 @@ pub fn read(input: &mut impl BufRead) -> io::Result<Option<Message>> {
     if (read as u64) < length {
         return Ok(None);
     }
+    if let Ok(message) = serde_json::from_slice(&body) {
+        return Ok(Some(message));
+    }
+    replace_unpaired_surrogates(&mut body);
     serde_json::from_slice(&body).map(Some).map_err(invalid)
+}
+
+/// JSON の文字列の、対のない `\ud800` などを `\ufffd` にする。
+///
+/// JavaScript の文字列には、絵文字の片側だけを消した途中などで、対のないものがある。UTF-16 での長さは同じ
+/// なので、この後の編集の位置もずれない。
+fn replace_unpaired_surrogates(json: &mut [u8]) {
+    let unit = |json: &[u8], at: usize| {
+        let digits = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut at = 0;
+    while at < json.len() {
+        if json[at] != b'\\' {
+            at += 1;
+            continue;
+        }
+        at += match unit(json, at) {
+            Some(0xd800..=0xdbff) if matches!(unit(json, at + 6), Some(0xdc00..=0xdfff)) => 12,
+            Some(0xd800..=0xdfff) => {
+                json[at + 2..at + 6].copy_from_slice(b"fffd");
+                6
+            }
+            // `\\ud800` の 2 つ目の `\` は、エスケープの始まりでない。
+            _ => 2,
+        };
+    }
 }
 
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -102,6 +133,31 @@ mod tests {
         for huge in ["18446744073709551615", "9999999999999999"] {
             let input = format!("Content-Length: {huge}\r\n\r\n{{}}");
             assert!(read(&mut input.as_bytes()).unwrap().is_none(), "{huge}");
+        }
+    }
+
+    #[test]
+    fn unpaired_surrogates_are_replaced() {
+        let text = |written: &str| {
+            let body = format!(r#"{{"jsonrpc":"2.0","method":"a","params":["{written}"]}}"#);
+            let input = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+            let Some(Message::Notification(notice)) = read(&mut input.as_bytes()).unwrap() else {
+                panic!("通知でない");
+            };
+            notice.params[0].as_str().unwrap().to_owned()
+        };
+        for (written, expected) in [
+            (r"a\ud83db", "a\u{fffd}b"),
+            (r"\uDE00", "\u{fffd}"),
+            (r"\ud83d\ud83d\ude00\ude00", "\u{fffd}\u{1f600}\u{fffd}"),
+            (r"\ud83d\n\ud83dあ", "\u{fffd}\n\u{fffd}あ"),
+            (
+                r#"\\ud83d \\\ud83d \"\ud83d"#,
+                "\\ud83d \\\u{fffd} \"\u{fffd}",
+            ),
+            (r"\ud83d\u0041\ud83d", "\u{fffd}A\u{fffd}"),
+        ] {
+            assert_eq!(text(written), expected, "{written}");
         }
     }
 

@@ -25,6 +25,9 @@ const MAX_GLOBS: usize = 1000;
 
 const MAX_PROJECTS: usize = 1000;
 
+/// 1 つの設定の、すべてのプロジェクトを合わせたパターンの数の上限。出力ごとに同じスキーマを持つので、掛け合わさる。
+const MAX_PATTERNS: usize = 100_000;
+
 /// 読む設定の名前。同じディレクトリでは、前にあるものを使う。GraphQL Config の中の順は、公式の実装と同じ。
 const NAMES: [&str; 11] = [
     "graphql.config.json",
@@ -130,16 +133,15 @@ impl Config {
                 .or_else(|| yaml::parse(source))
         };
         let projects = match &node {
-            Some(node) if is_codegen => codegen(directory, node),
-            Some(node) => graphql_config(directory, node),
+            // 同じスキーマから、いくつも書き出すことが多い。
+            Some(node) if is_codegen => collect(codegen(directory, node), true),
+            Some(node) => collect(graphql_config(directory, node), false),
             None if name == PACKAGE => return None,
-            None => return config(Content::Unreadable),
+            None => None,
         };
-        match projects.len() {
-            0 if is_codegen || name == PACKAGE => None,
-            1..=MAX_PROJECTS => config(Content::Projects(
-                projects.into_iter().map(Arc::new).collect(),
-            )),
+        match projects {
+            Some(projects) if !projects.is_empty() => config(Content::Projects(projects)),
+            Some(_) if is_codegen || name == PACKAGE => None,
             _ => config(Content::Unreadable),
         }
     }
@@ -162,8 +164,31 @@ impl Config {
     }
 }
 
+/// 書かれた順に集める。`is_unique` なら、同じものは 1 つにする。多すぎれば `None`。
+fn collect(projects: impl Iterator<Item = Project>, is_unique: bool) -> Option<Vec<Arc<Project>>> {
+    let mut found: Vec<Arc<Project>> = Vec::new();
+    let mut count = 0;
+    for project in projects {
+        if is_unique && found.iter().any(|known| **known == project) {
+            continue;
+        }
+        let parts = [
+            &project.schema,
+            &project.documents,
+            &project.include,
+            &project.exclude,
+        ];
+        count += parts.map(Patterns::len).iter().sum::<usize>();
+        found.push(Arc::new(project));
+        if found.len() > MAX_PROJECTS || count > MAX_PATTERNS {
+            return None;
+        }
+    }
+    Some(found)
+}
+
 /// `projects` か、名前のない 1 つ。スキーマの書かれていないものは、設定とみなさない。
-fn graphql_config(directory: &Path, node: &Node) -> Vec<Project> {
+fn graphql_config(directory: &Path, node: &Node) -> impl Iterator<Item = Project> {
     let read = |node: &Node| Project {
         directory: directory.to_owned(),
         schema: Patterns::schema(directory, &[node.get("schema")]),
@@ -171,48 +196,39 @@ fn graphql_config(directory: &Path, node: &Node) -> Vec<Project> {
         include: Patterns::files(directory, &[node.get("include")]),
         exclude: Patterns::files(directory, &[node.get("exclude")]),
     };
-    if let Some(projects) = node.get("projects") {
-        let projects = projects.entries().iter().map(|(_, node)| node);
-        return projects.map(read).collect();
-    }
-    node.get("schema").map(|_| read(node)).into_iter().collect()
+    let projects = node.get("projects");
+    let single = projects.is_none() && node.get("schema").is_some();
+    let projects = projects.map_or(&[][..], Node::entries).iter();
+    let projects = projects.map(|(_, node)| node);
+    projects.chain(single.then_some(node)).map(read)
 }
 
 /// 出力ごとに足した `schema` があれば、別のプロジェクトにする。
-fn codegen(directory: &Path, node: &Node) -> Vec<Project> {
+fn codegen(directory: &Path, node: &Node) -> impl Iterator<Item = Project> {
     let (schema, documents) = (node.get("schema"), node.get("documents"));
     let outputs = node.get("generates").map_or(&[][..], Node::entries);
     let (own, shared): (Vec<_>, Vec<_>) = outputs
         .iter()
         .map(|(_, output)| output)
         .partition(|output| output.get("schema").is_some());
-    let mut projects = Vec::new();
-    if schema.is_some() && (own.is_empty() || !shared.is_empty()) {
+    let has_shared = schema.is_some() && (own.is_empty() || !shared.is_empty());
+    let shared = has_shared.then(|| {
         let mut all = vec![documents];
         all.extend(shared.iter().map(|output| output.get("documents")));
-        projects.push(Project {
+        Project {
             schema: Patterns::schema(directory, &[schema]),
             documents: Patterns::files(directory, &all),
             directory: directory.to_owned(),
             ..Project::default()
-        });
-    }
-    for output in own {
-        let project = Project {
-            schema: Patterns::schema(directory, &[schema, output.get("schema")]),
-            documents: Patterns::files(directory, &[documents, output.get("documents")]),
-            directory: directory.to_owned(),
-            ..Project::default()
-        };
-        // 同じスキーマから、いくつも書き出すことが多い。
-        if !projects.contains(&project) {
-            projects.push(project);
         }
-        if projects.len() > MAX_PROJECTS {
-            break;
-        }
-    }
-    projects
+    });
+    let own = own.into_iter().map(move |output| Project {
+        schema: Patterns::schema(directory, &[schema, output.get("schema")]),
+        documents: Patterns::files(directory, &[documents, output.get("documents")]),
+        directory: directory.to_owned(),
+        ..Project::default()
+    });
+    shared.into_iter().chain(own)
 }
 
 /// 設定の 1 つの項目に書かれた、ファイルの範囲。
@@ -276,6 +292,10 @@ impl Patterns {
     }
 
     fn add_text(&mut self, directory: &Path, text: &str) {
+        if self.len() >= MAX_PATTERNS {
+            self.has_unknown = true;
+            return;
+        }
         let text = self.expand(text.trim());
         // `git:` と `github:` は、codegen がほかの所から読む。改行があれば、スキーマがじかに書かれている。
         let is_elsewhere = text.contains("://") || text.contains('\n');
@@ -321,6 +341,10 @@ impl Patterns {
             rest = &rest[start + end + 1..];
         }
         expanded + rest
+    }
+
+    fn len(&self) -> usize {
+        self.files.len() + self.globs.len() + self.excluded.len()
     }
 
     /// 書かれたものがすべて、ファイルとして読めたか。

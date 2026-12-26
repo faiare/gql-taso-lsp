@@ -1,5 +1,9 @@
 //! 実装する interface のフィールドが揃っているか。仕様の「IsValidImplementation」。
 
+use std::path::Path;
+
+use foldhash::{HashMap, HashSet};
+
 use super::checker::Checker;
 use super::{Diagnostic, Inserted, Repair};
 use crate::describe::Describer;
@@ -7,9 +11,20 @@ use crate::frameworks::adds_arguments;
 use crate::index::{FieldSummary, InputSummary, Part, TypeEntry, TypeView};
 use crate::locale::localized;
 use crate::syntax::ast::{FieldDefinition, Name, TypeDefinition, TypeKind};
+use crate::text::TextRange;
+
+/// 名前ごとの、重なった宣言のすべて。
+type Fields<'a> = HashMap<&'a str, Vec<Part<'a, FieldSummary>>>;
 
 pub fn check(checker: &Checker) {
+    // 同じ型を分けて書いたものや、同じ interface を実装する型で、数え直さない。
+    let mut own_fields: HashMap<TextRange, &FieldSummary> = HashMap::default();
+    let mut known: HashSet<&str> = HashSet::default();
+    let mut interfaces: HashMap<&str, Fields> = HashMap::default();
     for (node, name) in checker.types() {
+        if checker.is_done() {
+            return;
+        }
         if !matches!(node.kind, TypeKind::Object | TypeKind::Interface) {
             continue;
         }
@@ -36,8 +51,38 @@ pub fn check(checker: &Checker) {
             ancestors(checker, own, entry, *interface);
             missing(checker, node, own, entry, *interface);
         }
-        for field in &node.fields {
-            fields(checker, own, field);
+        let mut above: Vec<&TypeEntry> = Vec::new();
+        for (_, interface) in own.interfaces() {
+            let entry = checker
+                .whole(&interface.name)
+                .filter(|entry| entry.kind() == TypeKind::Interface && entry.name() != own.name());
+            above.extend(entry.filter(|entry| !above.iter().any(|one| one.name() == entry.name())));
+        }
+        if above.is_empty() {
+            continue;
+        }
+        if known.insert(name) {
+            let written = own.fields().filter(|(path, _)| ***path == *checker.path);
+            own_fields.extend(written.map(|(_, field)| (field.name_range, field)));
+        }
+        for entry in above {
+            let expected = interfaces.entry(entry.name()).or_insert_with(|| {
+                let mut fields = Fields::default();
+                for (path, field) in entry.fields() {
+                    fields.entry(&field.name).or_default().push((path, field));
+                }
+                fields
+            });
+            for node in &node.fields {
+                let own = own_fields.get(&node.name.range).copied();
+                let expected = expected.get(checker.tree.text(node.name));
+                let (Some(own), Some(expected)) = (own, expected) else {
+                    continue;
+                };
+                if !own.is_rewritten && !expected.iter().any(|(_, field)| field.is_rewritten) {
+                    field_of(checker, node, own, entry, expected);
+                }
+            }
         }
     }
 }
@@ -52,20 +97,24 @@ fn common<'a, T>(
 ) -> Vec<Part<'a, T>> {
     let items: Vec<Part<T>> = items.collect();
     let definitions: Vec<_> = entry.definitions().collect();
-    let mut found: Vec<Part<T>> = Vec::new();
-    for (path, item) in &items {
-        let is_known = found.iter().any(|(_, known)| name(known) == name(item));
-        // 同じファイルに定義が 2 つあれば、重複の誤りになっている。
-        let is_everywhere = definitions.len() == 1
-            || definitions.iter().all(|definition| {
-                let mut own = items.iter().filter(|(path, _)| **path == definition.path);
-                own.any(|(_, own)| name(own) == name(item))
-            });
-        if !is_known && is_everywhere {
-            found.push((path, item));
-        }
-    }
+    // 同じファイルに定義が 2 つあれば、重複の誤りになっている。
+    let written: HashSet<(&Path, &str)> = if definitions.len() > 1 {
+        let items = items.iter().copied();
+        items.map(|(path, item)| (&**path, name(item))).collect()
+    } else {
+        HashSet::default()
+    };
+    let is_everywhere = |item: &T| {
+        definitions.len() == 1
+            || definitions
+                .iter()
+                .all(|definition| written.contains(&(&*definition.path, name(item))))
+    };
+    let mut known: HashSet<&str> = HashSet::default();
+    let found = items.iter().copied();
     found
+        .filter(|(_, item)| is_everywhere(item) && known.insert(name(item)))
+        .collect()
 }
 
 /// interface の実装する interface も、書かなければならない。
@@ -99,11 +148,11 @@ fn missing(checker: &Checker, node: &TypeDefinition, own: &TypeEntry, entry: &Ty
     if !checker.schema.is_closed() {
         return;
     }
-    let is_missing = |name: &str| !own.fields().any(|(_, field)| *field.name == *name);
+    let written: HashSet<&str> = own.fields().map(|(_, field)| &*field.name).collect();
     let missing = common(entry, entry.fields(), |field| &field.name);
     let missing: Vec<_> = missing
         .into_iter()
-        .filter(|(_, field)| is_missing(&field.name))
+        .filter(|(_, field)| !written.contains(&*field.name))
         .collect();
     if missing.is_empty() {
         return;
@@ -165,41 +214,9 @@ fn insertion(checker: &Checker, node: &TypeDefinition, fields: &[String]) -> (u3
     (at, fields.collect())
 }
 
-/// `node` が、`own` の実装する interface の同じ名前のフィールドに合うか。
-fn fields(checker: &Checker, own: &TypeEntry, node: &FieldDefinition) {
-    let name = checker.tree.text(node.name);
-    // 調べるファイルに書かれたもの。
-    let field = own
-        .fields()
-        .find(|(path, field)| ***path == *checker.path && field.name_range == node.name.range);
-    let Some((_, field)) = field else {
-        return;
-    };
-    if field.is_rewritten {
-        return;
-    }
-    let mut known: Vec<&str> = Vec::new();
-    for (_, interface) in own.interfaces() {
-        if known.contains(&&*interface.name) {
-            continue;
-        }
-        known.push(&interface.name);
-        let Some(entry) = checker.whole(&interface.name) else {
-            continue;
-        };
-        if entry.kind() != TypeKind::Interface || entry.name() == own.name() {
-            continue;
-        }
-        let expected = entry.fields().filter(|(_, field)| *field.name == *name);
-        let expected: Vec<Part<FieldSummary>> = expected.collect();
-        if expected.is_empty() || expected.iter().any(|(_, field)| field.is_rewritten) {
-            continue;
-        }
-        field_of(checker, node, field, entry, &expected);
-    }
-}
-
-/// `expected` は、重なった宣言のすべて。
+/// `node` が、interface `entry` の同じ名前のフィールドに合うか。
+///
+/// `expected` は、その重なった宣言のすべて。
 fn field_of(
     checker: &Checker,
     node: &FieldDefinition,

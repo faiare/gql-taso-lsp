@@ -134,6 +134,11 @@ impl Diagnostic {
     }
 }
 
+/// 1 つのファイルで知らせる数の上限。壊れた大きなファイルで、メモリを使い尽くさない。
+///
+/// VS Code も、1 つのファイルではこの数までしか見せない。
+pub const MAX_FOUND: usize = 1000;
+
 /// 調べるファイル。
 #[derive(Clone, Copy)]
 pub struct Target<'a> {
@@ -171,6 +176,7 @@ pub fn diagnose(target: Target, locale: Locale, cancelled: &AtomicBool) -> Vec<D
     found.extend(uses.unwrap_or_default());
     found.extend(declarations.unwrap_or_default());
     found.sort_by_key(|one| (one.range.start, one.range.end));
+    found.truncate(MAX_FOUND);
     found
 }
 
@@ -248,7 +254,7 @@ fn diagnose_in(
         cycles::check,
     ];
     for rule in rules {
-        if checker.is_cancelled() {
+        if checker.is_done() {
             break;
         }
         rule(&checker);
@@ -259,6 +265,9 @@ fn diagnose_in(
 /// 書かれた所の型だけで決まる規則。
 fn in_place(checker: &Checker) {
     for definition in checker.sound() {
+        if checker.is_done() {
+            return;
+        }
         typed::visit(
             checker.tree,
             checker.schema,

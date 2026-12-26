@@ -95,6 +95,13 @@ extend type Elsewhere { a: Int }
             DefaultRoot,
             "Mutation",
         ),
+        // object でなければ、ルートの型の誤りになる。
+        (
+            "query ($r: Ro$0le) { a }",
+            "Mutation",
+            DefaultRoot,
+            "Mutation",
+        ),
         ("fragment F on Us$0er { id }", "a-b", InvalidName, "a-b"),
         ("fragment F on Us$0er { id }", "", InvalidName, ""),
         ("fragment F on Us$0er { id }", "1a", InvalidName, "1a"),
@@ -170,6 +177,12 @@ fn written_root_types_can_be_renamed() {
     let project = Project::new(&[("s.graphql", schema)]);
     assert_eq!(renamed(&project, "Root").unwrap().edits, project.places);
     assert!(renamed(&project, "Subscription").is_ok());
+    // 宣言のないルートの型を、別の型が引き受けてしまう。
+    let schema = "schema { query: «Query» } type $0A { a: Int }";
+    let project = Project::new(&[("s.graphql", schema)]);
+    let place = project.places[0].clone();
+    let refusal = Refusal::Taken("Query".into(), Some(place));
+    assert_eq!(renamed(&project, "Query"), Err(refusal));
     // ルートの型ではない。
     let schema = "schema { query: Q } type Q { a: Int } type $0Mutation { a: Int }";
     assert!(renamed(&Project::new(&[("s.graphql", schema)]), "M").is_ok());

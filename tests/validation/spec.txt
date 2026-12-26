@@ -1,0 +1,1074 @@
+# GraphQL の仕様の草案（graphql/graphql-spec の spec/Section 5 -- Validation.md、bfcc722b32f4a03fc1f418b23df4408cee97922f）の例のすべて。
+# Attribution: GraphQL Specification, Working Draft (November 2026). OWFa 1.0（THIRD_PARTY_LICENSES）。
+#
+# 1 つの例は `=== 種類 / 節の見出し` で始まる。`schema` は、後のすべての例のスキーマに加え、`own schema` は、同じ節の
+# 例だけで、代わりに使う。`invalid` には、その節の規則の誤りの出る行を `: ` の後に書く。
+# `allowed` は、仕様では誤りだが、わざと正しいとみなすもの。
+
+=== schema / Validation
+type Query {
+  dog: Dog
+  findDog(searchBy: FindDogInput): Dog
+}
+
+type Mutation {
+  addPet(pet: PetInput!): Pet
+  addPets(pets: [PetInput!]!): [Pet]
+}
+
+enum DogCommand {
+  SIT
+  DOWN
+  HEEL
+}
+
+type Dog implements Pet {
+  name: String!
+  nickname: String
+  barkVolume: Int
+  doesKnowCommand(dogCommand: DogCommand!): Boolean!
+  isHouseTrained(atOtherHomes: Boolean): Boolean!
+  owner: Human
+}
+
+interface Sentient {
+  name: String!
+}
+
+interface Pet {
+  name: String!
+}
+
+type Alien implements Sentient {
+  name: String!
+  homePlanet: String
+}
+
+type Human implements Sentient {
+  name: String!
+  pets: [Pet!]
+}
+
+enum CatCommand {
+  JUMP
+}
+
+type Cat implements Pet {
+  name: String!
+  nickname: String
+  doesKnowCommand(catCommand: CatCommand!): Boolean!
+  meowVolume: Int
+}
+
+union CatOrDog = Cat | Dog
+union DogOrHuman = Dog | Human
+union HumanOrAlien = Human | Alien
+
+input FindDogInput {
+  name: String
+  owner: String
+}
+
+input CatInput {
+  name: String!
+  nickname: String
+  meowVolume: Int
+}
+
+input DogInput {
+  name: String!
+  nickname: String
+  barkVolume: Int
+}
+
+input PetInput @oneOf {
+  cat: CatInput
+  dog: DogInput
+}
+
+=== allowed / Executable Definitions
+query getDogName {
+  dog {
+    name
+    color
+  }
+}
+
+extend type Dog {
+  color: String
+}
+
+=== own schema / Operation Type Existence
+type Query {
+  hello: String
+}
+
+=== valid / Operation Type Existence
+query helloQuery {
+  hello
+}
+
+=== invalid / Operation Type Existence: 1
+mutation goodbyeMutation {
+  goodbye
+}
+
+=== valid / Operation Name Uniqueness
+query getDogName {
+  dog {
+    name
+  }
+}
+
+query getOwnerName {
+  dog {
+    owner {
+      name
+    }
+  }
+}
+
+=== invalid / Operation Name Uniqueness: 7
+query getName {
+  dog {
+    name
+  }
+}
+
+query getName {
+  dog {
+    owner {
+      name
+    }
+  }
+}
+
+=== invalid / Operation Name Uniqueness: 7
+query dogOperation {
+  dog {
+    name
+  }
+}
+
+mutation dogOperation {
+  mutateDog {
+    id
+  }
+}
+
+=== valid / Lone Anonymous Operation
+{
+  dog {
+    name
+  }
+}
+
+=== invalid / Lone Anonymous Operation: 1
+{
+  dog {
+    name
+  }
+}
+
+query getName {
+  dog {
+    owner {
+      name
+    }
+  }
+}
+
+=== valid / Single Root Field
+subscription sub {
+  newMessage {
+    body
+    sender
+  }
+}
+
+=== valid / Single Root Field
+subscription sub {
+  ...newMessageFields
+}
+
+fragment newMessageFields on Subscription {
+  newMessage {
+    body
+    sender
+  }
+}
+
+=== invalid / Single Root Field: 6
+subscription sub {
+  newMessage {
+    body
+    sender
+  }
+  disallowedSecondRootField
+}
+
+=== invalid / Single Root Field: 10
+subscription sub {
+  ...multipleSubscriptions
+}
+
+fragment multipleSubscriptions on Subscription {
+  newMessage {
+    body
+    sender
+  }
+  disallowedSecondRootField
+}
+
+=== invalid / Single Root Field: 2 6
+subscription requiredRuntimeValidation($bool: Boolean!) {
+  newMessage @include(if: $bool) {
+    body
+    sender
+  }
+  disallowedSecondRootField @skip(if: $bool)
+}
+
+=== invalid / Single Root Field: 2
+subscription sub {
+  __typename
+}
+
+=== invalid / Field Selections: 2 6
+fragment fieldNotDefined on Dog {
+  meowVolume
+}
+
+fragment aliasedLyingFieldTargetNotDefined on Dog {
+  barkVolume: kawVolume
+}
+
+=== valid / Field Selections
+fragment interfaceFieldSelection on Pet {
+  name
+}
+
+=== invalid / Field Selections: 2
+fragment definedOnImplementersButNotInterface on Pet {
+  nickname
+}
+
+=== valid / Field Selections
+fragment inDirectFieldSelectionOnUnion on CatOrDog {
+  __typename
+  ... on Pet {
+    name
+  }
+  ... on Dog {
+    barkVolume
+  }
+}
+
+=== invalid / Field Selections: 2 3
+fragment directFieldSelectionOnUnion on CatOrDog {
+  name
+  barkVolume
+}
+
+=== valid / Field Selection Merging
+fragment mergeIdenticalFields on Dog {
+  name
+  name
+}
+
+fragment mergeIdenticalAliasesAndFields on Dog {
+  otherName: name
+  otherName: name
+}
+
+=== invalid / Field Selection Merging: 3
+fragment conflictingBecauseAlias on Dog {
+  name: nickname
+  name
+}
+
+=== valid / Field Selection Merging
+fragment mergeIdenticalFieldsWithIdenticalArgs on Dog {
+  doesKnowCommand(dogCommand: SIT)
+  doesKnowCommand(dogCommand: SIT)
+}
+
+fragment mergeIdenticalFieldsWithIdenticalValues on Dog {
+  doesKnowCommand(dogCommand: $dogCommand)
+  doesKnowCommand(dogCommand: $dogCommand)
+}
+
+=== invalid / Field Selection Merging: 3 8 13 18
+fragment conflictingArgsOnValues on Dog {
+  doesKnowCommand(dogCommand: SIT)
+  doesKnowCommand(dogCommand: HEEL)
+}
+
+fragment conflictingArgsValueAndVar on Dog {
+  doesKnowCommand(dogCommand: SIT)
+  doesKnowCommand(dogCommand: $dogCommand)
+}
+
+fragment conflictingArgsWithVars on Dog {
+  doesKnowCommand(dogCommand: $varOne)
+  doesKnowCommand(dogCommand: $varTwo)
+}
+
+fragment differingArgs on Dog {
+  doesKnowCommand(dogCommand: SIT)
+  doesKnowCommand
+}
+
+=== valid / Field Selection Merging
+fragment safeDifferingFields on Pet {
+  ... on Dog {
+    volume: barkVolume
+  }
+  ... on Cat {
+    volume: meowVolume
+  }
+}
+
+fragment safeDifferingArgs on Pet {
+  ... on Dog {
+    doesKnowCommand(dogCommand: SIT)
+  }
+  ... on Cat {
+    doesKnowCommand(catCommand: JUMP)
+  }
+}
+
+=== invalid / Field Selection Merging: 6
+fragment conflictingDifferingResponses on Pet {
+  ... on Dog {
+    someValue: nickname
+  }
+  ... on Cat {
+    someValue: meowVolume
+  }
+}
+
+=== valid / Leaf Field Selections
+fragment scalarSelection on Dog {
+  barkVolume
+}
+
+=== invalid / Leaf Field Selections: 2
+fragment scalarSelectionsNotAllowedOnInt on Dog {
+  barkVolume {
+    sinceWhen
+  }
+}
+
+=== invalid / Leaf Field Selections: 2
+fragment scalarEmptySelectionsNotAllowedOnInt on Dog {
+  barkVolume {}
+}
+
+=== schema / Leaf Field Selections
+extend type Query {
+  human: Human
+  pet: Pet
+  catOrDog: CatOrDog
+}
+
+=== invalid / Leaf Field Selections: 2 6 10
+query directQueryOnObjectWithoutSubFields {
+  human
+}
+
+query directQueryOnInterfaceWithoutSubFields {
+  pet
+}
+
+query directQueryOnUnionWithoutSubFields {
+  catOrDog
+}
+
+=== valid / Leaf Field Selections
+query directQueryOnObjectWithSubFields {
+  human {
+    name
+  }
+}
+
+=== valid / Leaf Field Selections
+query directQueryOnObjectWithEmptySelection {
+  human {}
+}
+
+=== valid / Argument Names
+fragment argOnRequiredArg on Dog {
+  doesKnowCommand(dogCommand: SIT)
+}
+
+fragment argOnOptional on Dog {
+  isHouseTrained(atOtherHomes: true) @include(if: true)
+}
+
+=== invalid / Argument Names: 2
+fragment invalidArgName on Dog {
+  doesKnowCommand(command: CLEAN_UP_HOUSE)
+}
+
+=== invalid / Argument Names: 2
+fragment invalidArgName on Dog {
+  isHouseTrained(atOtherHomes: true) @include(unless: false)
+}
+
+=== schema / Argument Names
+type Arguments {
+  multipleRequirements(x: Int!, y: Int!): Int!
+  booleanArgField(booleanArg: Boolean): Boolean
+  floatArgField(floatArg: Float): Float
+  intArgField(intArg: Int): Int
+  nonNullBooleanArgField(nonNullBooleanArg: Boolean!): Boolean!
+  booleanListArgField(booleanListArg: [Boolean]!): [Boolean]
+  optionalNonNullBooleanArgField(optionalBooleanArg: Boolean! = false): Boolean!
+}
+
+extend type Query {
+  arguments: Arguments
+}
+
+=== valid / Argument Names
+fragment multipleArgs on Arguments {
+  multipleRequirements(x: 1, y: 2)
+}
+
+fragment multipleArgsReverseOrder on Arguments {
+  multipleRequirements(y: 2, x: 1)
+}
+
+=== valid / Required Arguments
+fragment goodBooleanArg on Arguments {
+  booleanArgField(booleanArg: true)
+}
+
+fragment goodNonNullArg on Arguments {
+  nonNullBooleanArgField(nonNullBooleanArg: true)
+}
+
+=== valid / Required Arguments
+fragment goodBooleanArgDefault on Arguments {
+  booleanArgField
+}
+
+=== invalid / Required Arguments: 2
+fragment missingRequiredArg on Arguments {
+  nonNullBooleanArgField
+}
+
+=== invalid / Required Arguments: 2
+fragment missingRequiredArg on Arguments {
+  nonNullBooleanArgField(nonNullBooleanArg: null)
+}
+
+=== valid / Fragment Name Uniqueness
+{
+  dog {
+    ...fragmentOne
+    ...fragmentTwo
+  }
+}
+
+fragment fragmentOne on Dog {
+  name
+}
+
+fragment fragmentTwo on Dog {
+  owner {
+    name
+  }
+}
+
+=== invalid / Fragment Name Uniqueness: 11
+{
+  dog {
+    ...fragmentOne
+  }
+}
+
+fragment fragmentOne on Dog {
+  name
+}
+
+fragment fragmentOne on Dog {
+  owner {
+    name
+  }
+}
+
+=== valid / Fragment Spread Type Existence
+fragment correctType on Dog {
+  name
+}
+
+fragment inlineFragment on Dog {
+  ... on Dog {
+    name
+  }
+}
+
+fragment inlineFragment2 on Dog {
+  ... @include(if: true) {
+    name
+  }
+}
+
+=== invalid / Fragment Spread Type Existence: 1 6
+fragment notOnExistingType on NotInSchema {
+  name
+}
+
+fragment inlineNotExistingType on Dog {
+  ... on NotInSchema {
+    name
+  }
+}
+
+=== valid / Fragments on Object, Interface or Union Types
+fragment fragOnObject on Dog {
+  name
+}
+
+fragment fragOnInterface on Pet {
+  name
+}
+
+fragment fragOnUnion on CatOrDog {
+  ... on Dog {
+    name
+  }
+}
+
+=== invalid / Fragments on Object, Interface or Union Types: 1 6
+fragment fragOnScalar on Int {
+  something
+}
+
+fragment inlineFragOnScalar on Dog {
+  ... on Boolean {
+    somethingElse
+  }
+}
+
+=== invalid / Fragments Must Be Used: 1
+fragment nameFragment on Dog { # unused
+  name
+}
+
+{
+  dog {
+    name
+  }
+}
+
+=== invalid / Fragment Spread Target Defined: 3
+{
+  dog {
+    ...undefinedFragment
+  }
+}
+
+=== invalid / Fragment Spreads Must Not Form Cycles: 9 14
+{
+  dog {
+    ...nameFragment
+  }
+}
+
+fragment nameFragment on Dog {
+  name
+  ...barkVolumeFragment
+}
+
+fragment barkVolumeFragment on Dog {
+  barkVolume
+  ...nameFragment
+}
+
+=== valid / Fragment Spreads Must Not Form Cycles
+{
+  dog {
+    name
+    barkVolume
+    name
+    barkVolume
+    name
+    barkVolume
+    name
+    # forever...
+  }
+}
+
+=== invalid / Fragment Spreads Must Not Form Cycles: 10 17
+{
+  dog {
+    ...dogFragment
+  }
+}
+
+fragment dogFragment on Dog {
+  name
+  owner {
+    ...ownerFragment
+  }
+}
+
+fragment ownerFragment on Human {
+  name
+  pets {
+    ...dogFragment
+  }
+}
+
+=== valid / Object Spreads in Object Scope
+fragment dogFragment on Dog {
+  ... on Dog {
+    barkVolume
+  }
+}
+
+=== invalid / Object Spreads in Object Scope: 2
+fragment catInDogFragmentInvalid on Dog {
+  ... on Cat {
+    meowVolume
+  }
+}
+
+=== valid / Abstract Spreads in Object Scope
+fragment petNameFragment on Pet {
+  name
+}
+
+fragment interfaceWithinObjectFragment on Dog {
+  ...petNameFragment
+}
+
+=== valid / Abstract Spreads in Object Scope
+fragment catOrDogNameFragment on CatOrDog {
+  ... on Cat {
+    meowVolume
+  }
+}
+
+fragment unionWithObjectFragment on Dog {
+  ...catOrDogNameFragment
+}
+
+=== valid / Object Spreads in Abstract Scope
+fragment petFragment on Pet {
+  name
+  ... on Dog {
+    barkVolume
+  }
+}
+
+fragment catOrDogFragment on CatOrDog {
+  ... on Cat {
+    meowVolume
+  }
+}
+
+=== invalid / Object Spreads in Abstract Scope: 2 8
+fragment sentientFragment on Sentient {
+  ... on Dog {
+    barkVolume
+  }
+}
+
+fragment humanOrAlienFragment on HumanOrAlien {
+  ... on Cat {
+    meowVolume
+  }
+}
+
+=== valid / Abstract Spreads in Abstract Scope
+fragment unionWithInterface on Pet {
+  ...dogOrHumanFragment
+}
+
+fragment dogOrHumanFragment on DogOrHuman {
+  ... on Dog {
+    barkVolume
+  }
+}
+
+=== invalid / Abstract Spreads in Abstract Scope: 2
+fragment nonIntersectingInterfaces on Pet {
+  ...sentientFragment
+}
+
+fragment sentientFragment on Sentient {
+  name
+}
+
+=== valid / Abstract Spreads in Abstract Scope
+interface Node {
+  id: ID!
+}
+
+interface Resource implements Node {
+  id: ID!
+  url: String
+}
+
+fragment interfaceWithInterface on Node {
+  ...resourceFragment
+}
+
+fragment resourceFragment on Resource {
+  url
+}
+
+=== valid / Values of Correct Type
+fragment goodBooleanArg on Arguments {
+  booleanArgField(booleanArg: true)
+}
+
+fragment coercedIntIntoFloatArg on Arguments {
+  # Note: The input coercion rules for Float allow Int literals.
+  floatArgField(floatArg: 123)
+}
+
+query goodComplexDefaultValue($search: FindDogInput = { name: "Fido" }) {
+  findDog(searchBy: $search) {
+    name
+  }
+}
+
+mutation addPet($pet: PetInput! = { cat: { name: "Brontie" } }) {
+  addPet(pet: $pet) {
+    name
+  }
+}
+
+=== invalid / Values of Correct Type: 2 6 12 18 24
+fragment stringIntoInt on Arguments {
+  intArgField(intArg: "123")
+}
+
+query badComplexValue {
+  findDog(searchBy: { name: 123 }) {
+    name
+  }
+}
+
+mutation oneOfWithNoFields {
+  addPet(pet: {}) {
+    name
+  }
+}
+
+mutation oneOfWithTwoFields($dog: DogInput) {
+  addPet(pet: { cat: { name: "Brontie" }, dog: $dog }) {
+    name
+  }
+}
+
+mutation listOfOneOfWithNullableVariable($dog: DogInput) {
+  addPets(pets: [{ dog: $dog }]) {
+    name
+  }
+}
+
+=== valid / Input Object Field Names
+{
+  findDog(searchBy: { name: "Fido" }) {
+    name
+  }
+}
+
+=== invalid / Input Object Field Names: 2
+{
+  findDog(searchBy: { favoriteCookieFlavor: "Bacon" }) {
+    name
+  }
+}
+
+=== invalid / Input Object Field Uniqueness: 2
+{
+  field(arg: { field: true, field: false })
+}
+
+=== invalid / Directives Are in Valid Locations: 1
+query @skip(if: $foo) {
+  field
+}
+
+=== invalid / Directives Are Unique per Location: 2
+query ($foo: Boolean = true, $bar: Boolean = false) {
+  field @skip(if: $foo) @skip(if: $bar)
+}
+
+=== valid / Directives Are Unique per Location
+query ($foo: Boolean = true, $bar: Boolean = false) {
+  field @skip(if: $foo) {
+    subfieldA
+  }
+  field @skip(if: $bar) {
+    subfieldB
+  }
+}
+
+=== invalid / Variable Uniqueness: 1
+query houseTrainedQuery($atOtherHomes: Boolean, $atOtherHomes: Boolean) {
+  dog {
+    isHouseTrained(atOtherHomes: $atOtherHomes)
+  }
+}
+
+=== valid / Variable Uniqueness
+query A($atOtherHomes: Boolean) {
+  ...HouseTrainedFragment
+}
+
+query B($atOtherHomes: Boolean) {
+  ...HouseTrainedFragment
+}
+
+fragment HouseTrainedFragment on Query {
+  dog {
+    isHouseTrained(atOtherHomes: $atOtherHomes)
+  }
+}
+
+=== schema / Variables Are Input Types
+extend type Query {
+  booleanList(booleanListArg: [Boolean!]): Boolean
+}
+
+=== valid / Variables Are Input Types
+query takesBoolean($atOtherHomes: Boolean) {
+  dog {
+    isHouseTrained(atOtherHomes: $atOtherHomes)
+  }
+}
+
+query takesComplexInput($search: FindDogInput) {
+  findDog(searchBy: $search) {
+    name
+  }
+}
+
+query TakesListOfBooleanBang($booleans: [Boolean!]) {
+  booleanList(booleanListArg: $booleans)
+}
+
+=== invalid / Variables Are Input Types: 1 5 9 13
+query takesCat($cat: Cat) {
+  # ...
+}
+
+query takesDogBang($dog: Dog!) {
+  # ...
+}
+
+query takesListOfPet($pets: [Pet]) {
+  # ...
+}
+
+query takesCatOrDog($catOrDog: CatOrDog) {
+  # ...
+}
+
+=== valid / All Variable Uses Defined
+query variableIsDefined($atOtherHomes: Boolean) {
+  dog {
+    isHouseTrained(atOtherHomes: $atOtherHomes)
+  }
+}
+
+=== invalid / All Variable Uses Defined: 3
+query variableIsNotDefined {
+  dog {
+    isHouseTrained(atOtherHomes: $atOtherHomes)
+  }
+}
+
+=== valid / All Variable Uses Defined
+query variableIsDefinedUsedInSingleFragment($atOtherHomes: Boolean) {
+  dog {
+    ...isHouseTrainedFragment
+  }
+}
+
+fragment isHouseTrainedFragment on Dog {
+  isHouseTrained(atOtherHomes: $atOtherHomes)
+}
+
+=== invalid / All Variable Uses Defined: 8
+query variableIsNotDefinedUsedInSingleFragment {
+  dog {
+    ...isHouseTrainedFragment
+  }
+}
+
+fragment isHouseTrainedFragment on Dog {
+  isHouseTrained(atOtherHomes: $atOtherHomes)
+}
+
+=== invalid / All Variable Uses Defined: 12
+query variableIsNotDefinedUsedInNestedFragment {
+  dog {
+    ...outerHouseTrainedFragment
+  }
+}
+
+fragment outerHouseTrainedFragment on Dog {
+  ...isHouseTrainedFragment
+}
+
+fragment isHouseTrainedFragment on Dog {
+  isHouseTrained(atOtherHomes: $atOtherHomes)
+}
+
+=== valid / All Variable Uses Defined
+query houseTrainedQueryOne($atOtherHomes: Boolean) {
+  dog {
+    ...isHouseTrainedFragment
+  }
+}
+
+query houseTrainedQueryTwo($atOtherHomes: Boolean) {
+  dog {
+    ...isHouseTrainedFragment
+  }
+}
+
+fragment isHouseTrainedFragment on Dog {
+  isHouseTrained(atOtherHomes: $atOtherHomes)
+}
+
+=== invalid / All Variable Uses Defined: 14
+query houseTrainedQueryOne($atOtherHomes: Boolean) {
+  dog {
+    ...isHouseTrainedFragment
+  }
+}
+
+query houseTrainedQueryTwoNotDefined {
+  dog {
+    ...isHouseTrainedFragment
+  }
+}
+
+fragment isHouseTrainedFragment on Dog {
+  isHouseTrained(atOtherHomes: $atOtherHomes)
+}
+
+=== invalid / All Variables Used: 1
+query variableUnused($atOtherHomes: Boolean) {
+  dog {
+    isHouseTrained
+  }
+}
+
+=== valid / All Variables Used
+query variableUsedInFragment($atOtherHomes: Boolean) {
+  dog {
+    ...isHouseTrainedFragment
+  }
+}
+
+fragment isHouseTrainedFragment on Dog {
+  isHouseTrained(atOtherHomes: $atOtherHomes)
+}
+
+=== invalid / All Variables Used: 1
+query variableNotUsedWithinFragment($atOtherHomes: Boolean) {
+  dog {
+    ...isHouseTrainedWithoutVariableFragment
+  }
+}
+
+fragment isHouseTrainedWithoutVariableFragment on Dog {
+  isHouseTrained
+}
+
+=== invalid / All Variables Used: 7
+query queryWithUsedVar($atOtherHomes: Boolean) {
+  dog {
+    ...isHouseTrainedFragment
+  }
+}
+
+query queryWithExtraVar($atOtherHomes: Boolean, $extra: Int) {
+  dog {
+    ...isHouseTrainedFragment
+  }
+}
+
+fragment isHouseTrainedFragment on Dog {
+  isHouseTrained(atOtherHomes: $atOtherHomes)
+}
+
+=== invalid / All Variable Usages Are Allowed: 3
+query intCannotGoIntoBoolean($intArg: Int) {
+  arguments {
+    booleanArgField(booleanArg: $intArg)
+  }
+}
+
+=== invalid / All Variable Usages Are Allowed: 3
+query booleanListCannotGoIntoBoolean($booleanListArg: [Boolean]) {
+  arguments {
+    booleanArgField(booleanArg: $booleanListArg)
+  }
+}
+
+=== invalid / All Variable Usages Are Allowed: 3
+query booleanArgQuery($booleanArg: Boolean) {
+  arguments {
+    nonNullBooleanArgField(nonNullBooleanArg: $booleanArg)
+  }
+}
+
+=== valid / All Variable Usages Are Allowed
+query nonNullListToList($nonNullBooleanList: [Boolean]!) {
+  arguments {
+    booleanListArgField(booleanListArg: $nonNullBooleanList)
+  }
+}
+
+=== invalid / All Variable Usages Are Allowed: 3
+query listToNonNullList($booleanList: [Boolean]) {
+  arguments {
+    booleanListArgField(booleanListArg: $booleanList)
+  }
+}
+
+=== valid / All Variable Usages Are Allowed
+mutation addCat($cat: CatInput!) {
+  addPet(pet: { cat: $cat }) {
+    name
+  }
+}
+
+mutation addCatWithDefault($cat: CatInput! = { name: "Brontie" }) {
+  addPet(pet: { cat: $cat }) {
+    name
+  }
+}
+
+=== invalid / All Variable Usages Are Allowed: 2
+mutation addNullableCat($cat: CatInput) {
+  addPet(pet: { cat: $cat }) {
+    name
+  }
+}
+
+=== valid / All Variable Usages Are Allowed
+query booleanArgQueryWithDefault($booleanArg: Boolean) {
+  arguments {
+    optionalNonNullBooleanArgField(optionalBooleanArg: $booleanArg)
+  }
+}
+
+=== valid / All Variable Usages Are Allowed
+query booleanArgQueryWithDefault($booleanArg: Boolean = true) {
+  arguments {
+    nonNullBooleanArgField(nonNullBooleanArg: $booleanArg)
+  }
+}

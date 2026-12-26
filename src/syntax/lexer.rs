@@ -281,9 +281,14 @@ impl Lexer<'_> {
                 None
             }
             _ => {
-                let character = self.source[start..].chars().next();
-                self.at += character.map_or(1, char::len_utf8);
-                self.at = self.at.min(self.bytes.len());
+                // バイナリのファイルでは、NUL や置き換え文字が何百万も続く。
+                let rest = &self.source[start..];
+                let character = rest.chars().next();
+                let same = rest.len()
+                    - rest
+                        .trim_start_matches(|next| Some(next) == character)
+                        .len();
+                self.at = (start + same).min(self.bytes.len());
                 self.error(start, ErrorKind::UnexpectedCharacter);
                 Some(Kind::Invalid)
             }

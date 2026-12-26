@@ -1,6 +1,6 @@
 //! 構文の誤りの文。
 
-use super::Diagnostic;
+use super::{Diagnostic, MAX_FOUND};
 use crate::locale::{Locale, localized};
 use crate::syntax::{ErrorKind, Expected, SyntaxError, Tree};
 
@@ -8,7 +8,7 @@ use crate::syntax::{ErrorKind, Expected, SyntaxError, Tree};
 const CODE: &str = "syntax";
 
 pub fn diagnose(tree: &Tree, locale: Locale) -> Vec<Diagnostic> {
-    let errors = tree.errors.iter();
+    let errors = tree.errors.iter().take(MAX_FOUND);
     errors
         .map(|error| Diagnostic::error(error.range, CODE, message(tree, error, locale)))
         .collect()

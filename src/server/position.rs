@@ -48,8 +48,11 @@ impl Encoding {
         let Some(start) = line_start(text.as_bytes(), position.line as usize) else {
             return text.len();
         };
-        let line = text[start..].split('\n').next().unwrap_or_default();
-        let line = line.trim_end_matches('\r');
+        let rest = &text[start..];
+        let line = match rest.split_once('\n') {
+            Some((line, _)) => line.strip_suffix('\r').unwrap_or(line),
+            None => rest,
+        };
         let mut column = 0;
         for (at, character) in line.char_indices() {
             column += self.units(character);
@@ -250,6 +253,18 @@ mod tests {
         // UTF-8 の文字の途中。
         let middle = Encoding::Utf8.offset(TEXT, Position::new(1, 3));
         assert_eq!(middle, TEXT.find('あ').unwrap());
+    }
+
+    /// 改行の一部でない `\r` は、行の中の文字。後ろにも置ける。
+    #[test]
+    fn carriage_returns_without_a_newline_are_characters() {
+        for text in ["a\r", "a\r\rb", "a\r\r\nb"] {
+            let end = text.find("\r\n").unwrap_or(text.len());
+            for at in 0..=end {
+                let position = Encoding::Utf16.position(text.as_bytes(), at);
+                assert_eq!(Encoding::Utf16.offset(text, position), at, "{text:?} {at}");
+            }
+        }
     }
 
     #[test]

@@ -289,7 +289,7 @@ fn broken_documents_are_read_in_linear_time() {
     let tree = parse(&format!("{types} type {{"));
     assert_eq!(tree.document.definitions.len(), 20_001);
     assert_eq!(parse(&"\"a\" ".repeat(100_000)).errors.len(), 100_000);
-    let tree = parse(&format!("{{{}", "?".repeat(100_000)));
+    let tree = parse(&format!("{{{}", "? ".repeat(100_000)));
     assert_eq!(tree.errors.len(), 100_001);
     assert!(start.elapsed().as_secs() < 5);
 }

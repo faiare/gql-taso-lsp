@@ -3,7 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{BufReader, Read as _, Write as _};
-use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::fd::OwnedFd as Owned;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as Owned;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -109,7 +112,7 @@ impl Client {
     /// サーバーへの入力を閉じる。
     pub fn close_input(&mut self) {
         let (_, writer) = std::io::pipe().unwrap();
-        self.input = OwnedFd::from(writer).into();
+        self.input = Owned::from(writer).into();
     }
 
     pub fn notify(&mut self, method: &str, params: &Value) {
@@ -406,7 +409,11 @@ pub fn uri(path: &Path) -> String {
         return path.to_str().unwrap().to_owned();
     }
     let mut uri = String::from("file://");
-    for byte in path.to_str().unwrap().bytes() {
+    let mut path = path.to_str().unwrap().to_owned();
+    if cfg!(windows) {
+        path = format!("/{}", path.replace('\\', "/"));
+    }
+    for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
             uri.push(char::from(byte));
         } else {
