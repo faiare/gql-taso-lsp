@@ -100,6 +100,17 @@ fn types_that_refer_to_each_other_are_checked_quickly() {
 }
 
 #[test]
+fn types_with_many_fields_are_checked_quickly() {
+    let fields = many("  f#: Int\n", 20_000);
+    let source = format!(
+        "interface I {{\n{fields}}}\ntype A implements I {{\n{fields}}}\ntype Query {{\n{fields}}}\n"
+    );
+    assert_eq!(count(&[("a.graphql", &source)]), 0);
+    let parts = "extend type A { a: Int }\n".repeat(5000);
+    count(&[("a.graphql", &parts)]);
+}
+
+#[test]
 fn repeated_declarations_are_searched_quickly() {
     let schema = "type T { a: Int }\n".repeat(20_000);
     let project = Project::new(&[("s.graphql", &(schema + "type Query { $0a: T }"))]);
