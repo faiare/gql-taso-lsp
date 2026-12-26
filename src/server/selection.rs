@@ -19,7 +19,7 @@ pub fn answer(snapshot: &Snapshot, path: &Path, asked: &[Position], client: Clie
     };
     let offsets = asked.iter();
     let offsets = offsets.map(|position| client.encoding.at(&tree.source, *position));
-    let found: Vec<_> = offsets.map(|offset| ranges(&tree, offset)).collect();
+    let found = ranges(&tree, &offsets.collect::<Vec<_>>());
     if found.iter().all(Vec::is_empty) {
         return Value::Null;
     }

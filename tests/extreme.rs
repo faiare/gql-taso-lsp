@@ -13,6 +13,7 @@ use gql_taso_lsp::locale::Locale;
 use gql_taso_lsp::project::load;
 use gql_taso_lsp::references::find;
 use gql_taso_lsp::resolve::at;
+use gql_taso_lsp::selection::ranges;
 use support::{Files, Project, index, parse, parse_as, path};
 
 mod support;
@@ -174,6 +175,19 @@ fn a_configuration_cannot_multiply_its_files() {
     let path = Path::new("/p/.graphqlrc");
     let config = within("braces", || Config::read(path, &source)).unwrap();
     assert_eq!(config.content, Content::Unreadable);
+}
+
+#[test]
+fn many_places_are_selected_quickly() {
+    let tree = parse(&format!(
+        "{{ {}}}\n{}",
+        "a ".repeat(100_000),
+        "# b\n".repeat(100_000)
+    ));
+    let offsets: Vec<u32> = (0..600_000).step_by(60).collect();
+    let found = within("selection", || ranges(&tree, &offsets));
+    assert_eq!(found.len(), offsets.len());
+    assert!(found.iter().all(|ranges| ranges.len() > 1));
 }
 
 /// 開くと、書く相手が現れるまで返らない。

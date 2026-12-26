@@ -436,7 +436,7 @@ fn ranges_grow_up_to_the_document() {
     let tree = embedded("a.ts", source);
     let shown = |needle: &str| {
         let offset = source.find(needle).unwrap() as u32;
-        let found = ranges(&tree, offset).into_iter();
+        let found = ranges(&tree, &[offset]).remove(0).into_iter();
         found.map(|range| range.of(source)).collect::<Vec<_>>()
     };
     assert_eq!(shown("b }"), ["b", "{ b }"]);
