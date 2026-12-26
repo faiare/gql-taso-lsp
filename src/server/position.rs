@@ -103,7 +103,33 @@ impl Encoding {
         };
         let start = self.offset(text, range.start);
         let end = self.offset(text, range.end).max(start);
-        text.replace_range(start..end, &change.text);
+        let left = self.half(text, start, range.start);
+        let right = self.half(text, end, range.end);
+        if left.is_none() && right.is_none() {
+            text.replace_range(start..end, &change.text);
+            return;
+        }
+        // 相手には、消していない片側が残っている。除くと、行の後ろの列がずれる。
+        let mut new: Vec<u16> = left.map(|[first, _]| first).into_iter().collect();
+        new.extend(change.text.encode_utf16());
+        new.extend(right.map(|[_, second]| second));
+        let end = end + right.map_or(0, |_| '\u{10000}'.len_utf8());
+        text.replace_range(start..end, &String::from_utf16_lossy(&new));
+    }
+
+    /// `position` が、`offset` から始まる文字の途中なら、その文字の UTF-16 での 2 つの片側。
+    fn half(self, text: &str, offset: usize, position: Position) -> Option<[u16; 2]> {
+        let character = text[offset..].chars().next()?;
+        if self != Self::Utf16 || character.len_utf16() != 2 {
+            return None;
+        }
+        let start = self.position(text.as_bytes(), offset);
+        let is_inside = start.line == position.line && start.character < position.character;
+        is_inside.then(|| {
+            let mut halves = [0; 2];
+            character.encode_utf16(&mut halves);
+            halves
+        })
     }
 }
 
@@ -219,6 +245,24 @@ mod tests {
             for pair in ends.windows(2) {
                 let range = TextRange::at(pair[0], pair[1] - pair[0]);
                 assert_eq!(positions.range(range), encoding.range(&source, range));
+            }
+        }
+    }
+
+    /// UTF-16 の相手は、絵文字の途中も範囲の端にできる。UTF-16 の並びで同じ編集をした結果と比べる。
+    #[test]
+    fn halves_of_characters_are_edited() {
+        let line = "a😀😀あ";
+        let units: Vec<u16> = line.encode_utf16().collect();
+        for (start, end) in (0..=units.len()).flat_map(|end| (0..=end).map(move |at| (at, end))) {
+            for new in ["", "b", "😀"] {
+                let mut expected = units.clone();
+                expected.splice(start..end, new.encode_utf16());
+                let mut text = format!("\n{line}\nc");
+                let [from, to] = [start, end].map(|column| u32::try_from(column).unwrap());
+                Encoding::Utf16.apply(&mut text, &change(Some([1, from, 1, to]), new));
+                let expected = format!("\n{}\nc", String::from_utf16_lossy(&expected));
+                assert_eq!(text, expected, "{start}..{end} {new}");
             }
         }
     }
