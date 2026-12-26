@@ -70,8 +70,7 @@ impl Opened {
         let places = places.iter().map(|place| {
             let source = Disk.text(&place.path).unwrap();
             let line = source[..place.range.start as usize].matches('\n').count() + 1;
-            let path = place.path.strip_prefix(&self.root).unwrap();
-            format!("{}:{line}", path.display())
+            format!("{}:{line}", support::relative(&self.root, &place.path))
         });
         places.collect()
     }

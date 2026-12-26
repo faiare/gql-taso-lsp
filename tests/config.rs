@@ -10,7 +10,7 @@ use gql_taso_lsp::index::{Index, Role, summarize};
 use gql_taso_lsp::project::{is_ignored, load, reload};
 
 mod support;
-use support::{fixture, parse};
+use support::{fixture, parse, relative};
 
 /// `files` の書かれた、新しいディレクトリ。
 fn root(name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -60,10 +60,7 @@ fn neighbors(index: &Index, root: &Path, path: &str) -> Vec<String> {
         let mut schemas = schemas.iter();
         schemas.any(|other| own.iter().any(|own| Arc::ptr_eq(own.schema, other.schema)))
     });
-    let names = found.map(|path| path.strip_prefix(root).unwrap_or(path));
-    names
-        .map(|name| name.to_str().unwrap().to_owned())
-        .collect()
+    found.map(|path| relative(root, path)).collect()
 }
 
 #[test]
@@ -439,8 +436,7 @@ fn edits_reach_only_what_they_change() {
     // `documents` のファイルに書かれた型は、スキーマに入らない。
     index.set(&shop, summarize(&parse("type New { a: Int }")));
     assert!(index.schema(&shop).ty("New").is_none());
-    let shared = root.join("../packages/shared/scalars.graphql");
-    let shared = fs::canonicalize(shared).unwrap();
+    let shared = root.with_file_name("packages/shared/scalars.graphql");
     index.set(&shared, summarize(&parse("scalar Date")));
     for path in [&shop, &admin] {
         assert!(index.schema(path).ty("Date").is_some());
@@ -631,12 +627,8 @@ fn nearby_schemas_of_other_projects_are_not_used() {
 }
 
 fn indexed(index: &Index, root: &Path) -> Vec<String> {
-    let names = index
-        .files()
-        .map(|(path, _)| path.strip_prefix(root).unwrap_or(path));
-    names
-        .map(|name| name.to_str().unwrap().to_owned())
-        .collect()
+    let files = index.files().map(|(path, _)| path);
+    files.map(|path| relative(root, path)).collect()
 }
 
 /// `documents` の指すコードの中のクエリは、そのプロジェクトのスキーマで読む。

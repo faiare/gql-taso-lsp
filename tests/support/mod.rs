@@ -16,6 +16,17 @@ use gql_taso_lsp::sources::Sources;
 use gql_taso_lsp::syntax::{Language, Tree};
 use gql_taso_lsp::text::TextRange;
 
+/// `path` を、`root` から見た `/` 区切りの名前にする。`root` の外なら、そのまま。
+pub fn relative(root: &Path, path: &Path) -> String {
+    let path = path.strip_prefix(root).unwrap_or(path);
+    let name = path.to_str().unwrap();
+    if cfg!(windows) {
+        name.replace('\\', "/")
+    } else {
+        name.to_owned()
+    }
+}
+
 /// 印を取り除いたソース。
 pub struct Marked {
     pub text: String,

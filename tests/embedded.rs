@@ -734,9 +734,7 @@ fn only_files_with_graphql_are_indexed() {
         ],
     );
     let index = gql_taso_lsp::project::load(Folders::new([&root]), |_, _| {});
-    let names = index
-        .files()
-        .map(|(path, _)| path.strip_prefix(&root).unwrap());
-    let names: Vec<_> = names.map(|name| name.to_str().unwrap()).collect();
+    let files = index.files().map(|(path, _)| path);
+    let names: Vec<_> = files.map(|path| support::relative(&root, path)).collect();
     assert_eq!(names, ["a.ts", "dist/e.graphql", "src/g.svelte"]);
 }

@@ -579,7 +579,7 @@ fn every_written_name_is_offered() {
             };
             total += 1;
             let line = before.matches('\n').count() + 1;
-            let file = path.strip_prefix(&root).unwrap().display();
+            let file = support::relative(&root, path);
             let place = format!("{file}:{line} {kind} {name}");
             // 後ろを残したまま、名前だけが途中のとき。
             let rest = [before, &source[range.end as usize..]].concat();

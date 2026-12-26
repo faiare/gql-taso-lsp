@@ -12,6 +12,7 @@ use rayon::prelude::*;
 
 use crate::declarations::{Origin, Place, declarations, declared, written};
 use crate::diagnostics::{Renaming, Target, clash};
+use crate::gate;
 use crate::index::{
     BUILTIN, Index, Schema, is_builtin_directive, is_builtin_type, is_introspection,
 };
@@ -487,6 +488,8 @@ fn check_responses(
             return Some(Refusal::Cancelled);
         }
         // 読めなければ、編集を作るときに分かる。
+        let size = origin.sources.text(path)?.len() as u64;
+        let _pass = gate::reserve(size);
         let tree = origin.sources.tree(path)?;
         let target = Target {
             path,

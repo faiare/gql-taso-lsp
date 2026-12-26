@@ -8,6 +8,8 @@ use gql_taso_lsp::folders::Folders;
 use gql_taso_lsp::index::Index;
 use gql_taso_lsp::project::{load, reload};
 
+mod support;
+
 fn root(name: &str, files: &[&str]) -> PathBuf {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("project")
@@ -35,10 +37,8 @@ fn reloaded(folders: &Folders, path: PathBuf) -> Vec<PathBuf> {
 }
 
 fn names(root: &Path, files: &[PathBuf]) -> Vec<String> {
-    let names = files.iter().map(|path| path.strip_prefix(root).unwrap());
-    names
-        .map(|name| name.to_str().unwrap().to_owned())
-        .collect()
+    let names = files.iter().map(|path| support::relative(root, path));
+    names.collect()
 }
 
 #[test]

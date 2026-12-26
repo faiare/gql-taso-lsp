@@ -12,63 +12,20 @@ use std::mem::take;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use rayon::Scope;
 use rayon::prelude::*;
 
 use crate::config::{self, Config, Content, Total};
 use crate::folders::{Folders, is_skipped};
+use crate::gate;
 use crate::index::{FileSummary, Index, Layout, is_introspection, summarize};
 use crate::introspection;
 use crate::syntax::{Language, Tree};
 
 /// 索引に入れるファイルの大きさの上限。公開されている大きなスキーマは、数 MB ある。
 const MAX_SIZE: u64 = 16 * 1024 * 1024;
-
-/// 同時に解析するファイルの大きさの合計の上限。構文木は、詰めて書いたファイルの 70 倍ほどになるので、大きな
-/// ファイルがコアの数だけ重なると、メモリを使い尽くす。
-const MAX_PARSED: u64 = 16 * 1024 * 1024;
-
-/// これより小さいファイルは、[`MAX_PARSED`] に数えない。
-const SMALL: u64 = 256 * 1024;
-
-/// 同時に使う量を、上限までに抑える。上限を超えるものは、1 つだけで使う。
-struct Gate {
-    limit: u64,
-    used: Mutex<u64>,
-    freed: Condvar,
-}
-
-/// 捨てると、使った量を [`Gate`] に返す。
-struct Pass<'a>(&'a Gate, u64);
-
-impl Gate {
-    fn new(limit: u64) -> Self {
-        Self {
-            limit,
-            used: Mutex::default(),
-            freed: Condvar::new(),
-        }
-    }
-
-    /// 空くまで待つ。
-    fn enter(&self, size: u64) -> Pass<'_> {
-        let used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_full = |used: &mut u64| *used > 0 && *used + size > self.limit;
-        let used = self.freed.wait_while(used, is_full);
-        *used.unwrap_or_else(PoisonError::into_inner) += size;
-        Pass(self, size)
-    }
-}
-
-impl Drop for Pass<'_> {
-    fn drop(&mut self) {
-        let Self(gate, size) = self;
-        *gate.used.lock().unwrap_or_else(PoisonError::into_inner) -= *size;
-        gate.freed.notify_all();
-    }
-}
 
 /// 設定のパターンのために、作業フォルダーの外で調べる量の上限。
 #[derive(Clone, Copy)]
@@ -320,7 +277,6 @@ fn summarize_files(
         copies.insert(names[0], names.split_off(1));
     }
     let copied = AtomicUsize::new(0);
-    let gate = Gate::new(MAX_PARSED);
     let is_first = |path: &PathBuf| !real.contains_key(path) || copies.contains_key(&**path);
     let files = files.into_par_iter().filter(is_first);
     let read = files.map(|path| {
@@ -328,7 +284,7 @@ fn summarize_files(
         let summary = || {
             let size = fs::metadata(&path).map_or(0, |found| found.len());
             // 大きすぎるものは、読まない。
-            let _pass = (SMALL..=MAX_SIZE).contains(&size).then(|| gate.enter(size));
+            let _pass = (size <= MAX_SIZE).then(|| gate::reserve(size));
             if is_introspection(&path) {
                 introspection::summarize(&read(&path)?).map(Some)
             } else {
@@ -612,28 +568,6 @@ fn changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn large_files_are_parsed_within_a_total_size() {
-        let gate = Gate::new(10);
-        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        std::thread::scope(|scope| {
-            for at in 0..40 {
-                let (gate, now, most) = (&gate, &now, &most);
-                // 上限を超えるものも、いつまでも待たせない。
-                let size = [4, 6, 25][at % 3];
-                scope.spawn(move || {
-                    let _pass = gate.enter(size as u64);
-                    let used = now.fetch_add(size, Ordering::SeqCst) + size;
-                    most.fetch_max(if used == 25 { 0 } else { used }, Ordering::SeqCst);
-                    std::thread::yield_now();
-                    now.fetch_sub(size, Ordering::SeqCst);
-                });
-            }
-        });
-        assert!(most.into_inner() <= 10);
-        assert_eq!(*gate.used.lock().unwrap(), 0);
-    }
 
     /// 作業フォルダーの外が広すぎれば、途中でやめて、どの名前で指したものも調べなかったことにする。
     #[test]

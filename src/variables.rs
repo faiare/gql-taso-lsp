@@ -10,6 +10,7 @@ use foldhash::{HashMap, HashSet, HashSetExt as _};
 use rayon::prelude::*;
 
 use crate::declarations::{Origin, Place};
+use crate::gate;
 use crate::index::{Name, Schema, TypeView, Wrapper};
 use crate::references::has_word;
 use crate::resolve::{Slot, Symbol, walk};
@@ -178,6 +179,7 @@ fn uses<'a>(
         };
         let mut found = Vec::new();
         if has_word(&source, name) {
+            let _pass = gate::reserve(source.len() as u64);
             let Some(tree) = origin.sources.tree(path) else {
                 return Some((*path, None));
             };

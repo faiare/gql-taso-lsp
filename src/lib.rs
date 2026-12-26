@@ -11,6 +11,7 @@ pub mod folders;
 pub mod folding;
 pub mod formatting;
 pub mod frameworks;
+mod gate;
 pub mod hover;
 pub mod index;
 pub mod introspection;

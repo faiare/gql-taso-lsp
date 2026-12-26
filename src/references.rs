@@ -11,6 +11,7 @@ use foldhash::{HashMap, HashMapExt as _, HashSet};
 use rayon::prelude::*;
 
 use crate::declarations::{Origin, Place, declared, type_definitions, written};
+use crate::gate;
 use crate::index::{BUILTIN, Schema, TypeEntry, View, is_introspection};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol, walk};
 use crate::responses;
@@ -505,15 +506,16 @@ pub fn find(origin: &Origin, occurrence: Occurrence, cancelled: &AtomicBool) -> 
                 if cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
-                let tree = match origin.sources.text(path) {
+                let size = match origin.sources.text(path) {
                     Some(source) if !has_word(&source, symbol.name()) => {
                         return Some(References::default());
                     }
                     // 同じものを使っていても、スキーマが揃っていないので分からない。
                     Some(_) if *is_partial => None,
-                    Some(_) => origin.sources.tree(path),
-                    None => None,
+                    source => source.map(|source| source.len() as u64),
                 };
+                let _pass = size.map(gate::reserve);
+                let tree = size.and_then(|_| origin.sources.tree(path));
                 Some(match tree {
                     Some(tree) => scan(path, &tree, views, &targets),
                     None => References {
