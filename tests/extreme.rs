@@ -14,7 +14,7 @@ use gql_taso_lsp::declarations::Origin;
 use gql_taso_lsp::diagnostics::{MAX_FOUND, Target, diagnose};
 use gql_taso_lsp::folders::Folders;
 use gql_taso_lsp::formatting::{Options, Unformatted, apply, format};
-use gql_taso_lsp::index::{FileSummary, Index, Role, summarize};
+use gql_taso_lsp::index::{FileSummary, Index, Layout, Role, summarize};
 use gql_taso_lsp::locale::Locale;
 use gql_taso_lsp::project::{load, reload};
 use gql_taso_lsp::references::find;
@@ -628,24 +628,26 @@ fn nearby_schemas_are_found_quickly() {
 }
 
 /// 元のスキーマが見つからず、どこまでも外側を探すときも、同じ。文書を名指しするプロジェクトは、別々に探す。
+///
+/// 測るのは索引の計算なので、ファイルを開くのが遅い OS でもぶれないよう、ディスクには書かない。
 #[test]
 fn missing_schemas_are_given_up_quickly() {
     for (name, documents) in [
         ("missing", ""),
         ("missing_documents", "    documents: d#.graphql\n"),
     ] {
+        let root = path("missing");
         let project = format!("  p#:\n    schema: http://localhost/#\n{documents}");
         let config = format!("projects:\n{}", many(&project, 1000));
-        let mut files = vec![(".graphqlrc".to_owned(), config)];
-        let extension = |at| format!("extend type Query {{ a{at}: Int }}");
-        files.extend((0..10_000).map(|at| (format!("f/q{at}.graphql"), extension(at))));
-        files.extend((0..1000).map(|at| (format!("d{at}.graphql"), extension(at))));
-        let files: Vec<_> = files
-            .iter()
-            .map(|(name, text)| (&**name, &**text))
-            .collect();
-        let root = written(name, &files);
-        let mut index = open(name, &root);
+        let config = Config::read(&root.join(".graphqlrc"), &config).unwrap();
+        let layout = Layout::new(Folders::new([&root]), vec![config]);
+        let names = (0..10_000).map(|at| format!("f/q{at}.graphql"));
+        let names = names.chain((0..1000).map(|at| format!("d{at}.graphql")));
+        let extension = |at| summarize(&parse(&format!("extend type Query {{ a{at}: Int }}")));
+        let files = names.enumerate();
+        let files = files.map(|(at, name)| (root.join(name), extension(at)));
+        let files = files.collect();
+        let mut index = within(name, || Index::arranged(layout, files));
         let path = root.join("f/q0.graphql");
         assert!(!index.schema(&path).is_closed());
         within(name, || {
