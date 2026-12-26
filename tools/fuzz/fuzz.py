@@ -662,7 +662,11 @@ class Session:
         is_worse = kinds(after)["syntax"] > kinds(before)["syntax"]
         is_worse |= name == "codeAction" and not before - after
         # 変えなかった所を知らせたときは、そこが誤りになってよい。
-        is_worse |= name == "rename" and not notices and bool(kinds(after) - kinds(before))
+        # 知らない名前だったものは、新しい名前と同じなら、名前を変えたものを指すようになり、別の誤りに変わりうる。
+        named = [(code, text) for code, text in (before - after).elements()
+                 if code.startswith("unknown-") and f"`{title}`" in text]  # fmt: skip
+        added = (kinds(after) - kinds(before)).total()
+        is_worse |= name == "rename" and not notices and added > len(named)
         if is_worse:
             raise Failure(f"{name} で誤りが変わった: {title!r} {edits}\n前: {before}\n後: {after}")
         for uri in opened:
