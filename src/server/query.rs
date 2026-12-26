@@ -9,12 +9,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use lsp_server::{ErrorCode, ResponseError};
-use lsp_types::request::{DocumentDiagnosticRequest, GotoDefinition, Request};
+use lsp_types::request::{
+    DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition, GotoImplementation,
+    GotoTypeDefinition, HoverRequest, PrepareRenameRequest, References, Rename, Request,
+};
 use lsp_types::{Position, TextDocumentPositionParams, Uri};
 use serde_json::Value;
 
+use super::pointed::Pointed;
 use super::position::Encoding;
-use super::{definition, diagnostics, uri};
+use super::{definition, diagnostics, hover, references, uri};
 use crate::folders::Folders;
 use crate::index::{BUILTIN, BUILTIN_SOURCE, Index};
 use crate::locale::Locale;
@@ -27,6 +31,8 @@ use crate::syntax::Tree;
 pub struct Document {
     /// 相手の書いたままの URI。
     pub uri: Uri,
+    /// 相手の付けた版。
+    pub version: i32,
     pub tree: Arc<Tree>,
 }
 
@@ -82,16 +88,32 @@ pub struct Client {
     pub encoding: Encoding,
     /// 定義を `LocationLink` で受け取る。
     pub definition_links: bool,
+    pub type_definition_links: bool,
+    pub implementation_links: bool,
+    /// ホバーを Markdown で受け取る。
+    pub markdown: bool,
+    /// `prepareRename` を使う。
+    pub prepares_rename: bool,
+    /// 編集を `documentChanges` で受け取る。
+    pub document_changes: bool,
 }
 
 impl Client {
     /// `params` は、`initialize` のパラメーターの、届いたままの形。
     pub fn new(params: &Value) -> Self {
         let capabilities = &params["capabilities"];
+        let document = &capabilities["textDocument"];
+        let edit = &capabilities["workspace"]["workspaceEdit"];
         Self {
             locale: locale(params),
             encoding: Encoding::choose(&capabilities["general"]["positionEncodings"]),
-            definition_links: capabilities["textDocument"]["definition"]["linkSupport"] == true,
+            definition_links: document["definition"]["linkSupport"] == true,
+            type_definition_links: document["typeDefinition"]["linkSupport"] == true,
+            implementation_links: document["implementation"]["linkSupport"] == true,
+            // 形式は、相手の望む順に並んでいる。
+            markdown: document["hover"]["contentFormat"][0] == "markdown",
+            prepares_rename: document["rename"]["prepareSupport"] == true,
+            document_changes: edit["documentChanges"] == true,
         }
     }
 }
@@ -114,6 +136,15 @@ pub fn includes(list: &Value, value: &Value) -> bool {
 pub enum Kind {
     Diagnostics,
     Definition(Position),
+    TypeDefinition(Position),
+    Implementation(Position),
+    Hover(Position),
+    Highlight(Position),
+    /// 宣言も含めるか。
+    References(Position, bool),
+    PrepareRename(Position),
+    /// 新しい名前。
+    Rename(Position, String),
 }
 
 #[derive(Clone)]
@@ -151,6 +182,27 @@ pub fn read(
     Some(match method {
         GotoDefinition::METHOD => parsed::<GotoDefinition>(params)
             .map(|params| at(params.text_document_position_params, Kind::Definition)),
+        GotoTypeDefinition::METHOD => parsed::<GotoTypeDefinition>(params)
+            .map(|params| at(params.text_document_position_params, Kind::TypeDefinition)),
+        GotoImplementation::METHOD => parsed::<GotoImplementation>(params)
+            .map(|params| at(params.text_document_position_params, Kind::Implementation)),
+        HoverRequest::METHOD => parsed::<HoverRequest>(params)
+            .map(|params| at(params.text_document_position_params, Kind::Hover)),
+        DocumentHighlightRequest::METHOD => parsed::<DocumentHighlightRequest>(params)
+            .map(|params| at(params.text_document_position_params, Kind::Highlight)),
+        References::METHOD => parsed::<References>(params).map(|params| {
+            let place = params.text_document_position;
+            let kind = Kind::References(place.position, params.context.include_declaration);
+            about(&place.text_document.uri, kind, Value::Null)
+        }),
+        PrepareRenameRequest::METHOD => {
+            parsed::<PrepareRenameRequest>(params).map(|params| at(params, Kind::PrepareRename))
+        }
+        Rename::METHOD => parsed::<Rename>(params).map(|params| {
+            let place = params.text_document_position;
+            let kind = Kind::Rename(place.position, params.new_name);
+            about(&place.text_document.uri, kind, Value::Null)
+        }),
         DocumentDiagnosticRequest::METHOD => {
             parsed::<DocumentDiagnosticRequest>(params).map(|params| {
                 // `null` では応えられない。
@@ -194,7 +246,14 @@ impl Query {
     /// 多くのファイルを読むので、時間がかかりうるか。
     pub fn is_slow(&self) -> bool {
         match self.kind {
-            Kind::Diagnostics | Kind::Definition(_) => false,
+            Kind::References(..) | Kind::Rename(..) => true,
+            Kind::Diagnostics
+            | Kind::Definition(_)
+            | Kind::TypeDefinition(_)
+            | Kind::Implementation(_)
+            | Kind::Hover(_)
+            | Kind::Highlight(_)
+            | Kind::PrepareRename(_) => false,
         }
     }
 
@@ -202,7 +261,14 @@ impl Query {
     pub fn survives_edits(&self) -> bool {
         match self.kind {
             Kind::Diagnostics => true,
-            Kind::Definition(_) => false,
+            Kind::Definition(_)
+            | Kind::TypeDefinition(_)
+            | Kind::Implementation(_)
+            | Kind::Hover(_)
+            | Kind::Highlight(_)
+            | Kind::References(..)
+            | Kind::PrepareRename(_)
+            | Kind::Rename(..) => false,
         }
     }
 
@@ -211,13 +277,21 @@ impl Query {
         &self,
         snapshot: &Snapshot,
         client: Client,
-        _cancelled: &AtomicBool,
+        cancelled: &AtomicBool,
     ) -> Result<Answer, ResponseError> {
-        match self.kind {
-            Kind::Diagnostics => Ok(diagnostics::report(snapshot, &self.path, client).into()),
-            Kind::Definition(position) => {
-                Ok(definition::answer(snapshot, &self.path, position, client).into())
+        let pointed = |position| Pointed::new(snapshot, &self.path, position, client);
+        Ok(match &self.kind {
+            Kind::Diagnostics => diagnostics::report(snapshot, &self.path, client).into(),
+            Kind::Definition(position) => definition::declared(&pointed(*position)).into(),
+            Kind::TypeDefinition(position) => definition::typed(&pointed(*position)).into(),
+            Kind::Implementation(position) => definition::implemented(&pointed(*position)).into(),
+            Kind::Hover(position) => hover::answer(&pointed(*position)).into(),
+            Kind::Highlight(position) => references::highlights(&pointed(*position)).into(),
+            Kind::References(position, include_declaration) => {
+                references::list(&pointed(*position), *include_declaration, cancelled).into()
             }
-        }
+            Kind::PrepareRename(position) => references::prepare(&pointed(*position))?.into(),
+            Kind::Rename(position, new) => references::rename(&pointed(*position), new, cancelled)?,
+        })
     }
 }

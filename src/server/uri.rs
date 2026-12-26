@@ -63,7 +63,6 @@ fn named(uri: &Uri, end: &str) -> PathBuf {
     PathBuf::from(name + end)
 }
 
-#[cfg(test)]
 /// 利用者に見せる文の中の名前を、もとの URI に戻したもの。
 pub fn readable(text: &str) -> String {
     let text = text.replace(GRAPHQL, "");

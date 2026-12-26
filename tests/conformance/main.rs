@@ -321,7 +321,17 @@ fn announced_requests_are_answered_and_others_are_refused() {
             }
         }
     }
-    let expected = ["textDocument/definition", "textDocument/diagnostic"];
+    let expected = [
+        "textDocument/definition",
+        "textDocument/diagnostic",
+        "textDocument/documentHighlight",
+        "textDocument/hover",
+        "textDocument/implementation",
+        "textDocument/prepareRename",
+        "textDocument/references",
+        "textDocument/rename",
+        "textDocument/typeDefinition",
+    ];
     assert!(answered.iter().eq(&expected), "{answered:?}");
 
     let answer = asks(&mut client, "$/unknown", &json!({}));

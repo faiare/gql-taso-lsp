@@ -1,9 +1,10 @@
 //! `initialize` への答え。相手が宣言していない機能は書かない。
 
 use lsp_types::{
-    DiagnosticOptions, DiagnosticServerCapabilities, InitializeResult, OneOf, ServerCapabilities,
+    DiagnosticOptions, DiagnosticServerCapabilities, HoverProviderCapability,
+    ImplementationProviderCapability, InitializeResult, OneOf, RenameOptions, ServerCapabilities,
     ServerInfo, TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
-    WorkspaceServerCapabilities,
+    TypeDefinitionProviderCapability, WorkDoneProgressOptions, WorkspaceServerCapabilities,
 };
 
 use super::folders;
@@ -27,6 +28,19 @@ pub fn initialize_result(client: Client, has_folders: bool) -> InitializeResult 
                 ..DiagnosticOptions::default()
             })),
             definition_provider: Some(OneOf::Left(true)),
+            type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
+            implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
+            hover_provider: Some(HoverProviderCapability::Simple(true)),
+            document_highlight_provider: Some(OneOf::Left(true)),
+            references_provider: Some(OneOf::Left(true)),
+            rename_provider: Some(if client.prepares_rename {
+                OneOf::Right(RenameOptions {
+                    prepare_provider: Some(true),
+                    work_done_progress_options: WorkDoneProgressOptions::default(),
+                })
+            } else {
+                OneOf::Left(true)
+            }),
             workspace: Some(WorkspaceServerCapabilities {
                 workspace_folders: folders::capabilities(has_folders),
                 ..WorkspaceServerCapabilities::default()
