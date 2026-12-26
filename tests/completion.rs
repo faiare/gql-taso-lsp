@@ -250,7 +250,7 @@ fn types_fit_the_place() {
         ("query ($a: $0) { old }", input),
         ("query ($a: [$0]) { old }", input),
         ("query ($a: Fi$0", "Filter"),
-        ("type A { a: Fil$0 }", ""),
+        ("type A { a: Filt$0 }", ""),
         ("type A { a: Us$0\n  b: Int }", "User"),
         ("type A { a: [Us$0", "User"),
         ("type A { a(b: Us$0): Int }", ""),

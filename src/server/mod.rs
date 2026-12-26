@@ -4,12 +4,14 @@
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
 mod capabilities;
+mod completion;
 mod definition;
 mod diagnostics;
 mod folders;
 mod places;
 mod position;
 mod query;
+mod signature;
 mod uri;
 
 use std::collections::{HashMap, HashSet};
