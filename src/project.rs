@@ -242,15 +242,14 @@ pub fn indexed(tree: &Tree) -> Option<FileSummary> {
 pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
     let read = files.into_par_iter().map(|path| {
         // 読めなければ、外側が `None`。
-        let summary = if is_introspection(&path) {
-            let summary = read(&path).and_then(|source| {
-                let summary = AssertUnwindSafe(|| introspection::summarize(&source));
-                catch_unwind(summary).ok().flatten()
-            });
-            summary.map(Some)
-        } else {
-            read_tree(&path).map(|tree| indexed(&tree))
+        let summary = || {
+            if is_introspection(&path) {
+                introspection::summarize(&read(&path)?).map(Some)
+            } else {
+                read_tree(&path).map(|tree| indexed(&tree))
+            }
         };
+        let summary = catch_unwind(AssertUnwindSafe(summary)).ok().flatten();
         done();
         let summary = match summary {
             Some(summary) => summary?,
