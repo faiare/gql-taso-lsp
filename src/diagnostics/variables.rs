@@ -457,7 +457,7 @@ fn check_fragments(usages: &Usages, undefined: &HashSet<TextRange>) {
             continue;
         }
         let users = users.get_or_insert_with(|| Users::of(schema));
-        let reaching = users.reaching(name);
+        let reaching = users.reaching([name]);
         // どの操作でも誤りになるものを残していく。
         let mut wrong: Vec<(&Usage, bool, Option<TypeRef>)> =
             uses.variables.iter().map(|one| (one, true, None)).collect();

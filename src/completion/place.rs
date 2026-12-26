@@ -356,9 +356,7 @@ fn definition_words(definitions: &[Definition], is_described: bool) -> Vec<&'sta
     // 拡張には、説明を付けられない。
     let extend = (!is_described).then_some("extend");
     let types = types.chain(extend).chain(["schema", "directive"]);
-    let is_executable =
-        |node: &Definition| matches!(node, Definition::Operation(_) | Definition::Fragment(_));
-    if definitions.iter().all(is_executable) {
+    if definitions.iter().all(Definition::is_query) {
         operations.chain(types).collect()
     } else {
         types.chain(operations).collect()

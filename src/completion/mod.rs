@@ -146,66 +146,6 @@ fn contains_in_order(name: &str, typed: &str) -> bool {
     typed.all(|wanted| name.any(|byte| byte.eq_ignore_ascii_case(&wanted)))
 }
 
-/// 宣言の説明。重なった宣言では、説明のある初めの 1 つ。
-#[must_use]
-pub fn description(schema: &Schema, describer: &Describer, symbol: Symbol) -> Option<String> {
-    let named = |inputs: &[InputSummary], name: &str| {
-        let input = inputs.iter().find(|input| *input.name == *name)?;
-        input.description
-    };
-    match symbol {
-        Symbol::Type(name) => {
-            let mut parts = schema.ty(name)?.parts().iter();
-            parts.find_map(|part| describer.description(&part.path, part.item.description))
-        }
-        Symbol::Field { owner, name } => {
-            let mut fields = schema.fields_named(owner?, name);
-            fields.find_map(|(path, field)| describer.description(path, field.description))
-        }
-        Symbol::Argument {
-            owner: ArgumentOwner::Field { owner, field },
-            name,
-        } => {
-            let mut fields = schema.fields_named(owner?, field);
-            fields.find_map(|(path, field)| {
-                describer.description(path, named(&field.arguments, name))
-            })
-        }
-        Symbol::Argument {
-            owner: ArgumentOwner::Directive(directive),
-            name,
-        } => {
-            let mut all = schema.directive(directive).iter();
-            all.find_map(|known| {
-                describer.description(&known.path, named(&known.item.arguments, name))
-            })
-        }
-        Symbol::InputField { owner, name } => {
-            let mut inputs = schema.ty(owner?)?.inputs();
-            inputs.find_map(|(path, input)| {
-                let is_named = *input.name == *name;
-                describer.description(path, input.description.filter(|_| is_named))
-            })
-        }
-        Symbol::EnumValue { owner, name } => {
-            let mut values = schema.ty(owner?)?.values();
-            values.find_map(|(path, value)| {
-                let is_named = *value.name == *name;
-                describer.description(path, value.description.filter(|_| is_named))
-            })
-        }
-        Symbol::Directive(name) => {
-            let mut all = schema.directive(name).iter();
-            all.find_map(|known| describer.description(&known.path, known.item.description))
-        }
-        Symbol::Fragment(name) => {
-            let mut all = schema.fragment(name).iter();
-            all.find_map(|known| describer.description(&known.path, known.item.description))
-        }
-        Symbol::Operation(_) | Symbol::Variable { .. } | Symbol::Alias(_) => None,
-    }
-}
-
 struct Candidates<'a, 'm> {
     request: Request<'a>,
     marked: &'m Marked,
@@ -484,7 +424,7 @@ impl<'a> Candidates<'a, '_> {
             }
             _ => None,
         });
-        let own = own.next().map(|name| Users::of(schema).reaching(name));
+        let own = own.next().map(|name| Users::of(schema).reaching([name]));
         let mut found: Vec<_> = schema
             .fragments()
             .filter_map(|all| {

@@ -3,13 +3,15 @@
 //! 名前だけを答える。キーワードと値は、書き方だけで分かるので含まない。指すものの分からない名前は除く。
 
 use std::ops::BitOr;
+use std::path::Path;
 
 use foldhash::HashSet;
 
+use crate::declarations::find;
 use crate::index::{BUILTIN, Schema};
-use crate::resolve::{ArgumentOwner, Occurrence, Symbol, walk};
+use crate::resolve::{Occurrence, Symbol, walk};
 use crate::syntax::Tree;
-use crate::syntax::ast::{Definition, Directive, InputValueDefinition, Name, TypeKind};
+use crate::syntax::ast::{Definition, Directive, Name, TypeKind};
 use crate::text::TextRange;
 
 /// 色を分ける名前 1 つ。
@@ -118,36 +120,34 @@ fn with_sigil(tree: &Tree, range: TextRange, symbol: Symbol) -> TextRange {
 fn deprecated(tree: &Tree) -> HashSet<u32> {
     let mut found = HashSet::default();
     let mut add = |name: Name, directives: &[Directive]| {
-        let mut names = directives.iter().filter_map(|node| node.name);
+        let mut names = directives.iter().filter_map(|directive| directive.name);
         if names.any(|name| tree.text(name) == "deprecated") {
             found.insert(name.range.start);
         }
     };
-    let inputs = |nodes: &[InputValueDefinition], add: &mut dyn FnMut(Name, &[Directive])| {
-        nodes
-            .iter()
-            .for_each(|node| add(node.name, &node.directives));
-    };
     for definition in &tree.document.definitions {
-        match definition {
+        let inputs = match definition {
             Definition::Type(node) => {
                 for field in &node.fields {
                     add(field.name, &field.directives);
-                    inputs(&field.arguments, &mut add);
+                    let arguments = field.arguments.iter();
+                    arguments.for_each(|node| add(node.name, &node.directives));
                 }
-                inputs(&node.inputs, &mut add);
-                for value in &node.values {
-                    add(value.name, &value.directives);
-                }
+                let values = node.values.iter();
+                values.for_each(|node| add(node.name, &node.directives));
+                &node.inputs
             }
             Definition::Directive(node) => {
                 if let Some(name) = node.name {
                     add(name, &node.directives);
                 }
-                inputs(&node.arguments, &mut add);
+                &node.arguments
             }
-            Definition::Operation(_) | Definition::Fragment(_) | Definition::Schema(_) => {}
-        }
+            _ => continue,
+        };
+        inputs
+            .iter()
+            .for_each(|node| add(node.name, &node.directives));
     }
     found
 }
@@ -175,48 +175,12 @@ fn type_kind(kind: TypeKind) -> TokenKind {
 
 /// 使っている所の `symbol` の種類と、宣言から分かる修飾。
 fn described(symbol: Symbol, schema: &Schema) -> Option<(TokenKind, Modifiers)> {
-    let library = |path: &std::path::Path| {
-        Modifiers::DEFAULT_LIBRARY.when(path == std::path::Path::new(BUILTIN))
-    };
-    let deprecated = |is_deprecated| Modifiers::DEPRECATED.when(is_deprecated);
     let kind = declared_kind(symbol, schema)?;
-    let modifiers = match symbol {
-        Symbol::Type(name) => Modifiers::DEFAULT_LIBRARY.when(schema.ty(name)?.is_builtin()),
-        Symbol::Field { owner, name } => {
-            let (path, field) = schema.field(owner?, name)?;
-            library(path) | deprecated(field.deprecated.is_some())
-        }
-        Symbol::Argument { owner, name } => {
-            let (path, arguments) = match owner {
-                ArgumentOwner::Field { owner, field } => {
-                    let (path, field) = schema.field(owner?, field)?;
-                    (path, &field.arguments)
-                }
-                ArgumentOwner::Directive(directive) => {
-                    let declared = schema.directive(directive).first()?;
-                    (&declared.path, &declared.item.arguments)
-                }
-            };
-            let input = arguments.iter().find(|input| *input.name == *name)?;
-            library(path) | deprecated(input.deprecated.is_some())
-        }
-        Symbol::InputField { owner, name } => {
-            let (path, input) = schema.input(owner?, name)?;
-            library(path) | deprecated(input.deprecated.is_some())
-        }
-        Symbol::EnumValue { owner, name } => {
-            let (path, value) = schema.value(owner?, name)?;
-            library(path) | deprecated(value.deprecated.is_some())
-        }
-        Symbol::Directive(name) => {
-            let declared = schema.directive(name).first()?;
-            library(&declared.path) | deprecated(declared.item.deprecated.is_some())
-        }
-        Symbol::Fragment(name) => {
-            schema.fragment(name).first()?;
-            Modifiers::default()
-        }
-        Symbol::Operation(_) | Symbol::Variable { .. } | Symbol::Alias(_) => Modifiers::default(),
-    };
-    Some((kind, modifiers))
+    if let Symbol::Operation(_) | Symbol::Variable { .. } | Symbol::Alias(_) = symbol {
+        return Some((kind, Modifiers::default()));
+    }
+    let (path, item) = find(symbol, schema).next()?;
+    let library = Modifiers::DEFAULT_LIBRARY.when(**path == *Path::new(BUILTIN));
+    let deprecated = Modifiers::DEPRECATED.when(item.deprecated().is_some());
+    Some((kind, library | deprecated))
 }

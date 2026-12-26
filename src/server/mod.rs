@@ -162,11 +162,8 @@ fn serve(
         return Ok(ExitCode::FAILURE);
     };
     let mut server = Server::new(&params, events, outgoing)?;
-    let result = serde_json::to_string(&capabilities::initialize_result(
-        server.client,
-        server.has_folders,
-    ))?;
-    server.respond(id, Ok(result));
+    let result = capabilities::initialize_result(server.client, server.has_folders);
+    server.respond(id, Ok(result.to_string()));
     server.start_indexing();
     for event in incoming {
         if let Some(code) = server.handle(event) {

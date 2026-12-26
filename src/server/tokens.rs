@@ -2,10 +2,7 @@
 
 use std::path::Path;
 
-use lsp_types::{
-    Range, SemanticToken, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
-    SemanticTokensOptions, SemanticTokensServerCapabilities, WorkDoneProgressOptions,
-};
+use lsp_types::{Range, SemanticToken, SemanticTokens};
 use serde_json::{Value, json};
 
 use super::position::Positions;
@@ -61,23 +58,19 @@ impl Legend {
         is_usable.then_some(legend)
     }
 
-    pub fn capabilities(&self) -> SemanticTokensServerCapabilities {
-        let kinds = KINDS.into_iter().zip(self.kinds);
-        let modifiers = MODIFIERS.into_iter().zip(self.modifiers);
-        SemanticTokensOptions {
-            work_done_progress_options: WorkDoneProgressOptions::default(),
-            legend: SemanticTokensLegend {
-                token_types: kinds
-                    .filter_map(|((_, name), known)| known.then_some(name.into()))
-                    .collect(),
-                token_modifiers: modifiers
-                    .filter_map(|((_, name), known)| known.then_some(name.into()))
-                    .collect(),
+    pub fn options(&self) -> Value {
+        let kinds = KINDS.iter().zip(self.kinds);
+        let kinds = kinds.filter_map(|((_, name), known)| known.then_some(*name));
+        let modifiers = MODIFIERS.iter().zip(self.modifiers);
+        let modifiers = modifiers.filter_map(|((_, name), known)| known.then_some(*name));
+        json!({
+            "legend": {
+                "tokenTypes": kinds.collect::<Vec<_>>(),
+                "tokenModifiers": modifiers.collect::<Vec<_>>(),
             },
-            range: self.range.then_some(true),
-            full: self.full.then_some(SemanticTokensFullOptions::Bool(true)),
-        }
-        .into()
+            "range": self.range,
+            "full": self.full,
+        })
     }
 
     /// 凡例の中の番号。相手が知らなければ `None`。
@@ -109,10 +102,9 @@ pub fn answer(
     let tree = snapshot.tree(path)?;
     let mut found = tokens(&tree, snapshot.index.schema(path));
     if let Some(range) = range {
-        let offset = |position| client.encoding.offset(&tree.source, position);
+        let offset = |position| client.encoding.at(&tree.source, position);
         let (start, end) = (offset(range.start), offset(range.end));
-        found
-            .retain(|token| start < token.range.end as usize && (token.range.start as usize) < end);
+        found.retain(|token| start < token.range.end && token.range.start < end);
     }
     let ends = found.iter();
     let ends = ends.flat_map(|token| [token.range.start, token.range.end]);

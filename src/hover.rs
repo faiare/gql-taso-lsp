@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::declarations::{Origin, aliased, arguments, shown};
+use crate::declarations::{Item, Origin, aliased, find, shown};
 use crate::describe::Describer;
-use crate::index::{BUILTIN, InputSummary, Name, Schema, TypeEntry};
+use crate::index::{BUILTIN, InputSummary, Name, TypeEntry};
 use crate::locale::{Locale, localized};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol};
 use crate::syntax::Tree;
@@ -168,63 +168,6 @@ impl Found<'_> {
                     self.ty(entry);
                 }
             }
-            Symbol::Field { owner, name } => {
-                let owners = owner.into_iter();
-                let fields = owners.flat_map(|owner| {
-                    let fields = schema.fields_named(owner, name);
-                    fields.map(move |part| (owner, part))
-                });
-                for (owner, (path, field)) in shown(fields, |(_, (path, _))| path) {
-                    let arguments = field.arguments.iter();
-                    let arguments = arguments.map(|input| self.describer.input(path, input));
-                    let arguments: Vec<_> = arguments.collect();
-                    let ty = field.ty.as_ref().map(|ty| format!(": {ty}"));
-                    let head = format!("{owner}.{name}");
-                    self.code(call(&head, &arguments, &ty.unwrap_or_default()));
-                    self.declared(path, field.description, field.deprecated.as_ref());
-                }
-            }
-            Symbol::Argument { owner, name } => {
-                let head = match owner {
-                    ArgumentOwner::Field { owner, field } => {
-                        format!("{}.{field}", owner.unwrap_or_default())
-                    }
-                    ArgumentOwner::Directive(directive) => format!("@{directive}"),
-                };
-                for (path, input) in shown(arguments(schema, owner, name), |(path, _)| path) {
-                    let argument = self.describer.input(path, input);
-                    self.code(format!("{head}({argument})"));
-                    self.declared(path, input.description, input.deprecated.as_ref());
-                }
-            }
-            Symbol::InputField { owner, name } => {
-                let entry = owner.and_then(|owner| schema.ty(owner));
-                let inputs = entry.into_iter().flat_map(TypeEntry::inputs);
-                let inputs = inputs.filter(|(_, input)| *input.name == *name);
-                for (path, input) in shown(inputs, |(path, _)| path) {
-                    let field = self.describer.input(path, input);
-                    self.code(format!("{}.{field}", owner.unwrap_or_default()));
-                    self.declared(path, input.description, input.deprecated.as_ref());
-                }
-            }
-            Symbol::EnumValue { owner, name } => {
-                let entry = owner.and_then(|owner| schema.ty(owner));
-                let values = entry.into_iter().flat_map(TypeEntry::values);
-                let values = values.filter(|(_, value)| *value.name == *name);
-                for (path, value) in shown(values, |(path, _)| path) {
-                    self.code(format!("{}.{name}", owner.unwrap_or_default()));
-                    self.declared(path, value.description, value.deprecated.as_ref());
-                }
-            }
-            Symbol::Directive(name) => self.directive(schema, name),
-            Symbol::Fragment(name) => {
-                for declared in schema.fragment(name) {
-                    let condition = declared.item.type_condition.as_ref();
-                    let condition = condition.map(|ty| format!(" on {}", ty.name));
-                    self.code(format!("fragment {name}{}", condition.unwrap_or_default()));
-                    self.declared(&declared.path, declared.item.description, None);
-                }
-            }
             Symbol::Operation(_) => {
                 for definition in &origin.tree.document.definitions {
                     if let Definition::Operation(node) = definition
@@ -246,6 +189,65 @@ impl Found<'_> {
                     self.occurrence(origin, field);
                 }
             }
+            symbol => {
+                for (path, item) in shown(find(symbol, schema), |(path, _)| path) {
+                    self.code(self.shape(symbol, path, item));
+                    self.declared(path, item.description(), item.deprecated());
+                }
+            }
+        }
+    }
+
+    /// 型のほかの、宣言 1 つの形。
+    fn shape(&self, symbol: Symbol, path: &Arc<Path>, item: Item) -> String {
+        let name = symbol.name();
+        let owner = symbol.owner().unwrap_or_default();
+        let inputs = |inputs: &[InputSummary]| -> Vec<String> {
+            let inputs = inputs.iter();
+            inputs.map(|one| self.describer.input(path, one)).collect()
+        };
+        match item {
+            Item::Type(_) => name.to_owned(),
+            Item::Field(field) => {
+                let ty = field.ty.as_ref().map(|ty| format!(": {ty}"));
+                let head = format!("{owner}.{name}");
+                call(&head, &inputs(&field.arguments), &ty.unwrap_or_default())
+            }
+            Item::Input(input) => {
+                let input = self.describer.input(path, input);
+                match symbol {
+                    Symbol::Argument {
+                        owner: ArgumentOwner::Field { field, .. },
+                        ..
+                    } => format!("{owner}.{field}({input})"),
+                    Symbol::Argument {
+                        owner: ArgumentOwner::Directive(directive),
+                        ..
+                    } => format!("@{directive}({input})"),
+                    _ => format!("{owner}.{input}"),
+                }
+            }
+            Item::Value(_) => format!("{owner}.{name}"),
+            Item::Directive(item) => {
+                let locations = item.locations.iter().map(|location| location.name());
+                let locations = locations.collect::<Vec<_>>().join(" | ");
+                let repeatable = if item.is_repeatable {
+                    " repeatable"
+                } else {
+                    ""
+                };
+                let tail = format!("{repeatable} on {locations}");
+                call(
+                    &format!("directive @{name}"),
+                    &inputs(&item.arguments),
+                    &tail,
+                )
+            }
+            Item::Fragment(item) => {
+                let condition = item.type_condition.as_ref();
+                let condition = condition.map(|ty| format!(" on {}", ty.name));
+                format!("fragment {name}{}", condition.unwrap_or_default())
+            }
         }
     }
 
@@ -257,30 +259,9 @@ impl Found<'_> {
         self.written(tree, node.description);
     }
 
-    fn directive(&mut self, schema: &Schema, name: &str) {
-        for declared in shown(schema.directive(name).iter(), |declared| &declared.path) {
-            let (path, item) = (&declared.path, &declared.item);
-            let arguments = item.arguments.iter();
-            let arguments = arguments.map(|input| self.describer.input(path, input));
-            let locations = item.locations.iter().map(|location| location.name());
-            let tail = format!(
-                "{} on {}",
-                if item.is_repeatable {
-                    " repeatable"
-                } else {
-                    ""
-                },
-                locations.collect::<Vec<_>>().join(" | ")
-            );
-            let head = format!("directive @{name}");
-            self.code(call(&head, &arguments.collect::<Vec<_>>(), &tail));
-            self.declared(path, item.description, item.deprecated.as_ref());
-        }
-    }
-
     /// 型の宣言。定義と拡張を合わせて見せる。
     fn ty(&mut self, entry: &TypeEntry) {
-        let extend = entry.definitions().next().is_none();
+        let extend = !entry.is_defined();
         let mut code = String::from(if extend { "extend " } else { "" });
         code += &format!("{} {}", entry.kind().keyword(), entry.name());
         let mut interfaces: Vec<&str> = Vec::new();

@@ -36,6 +36,12 @@ impl Definition {
             Self::Directive(node) => node.range,
         }
     }
+
+    /// 操作かフラグメントか。ほかは、スキーマの側の宣言。
+    #[must_use]
+    pub fn is_query(&self) -> bool {
+        matches!(self, Self::Operation(_) | Self::Fragment(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

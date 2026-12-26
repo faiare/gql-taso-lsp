@@ -25,15 +25,16 @@ mod types;
 mod values;
 mod variables;
 
+pub(crate) use merging::Renaming;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::declarations::Place;
+use crate::declarations::{Place, type_definitions};
 use crate::index::{Index, View};
 use crate::locale::Locale;
 use crate::sources::Sources;
 use crate::syntax::Tree;
-use crate::syntax::ast::Definition;
 use crate::text::TextRange;
 use checker::{Checker, Library};
 use typed::Site;
@@ -149,7 +150,10 @@ pub struct Target<'a> {
 pub fn diagnose(target: Target, locale: Locale, cancelled: &AtomicBool) -> Vec<Diagnostic> {
     // クエリの側と、宣言の側。
     let (mut uses, mut declarations) = (None, None);
-    for view in target.index.schemas(target.path) {
+    let views = target.index.schemas(target.path);
+    let declares = views.iter().any(|view| view.declares);
+    let is_cleared = |found: &Option<Vec<Diagnostic>>| found.as_ref().is_some_and(Vec::is_empty);
+    for view in views {
         let found = diagnose_in(target, view, locale, cancelled).into_iter();
         let (inside, outside) = found.partition(|one| is_in_declaration(target.tree, one));
         keep_common(&mut uses, outside);
@@ -157,11 +161,14 @@ pub fn diagnose(target: Target, locale: Locale, cancelled: &AtomicBool) -> Vec<D
         if view.declares {
             keep_common(&mut declarations, inside);
         }
-        if cancelled.load(Ordering::Relaxed) {
+        // 残っているものがなければ、ほかのスキーマで見ても増えない。
+        let is_done = is_cleared(&uses) && (!declares || is_cleared(&declarations));
+        if is_done || cancelled.load(Ordering::Relaxed) {
             break;
         }
     }
-    let mut found = uses.unwrap_or_default();
+    let mut found = syntax::diagnose(target.tree, locale);
+    found.extend(uses.unwrap_or_default());
     found.extend(declarations.unwrap_or_default());
     found.sort_by_key(|one| (one.range.start, one.range.end));
     found
@@ -184,23 +191,39 @@ fn keep_common(known: &mut Option<Vec<Diagnostic>>, found: Vec<Diagnostic>) {
     });
 }
 
-/// 型などの宣言の中の、構文のほかの誤りか。
+/// 型などの宣言の中の誤りか。
 fn is_in_declaration(tree: &Tree, found: &Diagnostic) -> bool {
-    let mut definitions = tree.document.definitions.iter();
-    found.code != syntax::CODE
-        && definitions.any(|definition| {
-            is_declaration(definition) && definition.range().contains_range(found.range)
+    type_definitions(tree).any(|definition| definition.contains_range(found.range))
+}
+
+/// 名前を変えると、`target` で新しくぶつかる、結果の同じ所のフィールド。
+pub(crate) fn clash(target: Target, renaming: Renaming, cancelled: &AtomicBool) -> Option<Place> {
+    let is_renamed = |place: &Place| {
+        let mut ranges = renaming.places.get(&*place.path).into_iter().flatten();
+        ranges.any(|range| place.range.contains_range(*range))
+    };
+    let mut views = target.index.schemas(target.path).into_iter();
+    views.find_map(|view| {
+        let library = Library::load(target, view.schema);
+        let checker = Checker::new(target, view, &library, Locale::default(), cancelled);
+        merging::check(&checker);
+        let known: Vec<TextRange> = checker.take().iter().map(|one| one.range).collect();
+        merging::check_renamed(&checker, Some(renaming));
+        let mut found = checker.take().into_iter();
+        let new = found.find(|one| !known.contains(&one.range))?;
+        // 変えない方を見せる。
+        let related = new.related.into_iter().map(|related| related.place);
+        let mut places = related.chain([checker.here(new.range)]);
+        let first = places.next()?;
+        Some(if is_renamed(&first) {
+            places.next()?
+        } else {
+            first
         })
+    })
 }
 
-fn is_declaration(definition: &Definition) -> bool {
-    !matches!(
-        definition,
-        Definition::Operation(_) | Definition::Fragment(_)
-    )
-}
-
-/// `view` のスキーマで見た誤り。
+/// `view` のスキーマで見た、構文のほかの誤り。
 fn diagnose_in(
     target: Target,
     view: View,
@@ -209,7 +232,6 @@ fn diagnose_in(
 ) -> Vec<Diagnostic> {
     let library = Library::load(target, view.schema);
     let checker = Checker::new(target, view, &library, locale, cancelled);
-    checker.add_all(syntax::diagnose(target.tree, locale));
     let rules: [fn(&Checker); 13] = [
         names::check,
         deprecated::check,

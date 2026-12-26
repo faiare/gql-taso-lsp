@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
+use crate::completion::Request;
 use crate::completion::marked::Marked;
-use crate::completion::{Request, description};
 use crate::describe::Describer;
 use crate::index::InputSummary;
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol, Visitor, visit};
@@ -101,7 +101,7 @@ pub fn signature(request: &Request) -> Option<Signature> {
     let is_left = |input: &InputSummary| written.iter().all(|(_, name)| *input.name != **name);
     Some(Signature {
         label,
-        description: description(schema, &describer, symbol),
+        description: describer.symbol(symbol, schema),
         parameters,
         active,
         next: declared.iter().position(is_left),
