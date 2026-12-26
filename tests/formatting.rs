@@ -1,7 +1,7 @@
 //! 整形。
 
 use gql_taso_lsp::embedded::Section;
-use gql_taso_lsp::formatting::{Edit, Options, apply, format};
+use gql_taso_lsp::formatting::{Edit, Options, Unformatted, apply, format};
 use gql_taso_lsp::syntax::lexer::{Kind, lex};
 use gql_taso_lsp::text::TextRange;
 
@@ -20,7 +20,7 @@ const SPACES: Options = Options {
 };
 
 fn edits(source: &str) -> Vec<Edit> {
-    format(&parse(source), None, SPACES).unwrap_or_else(|| panic!("整形しない:\n{source}"))
+    format(&parse(source), None, SPACES).unwrap_or_else(|_| panic!("整形しない:\n{source}"))
 }
 
 /// 整形した結果。もう一度整形しても変わらないことも確かめる。
@@ -268,7 +268,11 @@ fn the_indent_is_asked_by_the_client() {
 #[test]
 fn broken_documents_are_left_alone() {
     for source in ["{ a", "type A { a: }", "{ a(b: \"c) }", "query { a } }"] {
-        assert_eq!(format(&parse(source), None, SPACES), None, "{source}");
+        assert_eq!(
+            format(&parse(source), None, SPACES),
+            Err(Unformatted::Unsure),
+            "{source}"
+        );
     }
     for source in ["", "\n\n", "# a\n"] {
         assert_eq!(edits(source), [], "{source:?}");

@@ -9,13 +9,19 @@ use std::time::{Duration, Instant};
 use gql_taso_lsp::config::{Config, Content};
 use gql_taso_lsp::diagnostics::{MAX_FOUND, Target, diagnose};
 use gql_taso_lsp::folders::Folders;
+use gql_taso_lsp::formatting::{Options, Unformatted, apply, format};
 use gql_taso_lsp::locale::Locale;
 use gql_taso_lsp::project::load;
 use gql_taso_lsp::references::find;
 use gql_taso_lsp::resolve::at;
 use gql_taso_lsp::selection::ranges;
+use serde_json::{Value, json};
+
+use client::Client;
 use support::{Files, Project, index, parse, parse_as, path};
 
+#[allow(dead_code, reason = "一部の項目だけを使う")]
+mod client;
 mod support;
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -206,6 +212,73 @@ fn many_places_are_selected_quickly() {
     let found = within("selection", || ranges(&tree, &offsets));
     assert_eq!(found.len(), offsets.len());
     assert!(found.iter().all(|ranges| ranges.len() > 1));
+}
+
+/// 細かい編集が多すぎるときは、1 つにまとめる。結果は変わらない。
+#[test]
+fn many_edits_are_sent_as_one() {
+    let source = format!("{{{}}} # c\n{{b}}", "a ".repeat(120_000));
+    let options = Options {
+        tab_width: 2,
+        uses_tabs: false,
+    };
+    let edits = within("format", || format(&parse(&source), None, options)).unwrap();
+    assert_eq!(edits.len(), 1);
+    let expected = format!("{{\n{}}} # c\n{{\n  b\n}}\n", "  a\n".repeat(120_000));
+    assert_eq!(apply(&source, &edits), expected);
+}
+
+/// 行頭の長い空白は、整形すると行の数だけ増える。
+#[test]
+fn documents_that_grow_too_much_are_not_formatted() {
+    let source = format!("{}gql`{{ {}}}`", " ".repeat(100_000), "a ".repeat(100_000));
+    let tree = parse_as("a.ts", &source);
+    let options = Options {
+        tab_width: 2,
+        uses_tabs: false,
+    };
+    let range = Some(tree.sections[0].range);
+    let found = within("format", || format(&tree, range, options));
+    assert_eq!(found, Err(Unformatted::TooLarge));
+}
+
+/// 大きすぎる答えは、途中で切らずに、理由を添えて断る。
+#[test]
+fn huge_answers_are_refused() {
+    // 場所のそれぞれに、長い URI が付く。
+    let name = format!("untitled:{}", "a".repeat(10_000));
+    let path = Path::new(&name);
+    let text = format!("{{ {}}}", "a ".repeat(12_000));
+    let mut client = Client::start();
+    client.initialize(Path::new(env!("CARGO_TARGET_TMPDIR")), &json!({}));
+    client.did_open(path, &text);
+    client.did_open(Path::new("untitled:b"), "type Query { a: Int }");
+    let document = json!({"textDocument": {"uri": name}});
+    let mut references = client::at(path, 0, 2);
+    references["context"] = json!({"includeDeclaration": true});
+    // 深い字下げで、元の何十倍にもなる。
+    let deep = format!(
+        "{}{}{}",
+        "{a".repeat(190),
+        " a".repeat(20_000),
+        "}".repeat(190)
+    );
+    client.did_open(Path::new("untitled:deep"), &deep);
+    let mut formatting = json!({"textDocument": {"uri": "untitled:deep"}});
+    formatting["options"] = json!({"tabSize": 16, "insertSpaces": true});
+    for (method, params) in [
+        ("textDocument/documentSymbol", &document),
+        ("textDocument/references", &references),
+        ("textDocument/formatting", &formatting),
+    ] {
+        let id = client.send(method, params);
+        let response = client.response(id);
+        assert_eq!(response["error"]["code"], -32803, "{method}");
+        assert_ne!(response["error"]["message"], Value::Null);
+    }
+    // 1 つずつは小さいので、答える。
+    let highlights = client.request("textDocument/documentHighlight", &client::at(path, 0, 2));
+    assert_eq!(highlights.as_array().unwrap().len(), 12_000);
 }
 
 /// 開くと、書く相手が現れるまで返らない。

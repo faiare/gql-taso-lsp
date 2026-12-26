@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use lsp_types::{Position, Range, SelectionRange};
-use serde_json::{Value, json};
 
 use super::position::Positions;
 use super::query::{Client, Snapshot};
@@ -13,15 +12,18 @@ use crate::sources::Sources as _;
 /// `asked` のそれぞれの位置について、内側から広がる範囲。順は `asked` と同じ。
 ///
 /// GraphQL の外の位置には、仕様のとおり、その位置の空の範囲を返す。外だけを尋ねられたら `null`。
-pub fn answer(snapshot: &Snapshot, path: &Path, asked: &[Position], client: Client) -> Value {
-    let Some(tree) = snapshot.tree(path) else {
-        return Value::Null;
-    };
+pub fn answer(
+    snapshot: &Snapshot,
+    path: &Path,
+    asked: &[Position],
+    client: Client,
+) -> Option<Vec<SelectionRange>> {
+    let tree = snapshot.tree(path)?;
     let offsets = asked.iter();
     let offsets = offsets.map(|position| client.encoding.at(&tree.source, *position));
     let found = ranges(&tree, &offsets.collect::<Vec<_>>());
     if found.iter().all(Vec::is_empty) {
-        return Value::Null;
+        return None;
     }
     let ends = found.iter().flatten();
     let ends = ends.flat_map(|range| [range.start, range.end]);
@@ -39,5 +41,5 @@ pub fn answer(snapshot: &Snapshot, path: &Path, asked: &[Position], client: Clie
             parent: None,
         })
     });
-    json!(found.collect::<Vec<_>>())
+    Some(found.collect())
 }

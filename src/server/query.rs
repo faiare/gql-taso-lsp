@@ -4,6 +4,7 @@
 //! `capabilities.rs` で知らせる。答えの中身は、機能ごとのファイルに書く。
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +20,8 @@ use lsp_types::request::{
 use lsp_types::{
     DiagnosticTag, FormattingOptions, Position, Range, TextDocumentPositionParams, Uri,
 };
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
 use super::folding::{self, Folding};
@@ -34,7 +35,7 @@ use super::{
 };
 use crate::folders::Folders;
 use crate::index::{BUILTIN, BUILTIN_SOURCE, Index};
-use crate::locale::Locale;
+use crate::locale::{Locale, localized};
 use crate::project;
 use crate::sources::Sources;
 use crate::syntax::{Language, Tree};
@@ -376,6 +377,11 @@ pub fn error(code: ErrorCode, message: &str) -> ResponseError {
     }
 }
 
+/// 答えの JSON の大きさの上限。16 MB のスキーマのアウトラインも、普通は収まる。
+///
+/// 超えたら、途中で切らずに断る。どこまで届いたかを、相手は知ることができない。
+const MAX_ANSWER: usize = 100 << 20;
+
 /// 要求への答えと、利用者に知らせること。
 pub struct Answer {
     /// 結果の JSON。[`Value`] に組み立てずに書く。大きなファイルの色分けなどは、数 MB になる。
@@ -383,13 +389,51 @@ pub struct Answer {
     pub notice: Option<String>,
 }
 
-impl<T: Serialize> From<T> for Answer {
-    fn from(result: T) -> Self {
-        Self {
-            // 失敗するのは、文字列にならない名前の対応があるときだけ。
-            result: serde_json::to_string(&result).expect("the answer cannot be written as JSON"),
+impl Answer {
+    /// # Errors
+    ///
+    /// [`MAX_ANSWER`] を超えるとき。
+    pub fn new(result: impl Serialize, locale: Locale) -> Result<Self, ResponseError> {
+        let mut written = Limited(Vec::new());
+        // ほかに失敗するのは、文字列にならない名前の対応があるときだけで、答えにはない。
+        serde_json::to_writer(&mut written, &result).map_err(|_| {
+            let message = localized!(
+                locale,
+                "The answer is too large to send",
+                "答えが大きすぎるので、送らない"
+            );
+            error(ErrorCode::RequestFailed, &message)
+        })?;
+        Ok(Self {
+            result: String::from_utf8(written.0).expect("JSON is written in UTF-8"),
             notice: None,
+        })
+    }
+}
+
+/// [`MAX_ANSWER`] まで書けるもの。
+struct Limited(Vec<u8>);
+
+impl io::Write for Limited {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0.len() + bytes.len() > MAX_ANSWER {
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 配列の答え。書くときに 1 つずつ作り、すべてを並べて持たない。
+pub struct Each<I>(pub I);
+
+impl<I: Iterator<Item: Serialize> + Clone> Serialize for Each<I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.clone())
     }
 }
 
@@ -450,49 +494,71 @@ impl Query {
         client: Client,
         cancelled: &AtomicBool,
     ) -> Result<Answer, ResponseError> {
+        let locale = client.locale;
         // 順を待つ間に、要らなくなったもの。
         if cancelled.load(Ordering::Relaxed) {
-            return Ok(Value::Null.into());
+            return Answer::new(Value::Null, locale);
         }
-        let pointed = |position| Pointed::new(snapshot, &self.path, position, client);
-        Ok(match &self.kind {
+        let path = &self.path;
+        let pointed = |position| Pointed::new(snapshot, path, position, client);
+        match &self.kind {
             Kind::Actions(asked) => {
-                actions::answer(snapshot, &self.path, client, asked, cancelled).into()
+                let found = actions::answer(snapshot, path, client, asked, cancelled);
+                Answer::new(found, locale)
             }
             Kind::Diagnostics => {
-                diagnostics::report(snapshot, &self.path, client, cancelled).into()
+                let found = diagnostics::report(snapshot, path, client, cancelled);
+                Answer::new(found, locale)
             }
-            Kind::Definition(position) => definition::declared(&pointed(*position)).into(),
-            Kind::TypeDefinition(position) => definition::typed(&pointed(*position)).into(),
-            Kind::Implementation(position) => definition::implemented(&pointed(*position)).into(),
-            Kind::Hover(position) => hover::answer(&pointed(*position)).into(),
-            Kind::Highlight(position) => references::highlights(&pointed(*position)).into(),
+            Kind::Definition(position) => {
+                Answer::new(definition::declared(&pointed(*position)), locale)
+            }
+            Kind::TypeDefinition(position) => {
+                Answer::new(definition::typed(&pointed(*position)), locale)
+            }
+            Kind::Implementation(position) => {
+                Answer::new(definition::implemented(&pointed(*position)), locale)
+            }
+            Kind::Hover(position) => Answer::new(hover::answer(&pointed(*position)), locale),
+            Kind::Highlight(position) => {
+                Answer::new(references::highlights(&pointed(*position)), locale)
+            }
             Kind::References(position, include_declaration) => {
-                references::list(&pointed(*position), *include_declaration, cancelled).into()
+                references::list(&pointed(*position), *include_declaration, cancelled)
             }
             Kind::Completion {
                 position,
                 after_space,
             } => {
-                let path = &self.path;
-                completion::answer(snapshot, path, *position, *after_space, client).into()
+                let found = completion::answer(snapshot, path, *position, *after_space, client);
+                Answer::new(found, locale)
             }
-            Kind::ResolveCompletion(item) => completion::resolve(snapshot, item, client).into(),
+            Kind::ResolveCompletion(item) => {
+                Answer::new(completion::resolve(snapshot, item, client), locale)
+            }
             Kind::Signature(position) => {
-                signature::answer(snapshot, &self.path, *position, client).into()
+                let found = signature::answer(snapshot, path, *position, client);
+                Answer::new(found, locale)
             }
-            Kind::PrepareRename(position) => references::prepare(&pointed(*position))?.into(),
-            Kind::Rename(position, new) => references::rename(&pointed(*position), new, cancelled)?,
-            Kind::Folding => folding::answer(snapshot, &self.path, client).into(),
+            Kind::PrepareRename(position) => {
+                Answer::new(references::prepare(&pointed(*position))?, locale)
+            }
+            Kind::Rename(position, new) => references::rename(&pointed(*position), new, cancelled),
+            Kind::Folding => Answer::new(folding::answer(snapshot, path, client), locale),
             Kind::Format(range, options) => {
-                formatting::edits(snapshot, &self.path, *range, options, client).into()
+                formatting::edits(snapshot, path, *range, options, client)
             }
-            Kind::Outline => symbols::document(snapshot, &self.path, client).into(),
-            Kind::Search(query) => symbols::search(snapshot, query, client, cancelled).into(),
+            Kind::Outline => symbols::document(snapshot, path, client),
+            Kind::Search(query) => {
+                let found = symbols::search(snapshot, query, client, cancelled);
+                Answer::new(found, locale)
+            }
             Kind::Selection(positions) => {
-                selection::answer(snapshot, &self.path, positions, client).into()
+                Answer::new(selection::answer(snapshot, path, positions, client), locale)
             }
-            Kind::Tokens(range) => tokens::answer(snapshot, &self.path, *range, client).into(),
-        })
+            Kind::Tokens(range) => {
+                Answer::new(tokens::answer(snapshot, path, *range, client), locale)
+            }
+        }
     }
 }

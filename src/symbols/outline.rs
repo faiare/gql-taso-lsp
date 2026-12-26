@@ -2,6 +2,8 @@
 //!
 //! 索引を使わず、構文木だけを読む。書きかけのものも、名前があれば集める。
 
+use std::borrow::Cow;
+
 use super::Kind;
 use crate::syntax::Tree;
 use crate::syntax::ast::*;
@@ -9,9 +11,9 @@ use crate::text::TextRange;
 
 /// 宣言 1 つ。
 #[derive(Debug, PartialEq, Eq)]
-pub struct Item {
+pub struct Item<'a> {
     /// ディレクティブは `@` を、フラグメントの展開は `...` を付ける。名前のない操作では `query` など。
-    pub name: String,
+    pub name: Cow<'a, str>,
     pub kind: Kind,
     /// フィールドの型か、`extend type` などのキーワード。
     pub detail: Option<String>,
@@ -20,12 +22,12 @@ pub struct Item {
     pub range: TextRange,
     /// 名前だけの範囲。いつも [`Self::range`] の中にある。
     pub name_range: TextRange,
-    pub children: Vec<Item>,
+    pub children: Vec<Item<'a>>,
 }
 
 /// `tree` の宣言。名前のまだないものは除き、その中の宣言は外側に入れる。
 #[must_use]
-pub fn outline(tree: &Tree) -> Vec<Item> {
+pub fn outline(tree: &Tree) -> Vec<Item<'_>> {
     let outliner = Outliner { tree };
     let definitions = tree.document.definitions.iter();
     definitions
@@ -37,14 +39,14 @@ struct Outliner<'a> {
     tree: &'a Tree,
 }
 
-impl Outliner<'_> {
+impl<'a> Outliner<'a> {
     /// `range` の字句を、空白 1 つずつで区切ったもの。
     fn text(&self, range: TextRange) -> String {
         let words = range.of(&self.tree.source).split_whitespace();
         words.collect::<Vec<_>>().join(" ")
     }
 
-    fn definition(&self, node: &Definition) -> Vec<Item> {
+    fn definition(&self, node: &Definition) -> Vec<Item<'a>> {
         let (kind, detail, name, children, directives) = match node {
             Definition::Operation(node) => return vec![self.operation(node)],
             Definition::Fragment(node) => {
@@ -88,7 +90,7 @@ impl Outliner<'_> {
         };
         let sigil = if kind == Kind::Directive { "@" } else { "" };
         vec![Item {
-            name: format!("{sigil}{}", self.tree.text(name)),
+            name: format!("{sigil}{}", self.tree.text(name)).into(),
             kind,
             detail,
             is_deprecated: self.is_deprecated(directives),
@@ -98,14 +100,14 @@ impl Outliner<'_> {
         }]
     }
 
-    fn operation(&self, node: &Operation) -> Item {
+    fn operation(&self, node: &Operation) -> Item<'a> {
         let keyword = node.kind.keyword();
         let named = node.name.map(|name| (self.tree.text(name), name.range));
         // 短い書き方なら、`{`。
         let start = TextRange::at(node.range.start as usize, 1);
         let (name, name_range) = named.unwrap_or((keyword, node.keyword.unwrap_or(start)));
         Item {
-            name: name.to_owned(),
+            name: name.into(),
             kind: Kind::Operation,
             detail: named.map(|_| keyword.to_owned()),
             is_deprecated: false,
@@ -116,23 +118,26 @@ impl Outliner<'_> {
     }
 
     /// 1 段目の選択。その中までは集めない。
-    fn selections(&self, set: Option<&SelectionSet>) -> Vec<Item> {
+    fn selections(&self, set: Option<&SelectionSet>) -> Vec<Item<'a>> {
         let selections = set.iter().flat_map(|set| &set.selections);
         let items = selections.filter_map(|selection| {
-            let (name, name_range) = match selection {
+            let (name, name_range): (Cow<str>, _) = match selection {
                 Selection::Field(node) => {
                     let name = node.response_name()?;
-                    (self.tree.text(name).to_owned(), name.range)
+                    (self.tree.text(name).into(), name.range)
                 }
                 Selection::Spread(node) => {
                     let name = node.name?;
-                    (format!("...{}", self.tree.text(name)), name.range)
+                    (format!("...{}", self.tree.text(name)).into(), name.range)
                 }
                 Selection::Inline(node) => match node.type_condition {
-                    Some(name) => (format!("... on {}", self.tree.text(name)), name.range),
+                    Some(name) => (
+                        format!("... on {}", self.tree.text(name)).into(),
+                        name.range,
+                    ),
                     None => {
                         let start = TextRange::at(node.range.start as usize, "...".len());
-                        ("...".to_owned(), start)
+                        ("...".into(), start)
                     }
                 },
             };
@@ -149,9 +154,9 @@ impl Outliner<'_> {
         items.collect()
     }
 
-    fn root(&self, node: &RootOperation) -> Item {
+    fn root(&self, node: &RootOperation) -> Item<'a> {
         Item {
-            name: self.tree.text(node.operation).to_owned(),
+            name: self.tree.text(node.operation).into(),
             kind: Kind::Field,
             detail: node.ty.map(|name| self.tree.text(name).to_owned()),
             is_deprecated: false,
@@ -161,9 +166,9 @@ impl Outliner<'_> {
         }
     }
 
-    fn members(&self, node: &TypeDefinition) -> Vec<Item> {
+    fn members(&self, node: &TypeDefinition) -> Vec<Item<'a>> {
         let member = |name: Name, range, kind, ty: Option<&Type>, directives: &[Directive]| Item {
-            name: self.tree.text(name).to_owned(),
+            name: self.tree.text(name).into(),
             kind,
             detail: ty.map(|ty| self.text(ty.range())),
             is_deprecated: self.is_deprecated(directives),

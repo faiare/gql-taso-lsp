@@ -69,7 +69,7 @@ impl<'a> Printer<'a> {
                 newlines,
             }));
         }
-        Doc::Seq(seq)
+        seq.into_doc()
     }
 
     /// 節の前のコメント。
@@ -142,11 +142,11 @@ impl<'a> Printer<'a> {
                         flat: COMMA,
                     });
                 }
-                inner.line(Line::Soft).push(Doc::Seq(item));
+                inner.line(Line::Soft).push(item.into_doc());
             }
             seq.push(Doc::Indent(inner));
         }
-        seq.line(Line::Soft).push(Doc::Seq(close));
+        seq.line(Line::Soft).push(close.into_doc());
         Doc::Group(seq)
     }
 
@@ -247,7 +247,7 @@ impl<'a> Printer<'a> {
             }
             Value::List(node) => {
                 let mut open = text("[");
-                open.push(Doc::Seq(printer.dangling_seq(range)));
+                open.push(printer.dangling_seq(range).into_doc());
                 let items = node.items.iter();
                 let items = items.map(|item| one(printer.value(item)));
                 let items = items.collect();
@@ -256,7 +256,7 @@ impl<'a> Printer<'a> {
             Value::Object(node) => {
                 let is_empty = node.fields.is_empty();
                 let mut open = text(if is_empty { "{" } else { "{ " });
-                open.push(Doc::Seq(printer.dangling_seq(range)));
+                open.push(printer.dangling_seq(range).into_doc());
                 let mut close = Seq::default();
                 if !is_empty {
                     close.push(Doc::IfBroken {
@@ -388,7 +388,7 @@ impl<'a> Printer<'a> {
                 printer.arguments(&node.arguments, &mut field);
                 printer.directives(&node.directives, &mut field);
                 printer.optional_selection_set(node.selection_set.as_ref(), &mut field);
-                seq.push(Doc::Group(field));
+                seq.push(field.into_group());
             }
             Selection::Spread(node) => {
                 seq.text("...");

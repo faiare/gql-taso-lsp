@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use lsp_types::{Location, Range};
+use lsp_types::{Location, Range, Uri};
 
 use super::position::Positions;
 use super::query::{Client, Snapshot};
@@ -53,17 +53,24 @@ impl<'a> Places<'a> {
         Some(ranges.collect())
     }
 
-    /// ファイルの順の `places`。相手の開けないもの（初めからある宣言）と、読めないファイルのものは除く。
-    pub fn locations(&mut self, places: &[Place]) -> Vec<Location> {
-        let mut found = Vec::with_capacity(places.len());
-        for file in places.chunk_by(|one, other| one.path == other.path) {
+    /// ファイルの順の `places` の、ファイルごとの範囲。相手の開けないもの（初めからある宣言）と、読めない
+    /// ファイルのものは除く。
+    pub fn files(&mut self, places: &[Place]) -> Vec<(Uri, Vec<Range>)> {
+        let files = places.chunk_by(|one, other| one.path == other.path);
+        let files = files.filter_map(|file| {
             let path = &file[0].path;
-            let Some(uri) = self.snapshot.uri(path) else {
-                continue;
-            };
-            let ranges = self.ranges(path, file).into_iter().flatten();
-            found.extend(ranges.map(|range| Location::new(uri.clone(), range)));
-        }
-        found
+            Some((self.snapshot.uri(path)?, self.ranges(path, file)?))
+        });
+        files.collect()
+    }
+
+    /// [`Self::files`] の、1 つずつの場所。
+    pub fn locations(&mut self, places: &[Place]) -> Vec<Location> {
+        let files = self.files(places).into_iter();
+        let locations = files.flat_map(|(uri, ranges)| {
+            let ranges = ranges.into_iter();
+            ranges.map(move |range| Location::new(uri.clone(), range))
+        });
+        locations.collect()
     }
 }

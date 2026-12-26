@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use client::{Client, place, project, uri};
 use gql_taso_lsp::embedded::Host;
 use gql_taso_lsp::folding::folds;
-use gql_taso_lsp::formatting::{Options, apply, format};
+use gql_taso_lsp::formatting::{Options, Unformatted, apply, format};
 use gql_taso_lsp::selection::ranges;
 use gql_taso_lsp::syntax::{Language, Tree};
 use gql_taso_lsp::text::TextRange;
@@ -460,12 +460,13 @@ const SPACES: Options = Options {
 /// 1 つ目の文書の整形。整形しなければ `None`。
 fn formatted(source: &str, options: Options) -> Option<String> {
     let tree = Tree::parse(source, Language::Embedded(Host::ScriptWithJsx));
-    assert_eq!(format(&tree, None, options), None, "全体は整形しない");
-    let edits = format(&tree, Some(tree.sections[0].range), options)?;
+    let whole = format(&tree, None, options);
+    assert_eq!(whole, Err(Unformatted::Unsure), "全体は整形しない");
+    let edits = format(&tree, Some(tree.sections[0].range), options).ok()?;
     let output = apply(source, &edits);
     let again = Tree::parse(&*output, Language::Embedded(Host::ScriptWithJsx));
     let twice = format(&again, Some(again.sections[0].range), options);
-    assert_eq!(twice, Some(Vec::new()), "2 度目で変わる:\n{output}");
+    assert_eq!(twice, Ok(Vec::new()), "2 度目で変わる:\n{output}");
     Some(output)
 }
 
@@ -534,7 +535,7 @@ fn unsure_documents_are_left_alone() {
     let nested = embedded("a.ts", "gql`{a} ${gql`{b}`}`");
     assert_eq!(
         format(&nested, Some(nested.sections[1].range), SPACES),
-        None
+        Err(Unformatted::Unsure)
     );
 }
 
@@ -555,11 +556,11 @@ fn only_the_asked_document_is_formatted() {
     ] {
         assert_eq!(
             format(&tree, Some(TextRange::new(start, end)), SPACES),
-            None
+            Err(Unformatted::Unsure)
         );
     }
     let both = tree.sections[0].range.cover(second);
-    assert_eq!(format(&tree, Some(both), SPACES), None);
+    assert_eq!(format(&tree, Some(both), SPACES), Err(Unformatted::Unsure));
 }
 
 #[test]

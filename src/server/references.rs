@@ -3,44 +3,47 @@
 use std::sync::atomic::AtomicBool;
 
 use lsp_server::{ErrorCode, ResponseError};
-use lsp_types::{DocumentHighlight, DocumentHighlightKind, PrepareRenameResponse};
+use lsp_types::{DocumentHighlight, DocumentHighlightKind, Location, PrepareRenameResponse};
 use serde_json::{Value, json};
 
 use super::places::Places;
 use super::pointed::Pointed;
-use super::query::{Answer, error};
+use super::query::{Answer, Each, error};
 use super::writer::Writer;
 use crate::locale::localized;
 use crate::references::{find, find_in_file};
 use crate::rename::{self, Refusal};
 use crate::resolve::Symbol;
 
-pub fn list(pointed: &Pointed, include_declaration: bool, cancelled: &AtomicBool) -> Value {
-    let Some((origin, offset)) = pointed.origin() else {
-        return Value::Null;
-    };
-    let Some(occurrence) = origin.at(offset) else {
-        return Value::Null;
-    };
-    // 取り消された要求の答えは、捨てられる。
-    let Some(found) = find(&origin, occurrence, cancelled) else {
-        return Value::Null;
+pub fn list(
+    pointed: &Pointed,
+    include_declaration: bool,
+    cancelled: &AtomicBool,
+) -> Result<Answer, ResponseError> {
+    let locale = pointed.client.locale;
+    let found = pointed.origin().and_then(|(origin, offset)| {
+        // 取り消された要求の答えは、捨てられる。
+        find(&origin, origin.at(offset)?, cancelled)
+    });
+    let Some(found) = found else {
+        return Answer::new(Value::Null, locale);
     };
     let mut places = found.references;
     if include_declaration {
         places.extend(found.declarations);
         places.sort_unstable();
     }
-    json!(Places::new(pointed.snapshot, pointed.client).locations(&places))
+    let files = Places::new(pointed.snapshot, pointed.client).files(&places);
+    let locations = files.iter().flat_map(|(uri, ranges)| {
+        let ranges = ranges.iter();
+        ranges.map(|range| Location::new(uri.clone(), *range))
+    });
+    Answer::new(Each(locations), locale)
 }
 
-pub fn highlights(pointed: &Pointed) -> Value {
-    let Some((origin, offset)) = pointed.origin() else {
-        return Value::Null;
-    };
-    let Some(occurrence) = origin.at(offset) else {
-        return Value::Null;
-    };
+pub fn highlights(pointed: &Pointed) -> Option<Vec<DocumentHighlight>> {
+    let (origin, offset) = pointed.origin()?;
+    let occurrence = origin.at(offset)?;
     let found = find_in_file(&origin, occurrence);
     let mut places = Places::new(pointed.snapshot, pointed.client);
     let mut highlights = Vec::new();
@@ -56,7 +59,7 @@ pub fn highlights(pointed: &Pointed) -> Value {
         }));
     }
     highlights.sort_by_key(|highlight| highlight.range.start);
-    json!(highlights)
+    Some(highlights)
 }
 
 pub fn prepare(pointed: &Pointed) -> Result<Value, ResponseError> {
@@ -110,7 +113,7 @@ pub fn rename(
     };
     Ok(Answer {
         notice: writer.notice(&renamed),
-        ..edit.into()
+        ..Answer::new(edit, locale)?
     })
 }
 
