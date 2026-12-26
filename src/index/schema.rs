@@ -182,6 +182,7 @@ impl Schema {
             ..Self::default()
         };
         let mut applied: Vec<&Name> = Vec::new();
+        let mut is_whole = true;
         for (path, file) in files {
             fn declared<T>(path: &Arc<Path>, item: &Arc<T>) -> Declared<T> {
                 Declared {
@@ -219,10 +220,10 @@ impl Schema {
                 .extend(schemas.map(|item| (path.clone(), item.clone())));
             applied.extend(&file.applied);
             schema.is_readable &= !file.is_broken;
+            is_whole &= !file.hides_declarations;
         }
         let mut applied = applied.into_iter();
-        schema.is_closed =
-            schema.is_readable && applied.all(|name| !schema.directive(name).is_empty());
+        schema.is_closed = is_whole && applied.all(|name| !schema.directive(name).is_empty());
         schema
     }
 

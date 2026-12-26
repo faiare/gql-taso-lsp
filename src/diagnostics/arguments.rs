@@ -159,7 +159,10 @@ pub mod sample {
                 if entry.has_directive("oneOf") {
                     required = entry.inputs().map(|(_, input)| input).take(1).collect();
                 }
-                format!("{{{}}}", inputs(checker, &required, depth))
+                match &*inputs(checker, &required, depth) {
+                    "" => "{}".to_owned(),
+                    fields => format!("{{ {fields} }}"),
+                }
             }
             _ => "\"\"".into(),
         }

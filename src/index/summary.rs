@@ -26,6 +26,8 @@ pub struct FileSummary {
     pub applied: Vec<Name>,
     /// 構文の誤りがあり、読めていない宣言があるかもしれない。
     pub is_broken: bool,
+    /// 読めなかった所に、スキーマの宣言があるかもしれないか。
+    pub hides_declarations: bool,
 }
 
 /// 書かれた名前。
@@ -244,6 +246,7 @@ pub fn summarize(tree: &Tree) -> FileSummary {
     };
     let mut file = FileSummary {
         is_broken: !tree.errors.is_empty(),
+        hides_declarations: hides_declarations(tree),
         ..FileSummary::default()
     };
     let mut applied = HashSet::new();
@@ -507,4 +510,19 @@ impl Names<'_> {
             }
         }
     }
+}
+
+/// 操作とフラグメントの外に、構文の誤りがあるか。
+fn hides_declarations(tree: &Tree) -> bool {
+    let mut definitions = tree.document.definitions.iter().peekable();
+    let mut current = None;
+    tree.errors.iter().any(|error| {
+        while let Some(next) = definitions.next_if(|next| next.range().start <= error.range.start) {
+            current = Some(next);
+        }
+        !matches!(
+            current,
+            Some(Definition::Operation(_) | Definition::Fragment(_))
+        )
+    })
 }
