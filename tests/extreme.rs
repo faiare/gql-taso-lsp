@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gql_taso_lsp::config::{Config, Content};
@@ -20,6 +21,7 @@ use gql_taso_lsp::references::find;
 use gql_taso_lsp::resolve::at;
 use gql_taso_lsp::selection::ranges;
 use gql_taso_lsp::sources::Sources;
+use gql_taso_lsp::syntax::Tree;
 use serde_json::{Value, json};
 
 use client::Client;
@@ -683,4 +685,58 @@ fn links_to_one_directory_are_walked_once() {
         );
     }
     assert!(index.schema(&repo.join("q.graphql")).is_closed());
+}
+
+/// 読んだ構文木の、ソースの長さの合計を数える。
+struct Counted(Files, AtomicUsize);
+
+impl Sources for Counted {
+    fn text(&self, path: &Path) -> Option<Arc<str>> {
+        self.0.text(path)
+    }
+
+    fn tree(&self, path: &Path) -> Option<Arc<Tree>> {
+        let tree = self.0.tree(path)?;
+        self.1.fetch_add(tree.source.len(), Ordering::Relaxed);
+        Some(tree)
+    }
+}
+
+/// 1 つの文書の診断が、ほかの大きなファイルの構文木を、いくつも抱えない。
+#[test]
+fn diagnostics_hold_a_few_large_files() {
+    const SIZE: usize = 1 << 20;
+    const COUNT: usize = 30;
+    let schema = ("s.graphql", "type Query { a(b: Int): Int }");
+    let names: Vec<String> = (0..COUNT).map(|at| format!("f{at}.graphql")).collect();
+    let padding = "#".repeat(SIZE);
+    let check = |own: &str, other: &str| {
+        let others: Vec<String> = (0..COUNT)
+            .map(|at| format!("{} {padding}", other.replace("NAME", &format!("N{at}"))))
+            .collect();
+        let mut files = vec![("own.graphql", own), schema];
+        files.extend(
+            names
+                .iter()
+                .zip(&others)
+                .map(|(name, text)| (&**name, &**text)),
+        );
+        let index = index(&files);
+        let sources = Counted(Files::new(&files), AtomicUsize::new(0));
+        let tree = parse_as("own.graphql", own);
+        let target = Target {
+            path: &path("own.graphql"),
+            tree: &tree,
+            index: &index,
+            sources: &sources,
+        };
+        let found = diagnose(target, Locale::English, &AtomicBool::new(false));
+        // 読まなかったもののために、誤りとは言わない。
+        assert!(found.is_empty(), "{found:?}");
+        let read = sources.1.into_inner() / SIZE;
+        assert!((1..=10).contains(&read), "{read} MB");
+    };
+    let spreads: String = (0..COUNT).map(|at| format!("...N{at} ")).collect();
+    check(&format!("{{ {spreads} }}"), "fragment NAME on Query { a }");
+    check("fragment F on Query { a(b: $v) }", "query NAME { ...F }");
 }

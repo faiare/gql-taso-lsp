@@ -6,11 +6,10 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use foldhash::{HashMap, HashSet};
 
-use super::checker::{Checker, Source, judged};
+use super::checker::{Checker, Source, Trees, judged};
 use super::typed::{Expected, Position, Site, merged, visit, visit_fragment};
 use super::{Diagnostic, Inserted, Repair, Tag};
 use crate::declarations::Place;
@@ -440,7 +439,7 @@ fn check_fragments(usages: &Usages, undefined: &HashSet<TextRange>) {
     let checker = usages.checker;
     let schema = checker.schema;
     let mut users: Option<Users> = None;
-    let mut files: HashMap<Arc<Path>, Option<Arc<Tree>>> = HashMap::default();
+    let mut files = Trees::default();
     for node in checker.own_fragments() {
         let Some(name) = node.name.map(|name| checker.tree.text(name)) else {
             continue;
@@ -474,9 +473,7 @@ fn check_fragments(usages: &Usages, undefined: &HashSet<TextRange>) {
             let tree = if own {
                 Some(checker.tree)
             } else {
-                let tree = files.entry(operation.path.clone());
-                let tree = tree.or_insert_with(|| checker.sources.tree(&operation.path));
-                tree.as_deref()
+                files.get(checker.sources, &operation.path)
             };
             let definition = tree.and_then(|tree| {
                 let all = judged(tree).into_iter();

@@ -14,16 +14,42 @@ use crate::index::{InputSummary, Schema, TypeEntry, TypeSummary, View};
 use crate::locale::{Locale, localized};
 use crate::resolve::possible_roots;
 use crate::similar::Similar;
+use crate::sources::Sources;
 use crate::syntax::Tree;
 use crate::syntax::ast::*;
 use crate::text::TextRange;
 
+/// 1 つの文書を調べる間に抱える、ほかのファイルの長さの合計が、これを超えたら、もう読まない。構文木は、
+/// 詰めて書いたファイルの 70 倍ほどになる。
+const MAX_HELD: usize = 8 * 1024 * 1024;
+
+/// 調べ終えるまで抱えておく、ほかのファイルの構文木。
+#[derive(Default)]
+pub struct Trees {
+    /// 読めなかったか、読むのをやめたものは `None`。
+    files: HashMap<Arc<Path>, Option<Arc<Tree>>>,
+    held: usize,
+}
+
+impl Trees {
+    /// `None` なら、中身は分からない。
+    pub fn get(&mut self, sources: &dyn Sources, path: &Arc<Path>) -> Option<&Tree> {
+        if !self.files.contains_key(path) {
+            let is_full = self.held > MAX_HELD;
+            let tree = (!is_full).then(|| sources.tree(path)).flatten();
+            self.held += tree.as_ref().map_or(0, |tree| tree.source.len());
+            self.files.insert(path.clone(), tree);
+        }
+        self.files.get(path)?.as_deref()
+    }
+}
+
 /// 調べるファイルから使うフラグメントの書かれた、ほかのファイル。
-pub struct Library(HashMap<Arc<Path>, Arc<Tree>>);
+pub struct Library(Trees);
 
 impl Library {
     pub fn load(target: Target, schema: &Schema) -> Self {
-        let mut files: HashMap<Arc<Path>, Arc<Tree>> = HashMap::default();
+        let mut files = Trees::default();
         let mut known: HashSet<(Arc<Path>, Arc<str>)> = HashSet::default();
         let own: Arc<Path> = target.path.into();
         let mut left: Vec<(Arc<Path>, Arc<str>)> = Vec::new();
@@ -45,11 +71,8 @@ impl Library {
                 continue;
             };
             let path = &declared.path;
-            if **path != *own && !files.contains_key(path) {
-                let Some(tree) = target.sources.tree(path) else {
-                    continue;
-                };
-                files.insert(path.clone(), tree);
+            if **path != *own && files.get(target.sources, path).is_none() {
+                continue;
             }
             let inner = declared.item.spreads.iter();
             left.extend(inner.map(|name| (path.clone(), name.clone())));
@@ -123,7 +146,7 @@ pub struct Checker<'a> {
     pub path: &'a Path,
     pub tree: &'a Tree,
     pub schema: &'a Schema,
-    pub sources: &'a dyn crate::sources::Sources,
+    pub sources: &'a dyn Sources,
     pub locale: Locale,
     library: &'a Library,
     similar: &'a Similar,
@@ -149,7 +172,8 @@ impl<'a> Checker<'a> {
     ) -> Self {
         let schema: &Schema = view.schema;
         let mut fragments = HashMap::default();
-        let others = library.0.iter().map(|(path, tree)| (&**path, &**tree));
+        let others = library.0.files.iter();
+        let others = others.filter_map(|(path, tree)| Some((&**path, tree.as_deref()?)));
         for (path, tree) in others.chain([(target.path, target.tree)]) {
             for (definition, is_sound) in judged(tree) {
                 let Definition::Fragment(node) = definition else {
@@ -205,7 +229,7 @@ impl<'a> Checker<'a> {
         if path == self.path {
             return Some(self.tree);
         }
-        self.library.0.get(path).map(|tree| &**tree)
+        self.library.0.files.get(path)?.as_deref()
     }
 
     /// もう調べなくてよいか。取り消されたか、[`MAX_FOUND`] まで見つけた。
