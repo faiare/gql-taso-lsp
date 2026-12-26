@@ -15,7 +15,6 @@ use crate::references::has_word;
 use crate::resolve::{Symbol, walk};
 use crate::syntax::Tree;
 use crate::syntax::ast::{Definition, VariableDefinition};
-use crate::text::TextRange;
 
 /// `spreads` から、ほかのフラグメントを通しても使われるフラグメントの名前。
 fn reached<'a>(schema: &'a Schema, spreads: &'a [Name]) -> HashSet<&'a str> {
@@ -124,7 +123,7 @@ fn uses<'a>(origin: &Origin<'a>, name: &str, cancelled: &AtomicBool) -> Option<U
         }
         Some((*path, Some(found)))
     });
-    let read: Option<Vec<(&'a Arc<Path>, Option<Vec<(u32, TextRange, bool)>>)>> = read.collect();
+    let read: Option<Vec<_>> = read.collect();
     let mut uses = Uses {
         scopes: HashMap::default(),
         unreadable: Vec::new(),

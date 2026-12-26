@@ -13,6 +13,7 @@ use super::writer::Writer;
 use crate::locale::localized;
 use crate::references::{find, find_in_file};
 use crate::rename::{self, Refusal};
+use crate::resolve::Symbol;
 
 pub fn list(pointed: &Pointed, include_declaration: bool, cancelled: &AtomicBool) -> Value {
     let Some((origin, offset)) = pointed.origin() else {
@@ -89,6 +90,13 @@ pub fn rename(
         );
         return Err(error(ErrorCode::RequestFailed, &message));
     };
+    // 名前の前の印は、付けて打っても外す。
+    let mark = match occurrence.symbol {
+        Symbol::Variable { .. } => "$",
+        Symbol::Directive(_) => "@",
+        _ => "",
+    };
+    let new = new.strip_prefix(mark).unwrap_or(new);
     let renamed = rename::rename(&origin, occurrence, new, cancelled);
     let renamed = renamed.map_err(|refusal| refused(pointed, &refusal))?;
     let mut writer = Writer::new(pointed.snapshot, pointed.client);
