@@ -2,10 +2,14 @@
 //!
 //! 正しい文書は、書き方によらず文法のとおりに読む。誤りがあったときだけ、もう一度、行の始まりにある
 //! `type` や `query` を定義の始まりとみなして読み直す。閉じ忘れた `{` が、後ろの定義まで飲み込まない。
+//!
+//! `${…}`（[`Kind::Hole`]）の所には、要るものが書かれているとみなす。すぐ隣で足りないものも、その中にあるかも
+//! しれないので、誤りにしない。
 
 use super::ast::*;
 use super::lexer::{Kind, Lexed, Token, lex};
 use super::{ErrorKind, Expected, MAX_DEPTH, SyntaxError};
+use crate::embedded::Section;
 use crate::text::TextRange;
 
 pub struct Parsed {
@@ -14,7 +18,7 @@ pub struct Parsed {
     pub errors: Vec<SyntaxError>,
 }
 
-pub fn parse(source: &str, section: TextRange) -> Parsed {
+pub fn parse(source: &str, section: &Section) -> Parsed {
     let Lexed {
         tokens,
         comments,
@@ -61,7 +65,7 @@ struct Parser<'a> {
     errors: Vec<SyntaxError>,
 }
 
-fn is_definition_keyword(word: &str) -> bool {
+pub(super) fn is_definition_keyword(word: &str) -> bool {
     matches!(word, "fragment" | "schema" | "directive" | "extend")
         || OperationKind::of(word).is_some()
         || TypeKind::of(word).is_some()
@@ -114,6 +118,73 @@ impl Parser<'_> {
         (self.word() == word).then(|| self.bump())
     }
 
+    // `${…}`。
+
+    fn skip_holes(&mut self) {
+        while self.eat(Kind::Hole).is_some() {}
+    }
+
+    /// `user ${args} { id }` のように、同じ行に書かれて、後ろに続きのある `${…}` を読み飛ばす。
+    ///
+    /// `next` は、続きの始まり。
+    fn skip_inner_holes(&mut self, next: &[Kind]) {
+        let mut ahead = 0;
+        while self.kind_after(ahead) == Kind::Hole && self.follows_on_the_line(ahead) {
+            ahead += 1;
+        }
+        if ahead > 0 && next.contains(&self.kind_after(ahead)) {
+            self.skip_holes();
+        }
+    }
+
+    /// `ahead` 個先の字句が、その前の字句と同じ行にあるか。
+    fn follows_on_the_line(&self, ahead: usize) -> bool {
+        let at = self.at + ahead;
+        let Some(before) = at
+            .checked_sub(1)
+            .map(|before| self.tokens[before].range.end)
+        else {
+            return false;
+        };
+        let between = TextRange::new(before, self.tokens[at].range.start);
+        !between.of(self.source).contains('\n')
+    }
+
+    /// いまの字句か前の字句が、`${…}` か。
+    fn is_near_hole(&self) -> bool {
+        let before = self.at.saturating_sub(1);
+        let mut near = self.tokens[before..=self.at].iter();
+        near.any(|token| token.kind == Kind::Hole)
+    }
+
+    /// 並びの中の、`${…}` と、それに続く引数や値。残すものはない。
+    fn skip_unknown_item(&mut self) {
+        self.bump();
+        loop {
+            match self.kind() {
+                Kind::ParenL | Kind::BraceL => self.skip_group(),
+                Kind::Colon | Kind::Equals => {
+                    self.bump();
+                    match self.kind() {
+                        Kind::BraceL | Kind::BracketL => self.skip_group(),
+                        Kind::BraceR | Kind::BracketR | Kind::ParenR => {}
+                        Kind::Dollar => {
+                            self.variable();
+                        }
+                        _ => {
+                            self.bump();
+                        }
+                    }
+                    self.eat(Kind::Bang);
+                }
+                Kind::At => {
+                    self.directives(false);
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// 読み終えた最後の字句の終わりまでの範囲。
     fn since(&self, start: TextRange) -> TextRange {
         let last = self.at.checked_sub(1).map(|at| self.tokens[at].range.end);
@@ -131,10 +202,13 @@ impl Parser<'_> {
 
     /// いまの字句に、`expected` がない。
     fn expected(&mut self, expected: Expected) {
-        self.error(self.range(), ErrorKind::Expected(expected));
+        if !self.is_near_hole() {
+            self.error(self.range(), ErrorKind::Expected(expected));
+        }
     }
 
     fn expect(&mut self, kind: Kind, written: &'static str) -> Option<TextRange> {
+        self.skip_holes();
         let found = self.eat(kind);
         if found.is_none() {
             self.expected(Expected::Token(written));
@@ -143,6 +217,9 @@ impl Parser<'_> {
     }
 
     fn name(&mut self) -> Option<Name> {
+        if self.eat(Kind::Hole).is_some() {
+            return None;
+        }
         let range = self.eat(Kind::Name);
         if range.is_none() {
             self.expected(Expected::Name);
@@ -180,6 +257,12 @@ impl Parser<'_> {
         }
     }
 
+    /// `start` 番目の字句から、いまの字句までに、`${…}` があるか。
+    fn has_hole_since(&self, start: usize) -> bool {
+        let mut read = self.tokens[start..=self.at].iter();
+        read.any(|token| token.kind == Kind::Hole)
+    }
+
     /// `open` から `close` までの並び。`item` は、読めなければ何も進めずに `None` を返す。
     ///
     /// 返すのは、全体の範囲と、閉じていたか。
@@ -190,10 +273,11 @@ impl Parser<'_> {
         items: &mut Vec<T>,
         mut item: impl FnMut(&mut Self) -> Option<T>,
     ) -> (TextRange, bool) {
+        let start = self.at;
         let open = self.bump();
         loop {
             if self.kind() == close {
-                if items.is_empty() {
+                if items.is_empty() && !self.has_hole_since(start) {
                     self.expected(expected);
                 }
                 self.bump();
@@ -206,6 +290,10 @@ impl Parser<'_> {
             if self.at > before {
                 continue;
             }
+            if self.kind() == Kind::Hole {
+                self.skip_unknown_item();
+                continue;
+            }
             // 外側の括弧が閉じたら、この括弧は閉じ忘れ。
             let is_outer = match self.kind() {
                 Kind::Eof => true,
@@ -214,7 +302,9 @@ impl Parser<'_> {
             };
             if is_outer {
                 let written = open.of(self.source).chars().next().unwrap_or('{');
-                self.error(open, ErrorKind::Unclosed(written));
+                if !self.has_hole_since(start) {
+                    self.error(open, ErrorKind::Unclosed(written));
+                }
                 return (self.since(open), false);
             }
             self.expected(expected);
@@ -234,6 +324,11 @@ impl Parser<'_> {
             if self.by_layout {
                 self.limit = self.next_definition(end);
             }
+            if self.kind() == Kind::Hole {
+                self.skip_unknown_definition();
+                self.limit = end;
+                continue;
+            }
             let before = self.at;
             definitions.extend(self.definition());
             if self.at == before {
@@ -249,6 +344,27 @@ impl Parser<'_> {
         definitions
     }
 
+    /// 定義の並びの中の `${…}`。`${kind} Name { … }` のように続くものは、合わせて 1 つの定義とみなす。
+    fn skip_unknown_definition(&mut self) {
+        self.skip_holes();
+        let is_continued = self.kind() == Kind::BraceL && self.follows_on_the_line(0);
+        if is_continued || !self.starts_definition() {
+            while !matches!(self.kind(), Kind::Eof | Kind::Hole)
+                && !(self.kind() != Kind::BraceL && self.starts_definition())
+            {
+                let is_body = self.kind() == Kind::BraceL;
+                if is_body || matches!(self.kind(), Kind::ParenL | Kind::BracketL) {
+                    self.skip_group();
+                } else {
+                    self.bump();
+                }
+                if is_body {
+                    return;
+                }
+            }
+        }
+    }
+
     fn starts_definition(&self) -> bool {
         self.is_string() || self.kind() == Kind::BraceL || is_definition_keyword(self.word())
     }
@@ -256,9 +372,11 @@ impl Parser<'_> {
     /// いまの定義より後で、行の始まりにあって、定義の始まりに見える最初の字句。
     fn next_definition(&self, end: usize) -> usize {
         let indent = |token: &Token| {
+            // 改行のない大きなファイルもあるので、行の始まりまでは戻らない。
             let before = &self.source[..token.range.start as usize];
-            let line = &before[before.rfind('\n').map_or(0, |newline| newline + 1)..];
-            line.trim().is_empty().then_some(line.len())
+            let line = before
+                .trim_end_matches(|character: char| character != '\n' && character.is_whitespace());
+            (line.is_empty() || line.ends_with('\n')).then_some(before.len() - line.len())
         };
         // 埋め込んだものは、始まりが行の途中にある。後ろの定義の字下げを上限にはできない。
         let own = indent(&self.tokens[self.at]);
@@ -390,6 +508,7 @@ impl Parser<'_> {
         let mut directives = Vec::new();
         if keyword.is_some() {
             name = self.eat(Kind::Name).map(|range| Name { range });
+            self.skip_holes();
             if self.kind() == Kind::ParenL {
                 let read = Self::variable_definition;
                 let list = self.list(Kind::ParenR, Expected::Variable, &mut variables, read);
@@ -444,6 +563,7 @@ impl Parser<'_> {
     }
 
     fn required_selection_set(&mut self) -> Option<SelectionSet> {
+        self.skip_holes();
         let found = self.selection_set();
         if found.is_none() {
             self.expected(Expected::Token("{"));
@@ -472,8 +592,24 @@ impl Parser<'_> {
         match self.kind() {
             Kind::Name => Some(Selection::Field(self.field())),
             Kind::Spread => Some(self.spread()),
+            Kind::Hole => self.unknown_field().map(Selection::Field),
             _ => None,
         }
+    }
+
+    /// `${name}(id: 1) { … }` のような、名前の分からないフィールド。続きがなければ、選択のどの部分かも
+    /// 分からないので、何も進めずに `None`。
+    fn unknown_field(&mut self) -> Option<Field> {
+        let next = self.kind_after(1);
+        if !matches!(next, Kind::Colon | Kind::ParenL | Kind::At | Kind::BraceL) {
+            return None;
+        }
+        let start = self.bump();
+        let mut name = None;
+        if self.eat(Kind::Colon).is_some() {
+            name = self.name();
+        }
+        Some(self.field_after(start, None, name))
     }
 
     fn field(&mut self) -> Field {
@@ -484,8 +620,15 @@ impl Parser<'_> {
         } else {
             (None, Some(first))
         };
+        self.field_after(start, alias, name)
+    }
+
+    /// フィールドの、名前の後ろ。
+    fn field_after(&mut self, start: TextRange, alias: Option<Name>, name: Option<Name>) -> Field {
+        self.skip_inner_holes(&[Kind::ParenL, Kind::At, Kind::BraceL]);
         let arguments = self.arguments(false);
         let directives = self.directives(false);
+        self.skip_inner_holes(&[Kind::At, Kind::BraceL]);
         let selection_set = self.selection_set();
         Field {
             range: self.since(start),
@@ -539,6 +682,7 @@ impl Parser<'_> {
             self.name()
         };
         let mut type_condition = None;
+        self.skip_holes();
         if self.eat_word("on").is_some() {
             type_condition = self.name();
         } else {
@@ -595,6 +739,7 @@ impl Parser<'_> {
 
     fn directives(&mut self, is_constant: bool) -> Vec<Directive> {
         let mut directives = Vec::new();
+        self.skip_inner_holes(&[Kind::At, Kind::BraceL]);
         while let Some(start) = self.eat(Kind::At) {
             let name = self.name();
             let arguments = self.arguments(is_constant);
@@ -613,6 +758,9 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, is_constant: bool) -> Option<Value> {
+        if self.eat(Kind::Hole).is_some() {
+            return None;
+        }
         let value = self.value_or_none(is_constant);
         if value.is_none() {
             self.expected(Expected::Value);
@@ -714,6 +862,7 @@ impl Parser<'_> {
                 let item = self.nested(|parser| {
                     let open = parser.bump();
                     let item = parser.ty();
+                    parser.skip_holes();
                     if parser.eat(Kind::BracketR).is_none() {
                         parser.error(open, ErrorKind::Unclosed('['));
                     }
@@ -723,6 +872,11 @@ impl Parser<'_> {
                     range: self.since(start),
                     item: item.flatten().map(Box::new),
                 }
+            }
+            Kind::Hole => {
+                self.bump();
+                self.eat(Kind::Bang);
+                return None;
             }
             _ => {
                 self.expected(Expected::Type);
@@ -756,7 +910,7 @@ impl Parser<'_> {
             body = Some(list.0);
         } else if extend.is_none() {
             self.expected(Expected::Token("{"));
-        } else if directives.is_empty() {
+        } else if directives.is_empty() && !self.is_near_hole() {
             self.error(keyword, ErrorKind::EmptyExtension);
         }
         SchemaDefinition {
@@ -815,6 +969,7 @@ impl Parser<'_> {
             }
         }
         node.directives = self.directives(true);
+        self.skip_inner_holes(&[Kind::At, Kind::BraceL]);
         let opens = self.kind() == Kind::BraceL;
         let start_of_body = self.range();
         let body = match kind {
@@ -850,6 +1005,7 @@ impl Parser<'_> {
             && body.is_none()
             && node.directives.is_empty()
             && node.implements.is_none()
+            && !self.is_near_hole()
         {
             self.error(name.range, ErrorKind::EmptyExtension);
         }
@@ -968,7 +1124,10 @@ impl Parser<'_> {
         }
         node.directives = self.directives(true);
         if extend.is_some() {
-            if let Some(name) = node.name.filter(|_| node.directives.is_empty()) {
+            if let Some(name) = node.name
+                && node.directives.is_empty()
+                && !self.is_near_hole()
+            {
                 self.error(name.range, ErrorKind::EmptyExtension);
             }
             node.range = self.since(start);

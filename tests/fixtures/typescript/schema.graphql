@@ -1,0 +1,37 @@
+type Query {
+  user(id: ID!): User
+  posts(first: Int = 10, after: String): PostConnection!
+}
+
+type Mutation {
+  "投稿を公開する"
+  publish(input: PublishInput!): Post
+}
+
+type User {
+  id: ID!
+  name: String!
+  posts: [Post!]!
+}
+
+type Post {
+  id: ID!
+  title: String!
+  author: User
+  status: Status!
+}
+
+type PostConnection {
+  nodes: [Post!]!
+  endCursor: String
+}
+
+enum Status {
+  DRAFT
+  PUBLISHED
+}
+
+input PublishInput {
+  id: ID!
+  status: Status = PUBLISHED
+}

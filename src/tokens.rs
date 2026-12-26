@@ -96,6 +96,8 @@ pub fn tokens(tree: &Tree, schema: &Schema) -> Vec<Token> {
             });
         }
     });
+    // `${…}` の中の文書の名前は、外側の途中に入る。
+    found.sort_unstable_by_key(|token| token.range.start);
     found
 }
 

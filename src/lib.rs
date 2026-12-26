@@ -4,6 +4,7 @@ pub mod completion;
 pub mod declarations;
 pub mod describe;
 pub mod diagnostics;
+pub mod embedded;
 pub mod folders;
 pub mod folding;
 pub mod formatting;

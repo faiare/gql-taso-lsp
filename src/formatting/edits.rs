@@ -4,16 +4,23 @@
 //! 当てても文書の意味は変わらない。
 
 use super::Edit;
+use crate::embedded::Section;
 use crate::syntax::ast::StringValue;
 use crate::syntax::lexer::{Kind, Lexed, Token, lex};
 use crate::syntax::strings;
 use crate::text::TextRange;
 
-/// `source` を `output` にする編集。前から順に並び、重ならない。`asked` があれば、その外を変えない。
+/// `source` の `section` を `output` にする編集。前から順に並び、重ならない。`asked` があれば、その外を変えない。
 ///
 /// 字句かコメントに違いがあれば `None`。`|` と `&` は、先頭のものが増減するので比べない。
-pub fn edits(source: &str, output: &str, asked: Option<TextRange>) -> Option<Vec<Edit>> {
-    let (before, after) = (Side::new(source), Side::new(output));
+pub fn edits(
+    source: &str,
+    section: &Section,
+    output: &str,
+    asked: Option<TextRange>,
+) -> Option<Vec<Edit>> {
+    let before = Side::new(source, section);
+    let after = Side::new(output, &Section::whole(output));
     if !before.is_same(&after) {
         return None;
     }
@@ -23,7 +30,7 @@ pub fn edits(source: &str, output: &str, asked: Option<TextRange>) -> Option<Vec
         asked,
         found: Vec::new(),
     };
-    finder.run();
+    finder.run(section.range.start);
     Some(finder.found)
 }
 
@@ -36,12 +43,12 @@ struct Side<'a> {
 }
 
 impl<'a> Side<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, section: &Section) -> Self {
         let Lexed {
             mut tokens,
             mut comments,
             ..
-        } = lex(text, TextRange::at(0, text.len()));
+        } = lex(text, section);
         tokens.retain(|token| !matches!(token.kind, Kind::Pipe | Kind::Amp));
         for comment in &mut comments {
             *comment = TextRange::at(comment.start as usize, comment.of(text).trim_end().len());
@@ -92,10 +99,11 @@ struct Finder<'a> {
 }
 
 impl Finder<'_> {
-    fn run(&mut self) {
+    /// `start` は、整形する所の始まり。
+    fn run(&mut self, start: u32) {
         let (before, after) = (self.before, self.after);
         // まだ比べていない所の始まりと、そこからのコメントの番号。
-        let mut start = (0, 0);
+        let mut start = (start, 0);
         let mut comment = 0;
         let mut is_moved = false;
         for (own, new) in before.tokens.iter().zip(&after.tokens) {

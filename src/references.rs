@@ -18,7 +18,7 @@ use crate::syntax::ast::{
     Definition, Directive, DirectiveLocation, OperationKind, StringValue, Type, TypeKind, Value,
 };
 use crate::syntax::lexer::{Kind, lex};
-use crate::syntax::{Language, Tree, strings};
+use crate::syntax::{Language, Tree};
 use crate::text::TextRange;
 use crate::variables;
 
@@ -188,9 +188,9 @@ impl<'a> Target<'a> {
                 Match::No => {}
             }
         });
-        found.maybe.extend(self.unread(path, tree, &read).map(at));
+        found.maybe.extend(self.unread(tree, &read).map(at));
         selections(tree, schema, |string, owner| {
-            let value = strings::value(&tree.source, string);
+            let value = tree.string(string);
             if has_word(&value, self.symbol.name()) && self.is_selected(&value, owner, schema) {
                 found.strings.push(at(string.range));
             }
@@ -199,18 +199,13 @@ impl<'a> Target<'a> {
     }
 
     /// 構文の誤りで読み飛ばした所にある、同じ名前。`read` は、読めた所。
-    fn unread(
-        &self,
-        path: &Path,
-        tree: &Tree,
-        read: &HashSet<TextRange>,
-    ) -> impl Iterator<Item = TextRange> {
+    fn unread(&self, tree: &Tree, read: &HashSet<TextRange>) -> impl Iterator<Item = TextRange> {
         let name = self.symbol.name();
-        let is_broken = !tree.errors.is_empty() && Language::of(path) == Some(Language::GraphQl);
+        let is_broken = !tree.errors.is_empty();
         // 文法の単語は、読めた所にあっても名前ではない。
         let is_searched = is_broken && !is_keyword(name);
-        let whole = TextRange::at(0, if is_searched { tree.source.len() } else { 0 });
-        let tokens = lex(&tree.source, whole).tokens.into_iter();
+        let sections = tree.sections.iter().filter(|_| is_searched);
+        let tokens = sections.flat_map(|section| lex(&tree.source, section).tokens);
         tokens
             .filter(|token| token.kind == Kind::Name && token.range.of(&tree.source) == name)
             .map(|token| token.range)
