@@ -14,6 +14,11 @@ use gql_taso_lsp::signature::signature;
 use gql_taso_lsp::syntax::Tree;
 use gql_taso_lsp::text::TextRange;
 
+use client::{Client, at, place, project};
+use serde_json::{Value, json};
+
+#[allow(dead_code, reason = "一部の項目だけを使う")]
+mod client;
 mod support;
 use support::{Disk, Files, cursor, fixture, index, parse, path};
 
@@ -628,5 +633,138 @@ fn no_position_breaks_the_completion() {
                 }
             }
         }
+    }
+}
+
+const DEPRECATED: &str = "\
+type Query {
+  \"探す。\"
+  user(id: ID!): User @deprecated
+}
+type User { id: ID! sort(by: Sort): Int }
+enum Sort { \"昇順。\" ASC }
+";
+
+/// `q.graphql` が `text` のときの、`needle` の後ろでの答え。
+fn ask(client: &mut Client, path: &Path, text: &str, needle: &str, typed: Option<&str>) -> Value {
+    client.did_open(path, text);
+    let (line, column) = place(text, needle);
+    let mut params = at(path, line, column + needle.encode_utf16().count());
+    params["context"] = match typed {
+        Some(typed) => json!({"triggerKind": 2, "triggerCharacter": typed}),
+        None => json!({"triggerKind": 1}),
+    };
+    let answer = client.request("textDocument/completion", &params);
+    client.did_close(path);
+    answer
+}
+
+fn item<'a>(answer: &'a Value, label: &str) -> &'a Value {
+    let mut items = answer["items"].as_array().unwrap().iter();
+    items.find(|item| item["label"] == label).unwrap()
+}
+
+/// 相手の宣言したものだけを使う。
+#[test]
+fn items_follow_the_capabilities() {
+    let root = project("completion", &[("schema.graphql", DEPRECATED)]);
+    let path = root.join("q.graphql");
+    let text = "# あ😀\n{ us }";
+
+    let mut client = Client::open(&root, &json!({}));
+    let answer = ask(&mut client, &path, text, "{ us", None);
+    let user = item(&answer, "user");
+    assert_eq!(user["detail"], "User");
+    assert_eq!(user["sortText"], "0000");
+    let range = json!({"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 4}});
+    assert_eq!(user["textEdit"], json!({"range": range, "newText": "user"}));
+    for name in ["tags", "deprecated", "insertTextFormat", "documentation"] {
+        assert!(user.get(name).is_none(), "{name}");
+    }
+    // 何も宣言していない相手には、説明を後から足す。
+    let resolved = client.request("completionItem/resolve", user);
+    assert_eq!(
+        resolved["documentation"],
+        json!({"kind": "plaintext", "value": "探す。"})
+    );
+
+    let declared = json!({"textDocument": {"completion": {"completionItem": {
+        "snippetSupport": true,
+        "tagSupport": {"valueSet": [1]},
+        "deprecatedSupport": true,
+        "documentationFormat": ["markdown", "plaintext"],
+        "resolveSupport": {"properties": ["detail"]},
+    }, "completionItemKind": {"valueSet": [20]}}}});
+    let mut client = Client::open(&root, &declared);
+    let answer = ask(&mut client, &path, text, "{ us", None);
+    let user = item(&answer, "user");
+    assert_eq!(user["textEdit"]["newText"], "user(id: $1) { $0 }");
+    assert_eq!(user["insertTextFormat"], 2);
+    assert_eq!(user["tags"], json!([1]));
+    assert!(user.get("deprecated").is_none());
+    // 説明を後から受け取れないので、初めから付ける。
+    let text_of = json!({"kind": "markdown", "value": "探す。"});
+    assert_eq!(user["documentation"], text_of);
+    assert_eq!(client.request("completionItem/resolve", user), *user);
+    let values = ask(
+        &mut client,
+        &path,
+        "{ user(id: 1) { sort(by: ) } }",
+        "by: ",
+        None,
+    );
+    assert_eq!(item(&values, "ASC")["kind"], 20);
+
+    let declared = json!({"textDocument": {"completion": {"completionItem": {
+        "deprecatedSupport": true,
+    }}}});
+    let mut client = Client::open(&root, &declared);
+    let answer = ask(&mut client, &path, text, "{ us", None);
+    assert_eq!(item(&answer, "user")["deprecated"], true);
+    let values = ask(
+        &mut client,
+        &path,
+        "{ user(id: 1) { sort(by: ) } }",
+        "by: ",
+        None,
+    );
+    let value = item(&values, "ASC");
+    // `Reference` までしか知らない相手。
+    assert_eq!(value["kind"], 12);
+    let resolved = client.request("completionItem/resolve", value);
+    assert_eq!(resolved["documentation"]["value"], "昇順。");
+}
+
+#[test]
+fn a_typed_space_opens_nothing_after_a_name() {
+    let root = project("completion_space", &[("schema.graphql", SCHEMA)]);
+    let path = root.join("q.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    let space = Some(" ");
+    assert!(ask(&mut client, &path, "{ old  }", "old ", space).is_null());
+    assert!(!ask(&mut client, &path, "{ old  }", "old ", None).is_null());
+    assert!(!ask(&mut client, &path, "{ user(sort: ) }", "sort: ", space).is_null());
+    // 扱わない文書。
+    let other = root.join("a.txt");
+    let answer = client.request("textDocument/completion", &at(&other, 0, 0));
+    assert!(answer.is_null());
+}
+
+/// 印の付いていない候補と、壊れた印の候補は、そのまま返す。
+#[test]
+fn unknown_items_are_returned_as_they_are() {
+    let root = project("completion_unknown", &[("schema.graphql", SCHEMA)]);
+    let mut client = Client::open(&root, &json!({}));
+    let file = client::uri(&root.join("schema.graphql"));
+    for data in [
+        Value::Null,
+        json!([]),
+        json!([file, ["field", "user"]]),
+        json!([file, ["none", "user"]]),
+        json!([file, ["argument", "id", "Query"]]),
+        json!(["a b", ["type", "User"]]),
+    ] {
+        let item = json!({"label": "a", "data": data});
+        assert_eq!(client.request("completionItem/resolve", &item), item);
     }
 }
