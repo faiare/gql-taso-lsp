@@ -4,6 +4,7 @@
 //! 推測しない。
 
 use std::borrow::Cow;
+use std::mem::take;
 use std::path::{Component, Path, PathBuf};
 
 use crate::folders::is_skipped;
@@ -31,7 +32,8 @@ enum Segment {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Token {
-    One(char),
+    /// 続く普通の文字。空にはならない。
+    Text(Box<str>),
     /// `?`
     Single,
     /// `*`
@@ -130,12 +132,8 @@ fn read(directory: &Path, text: &str) -> Option<Pattern> {
             }
             _ => {
                 let tokens = tokens(name)?;
-                let literal = tokens.iter().map(|token| match token {
-                    Token::One(character) => Some(*character),
-                    _ => None,
-                });
-                match literal.collect::<Option<String>>() {
-                    Some(name) if rest.is_empty() => base.push(name),
+                match &tokens[..] {
+                    [Token::Text(name)] if rest.is_empty() => base.push(&**name),
                     _ => rest.push(Segment::Name(tokens.into())),
                 }
             }
@@ -149,20 +147,19 @@ fn read(directory: &Path, text: &str) -> Option<Pattern> {
 
 fn tokens(name: &str) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
+    let mut text = String::new();
     let mut characters = name.chars().peekable();
     while let Some(character) = characters.next() {
         if matches!(character, '?' | '*' | '+' | '@' | '!') && characters.peek() == Some(&'(') {
             return None;
         }
-        tokens.push(match character {
-            '*' => {
-                if tokens.last() == Some(&Token::Many) {
-                    continue;
-                }
-                Token::Many
-            }
+        let token = match character {
+            '*' => Token::Many,
             '?' => Token::Single,
-            '\\' => Token::One(characters.next()?),
+            '\\' => {
+                text.push(characters.next()?);
+                continue;
+            }
             '[' => {
                 let is_negated = characters
                     .next_if(|next| matches!(next, '!' | '^'))
@@ -192,8 +189,20 @@ fn tokens(name: &str) -> Option<Vec<Token>> {
                     ranges: ranges.into(),
                 }
             }
-            character => Token::One(character),
-        });
+            character => {
+                text.push(character);
+                continue;
+            }
+        };
+        if !text.is_empty() {
+            tokens.push(Token::Text(take(&mut text).into()));
+        }
+        if token != Token::Many || tokens.last() != Some(&token) {
+            tokens.push(token);
+        }
+    }
+    if !text.is_empty() {
+        tokens.push(Token::Text(text.into()));
     }
     Some(tokens)
 }
@@ -213,11 +222,22 @@ impl Pattern {
     /// 持つメモリと、照合の手間の目安。
     #[must_use]
     pub fn weight(&self) -> usize {
-        let segments = self.rest.iter().map(|segment| match segment {
-            Segment::Any => 1,
-            Segment::Name(tokens) => 1 + tokens.len(),
+        let names = self.rest.iter().map(|segment| {
+            let Segment::Name(tokens) = segment else {
+                return 0;
+            };
+            let sizes = tokens.iter().map(|token| match token {
+                Token::Text(text) => text.len(),
+                Token::Class { ranges, .. } => ranges.len(),
+                Token::Single | Token::Many => 1,
+            });
+            // `*` の後に、文字列のほかのものがあれば、1 文字ずつずらして試す。
+            let is_slow = |token: &Token| matches!(token, Token::Single | Token::Class { .. });
+            let is_slow = tokens.contains(&Token::Many) && tokens.iter().any(is_slow);
+            sizes.sum::<usize>() * if is_slow { 64 } else { 1 }
         });
-        8 + self.base.as_os_str().len() / 16 + segments.sum::<usize>()
+        // `**` の後の並びも、1 つずつずらして試す。
+        8 + self.base.as_os_str().len() / 16 + self.rest.len().pow(2) + names.sum::<usize>()
     }
 
     /// 当たるファイルの拡張子。決まっていなければ `None`。
@@ -229,12 +249,10 @@ impl Pattern {
         let Segment::Name(tokens) = last else {
             return None;
         };
-        let dot = tokens.iter().rposition(|token| *token == Token::One('.'))?;
-        let name = tokens[dot + 1..].iter().map(|token| match token {
-            Token::One(character) => Some(*character),
-            _ => None,
-        });
-        name.collect::<Option<String>>().map(Cow::Owned)
+        let Some(Token::Text(text)) = tokens.last() else {
+            return None;
+        };
+        text.rsplit_once('.').map(|(_, name)| name.into())
     }
 
     /// `path` に当たるか。
@@ -303,39 +321,62 @@ pub fn is_hidden(inner: &Path) -> bool {
 
 /// [`Pattern::fits`] と同じ読み方を、1 つの名前の中でする。
 fn is_match(tokens: &[Token], name: &str) -> bool {
-    let mut at = 0;
-    let mut left = name.chars();
+    // `*` の後の `tokens[at..]` が、`left` の中で次に当たりうる所から。
+    let seek = |at: usize, left: &'_ str| -> Option<usize> {
+        match &tokens[at..] {
+            // 終わりの文字列は、名前の終わりにしか当たらない。
+            [Token::Text(text)] => left.ends_with(&**text).then(|| left.len() - text.len()),
+            [Token::Text(text), ..] => left.find(&**text),
+            _ => Some(0),
+        }
+    };
+    let (mut at, mut left) = (0, name);
     let mut retry = None;
     loop {
-        let before = left.clone();
-        let Some(character) = left.next() else {
-            return tokens[at..].iter().all(|token| *token == Token::Many);
-        };
-        let is_hit = match tokens.get(at) {
+        let mut characters = left.chars();
+        let rest = match tokens.get(at) {
             Some(Token::Many) => {
                 at += 1;
-                left = before.clone();
-                retry = Some((at, before));
+                if at == tokens.len() {
+                    return true;
+                }
+                let Some(start) = seek(at, left) else {
+                    return false;
+                };
+                left = &left[start..];
+                retry = Some((at, left));
                 continue;
             }
-            Some(Token::Single) => true,
-            Some(Token::One(expected)) => *expected == character,
-            Some(Token::Class { is_negated, ranges }) => {
-                let mut ranges = ranges.iter();
-                ranges.any(|(start, end)| (*start..=*end).contains(&character)) != *is_negated
-            }
-            None => false,
+            Some(Token::Text(text)) => left.strip_prefix(&**text),
+            Some(Token::Single) => characters.next().map(|_| characters.as_str()),
+            Some(Token::Class { is_negated, ranges }) => characters
+                .next()
+                .filter(|character| {
+                    let mut ranges = ranges.iter();
+                    ranges.any(|(start, end)| (*start..=*end).contains(character)) != *is_negated
+                })
+                .map(|_| characters.as_str()),
+            None if left.is_empty() => return true,
+            None => None,
         };
-        if is_hit {
+        if let Some(rest) = rest {
             at += 1;
+            left = rest;
             continue;
         }
-        let Some((after, mut from)) = retry else {
+        // 1 文字ずらして、やり直す。
+        let Some((after, from)) = retry else {
             return false;
         };
-        from.next();
-        (at, left) = (after, from.clone());
-        retry = Some((after, from));
+        let mut characters = from.chars();
+        if characters.next().is_none() {
+            return false;
+        }
+        let Some(start) = seek(after, characters.as_str()) else {
+            return false;
+        };
+        (at, left) = (after, &characters.as_str()[start..]);
+        retry = Some((after, left));
     }
 }
 
