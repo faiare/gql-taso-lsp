@@ -74,8 +74,11 @@ impl Tree {
         Self::of_sections(source, sections)
     }
 
-    /// `source` の `sections` のそれぞれを、別の文書として読む。
-    fn of_sections(source: Arc<str>, sections: Vec<Section>) -> Self {
+    /// `source` の `sections` のそれぞれを、別の文書として読む。`sections` は、始まりの順。
+    ///
+    /// 埋め込んだ文書の一部を取り出して読み直すときは、`${…}` の位置も合わせて渡す。
+    #[must_use]
+    pub fn of_sections(source: Arc<str>, sections: Vec<Section>) -> Self {
         let mut tree = Self {
             source,
             sections,
