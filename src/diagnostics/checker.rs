@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use foldhash::{HashMap, HashSet};
 
-use super::{Diagnostic, Target, is_declaration};
+use super::{Diagnostic, MAX_FOUND, Target, is_declaration};
 use crate::declarations::Place;
 use crate::embedded::Section;
 use crate::index::{InputSummary, Schema, TypeEntry, TypeSummary, View};
@@ -205,8 +205,9 @@ impl<'a> Checker<'a> {
         self.library.0.get(path).map(|tree| &**tree)
     }
 
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+    /// もう調べなくてよいか。取り消されたか、[`MAX_FOUND`] まで見つけた。
+    pub fn is_done(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.found.borrow().len() >= MAX_FOUND
     }
 
     /// 調べる定義。
@@ -255,11 +256,14 @@ impl<'a> Checker<'a> {
     }
 
     pub fn add(&self, diagnostic: Diagnostic) {
-        self.found.borrow_mut().push(diagnostic);
+        let mut found = self.found.borrow_mut();
+        if found.len() < MAX_FOUND {
+            found.push(diagnostic);
+        }
     }
 
     pub fn add_all(&self, diagnostics: impl IntoIterator<Item = Diagnostic>) {
-        self.found.borrow_mut().extend(diagnostics);
+        diagnostics.into_iter().for_each(|one| self.add(one));
     }
 
     pub fn error(&self, range: TextRange, code: &'static str, message: String) {
@@ -276,10 +280,8 @@ impl<'a> Checker<'a> {
 
     /// `range` のある文書。`.graphql` では、全体が 1 つ。
     pub fn section(&self, range: TextRange) -> &'a Section {
-        let sections = &self.tree.sections;
-        let mut inner = sections.iter().rev();
-        let found = inner.find(|section| section.owns(range));
-        found.unwrap_or(&sections[0])
+        let found = self.tree.section_of(range);
+        found.unwrap_or(&self.tree.sections[0])
     }
 
     /// 同じ文書の中で、前にも書いた名前。`message` は、2 つ目からの誤りの文。
@@ -387,8 +389,14 @@ pub fn judged(tree: &Tree) -> Vec<(&Definition, bool)> {
         let mut is_sound = errors.next_if(|error| *error < end).is_none();
         // `${…}` の中の文書は、外側の途中に入る。
         if tree.sections.len() > 1 {
-            let mut errors = tree.errors.iter();
-            is_sound &= !errors.any(|error| definition.range().contains_range(error.range));
+            let range = definition.range();
+            let from = tree
+                .errors
+                .partition_point(|error| error.range.start < range.start);
+            let mut errors = tree.errors[from..]
+                .iter()
+                .take_while(|error| error.range.start <= range.end);
+            is_sound &= !errors.any(|error| range.contains_range(error.range));
         }
         // 宣言は、`${…}` で書かれたものを知らずに調べられない。
         let is_query = matches!(

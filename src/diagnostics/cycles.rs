@@ -8,6 +8,9 @@ use crate::index::{TypeEntry, TypeRef};
 use crate::locale::localized;
 use crate::syntax::ast::*;
 
+/// 既定の値どうしのつながりの数の上限。省いたフィールドの数だけ増えるので、互いに持ち合うと掛け合わさる。
+const MAX_LINKS: usize = 1_000_000;
+
 pub fn check(checker: &Checker) {
     if checker
         .types()
@@ -129,11 +132,15 @@ fn defaults(checker: &Checker) {
             fields.push(input);
         }
     }
+    let mut count = 0;
     let edges = fields.iter().map(|input| {
         let mut found = Vec::new();
         let mut left: Vec<(&Value, &Vec<&InputValueDefinition>)> =
             input.default.iter().zip(type_of(input)).collect();
         while let Some((value, inputs)) = left.pop() {
+            if count + found.len() > MAX_LINKS {
+                return None;
+            }
             match value {
                 Value::List(list) => left.extend(list.items.iter().map(|item| (item, inputs))),
                 Value::Object(object) => {
@@ -153,9 +160,13 @@ fn defaults(checker: &Checker) {
                 _ => {}
             }
         }
-        found
+        count += found.len();
+        Some(found)
     });
-    let edges: Vec<Vec<usize>> = edges.collect();
+    // 多すぎれば、調べない。
+    let Some(edges) = edges.collect::<Option<Vec<Vec<usize>>>>() else {
+        return;
+    };
     let components = components(&edges);
     for (own, input) in fields.iter().enumerate() {
         let is_cyclic = edges[own]

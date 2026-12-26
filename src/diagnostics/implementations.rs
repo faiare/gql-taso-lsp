@@ -10,6 +10,9 @@ use crate::syntax::ast::{FieldDefinition, Name, TypeDefinition, TypeKind};
 
 pub fn check(checker: &Checker) {
     for (node, name) in checker.types() {
+        if checker.is_done() {
+            return;
+        }
         if !matches!(node.kind, TypeKind::Object | TypeKind::Interface) {
             continue;
         }

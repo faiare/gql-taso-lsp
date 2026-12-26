@@ -364,10 +364,14 @@ pub fn type_ref(tree: &Tree, ty: &ast::Type) -> Option<TypeRef> {
 fn has_hidden_declarations(tree: &Tree) -> bool {
     let mut sections = tree.sections.iter();
     sections.any(|section| {
-        let mut definitions = tree.document.definitions.iter();
+        let range = section.range;
+        let definitions = &tree.document.definitions;
+        let from = definitions.partition_point(|one| one.range().start < range.start);
+        let inside = definitions[from..].iter();
+        let mut inside = inside.take_while(|one| one.range().start <= range.end);
         !section.holes.is_empty()
-            && definitions.any(|definition| {
-                section.range.contains_range(definition.range())
+            && inside.any(|definition| {
+                range.contains_range(definition.range())
                     && !matches!(
                         definition,
                         Definition::Operation(_) | Definition::Fragment(_)

@@ -147,7 +147,7 @@ impl<'a> Merger<'_, 'a> {
 
     fn run(&mut self) {
         while let Some((mode, scopes)) = self.queue.pop() {
-            if self.checker.is_cancelled() {
+            if self.checker.is_done() {
                 self.left = 0;
             }
             let Some(groups) = self.collect(&scopes) else {

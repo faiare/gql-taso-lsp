@@ -35,7 +35,7 @@ pub fn check(checker: &Checker) {
     let mut left = LIMIT;
     for node in checker.operations() {
         check_definitions(checker, node);
-        if left == 0 || checker.is_cancelled() {
+        if left == 0 || checker.is_done() {
             return;
         }
         check_operation(&usages, node, &mut undefined, &mut left);
@@ -467,7 +467,7 @@ fn check_fragments(usages: &Usages, undefined: &HashSet<TextRange>) {
             let mut spreads = one.item.spreads.iter();
             spreads.any(|name| reaching.contains(&**name))
         }) {
-            if checker.is_cancelled() {
+            if checker.is_done() {
                 return;
             }
             let own = *operation.path == *checker.path;
