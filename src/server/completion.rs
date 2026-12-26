@@ -203,16 +203,16 @@ fn from_data(data: &Value) -> Option<Symbol<'_>> {
 pub fn resolve(snapshot: &Snapshot, item: &Value, client: Client) -> Value {
     let mut item = item.clone();
     let support = client.completion;
-    let found = Some(&item["data"])
-        .filter(|_| support.late_documentation)
-        .and_then(|data| {
-            let uri: Uri = serde_json::from_value(data.get(0)?.clone()).ok()?;
-            let path = snapshot.path(&uri)?;
-            let symbol = from_data(data.get(1)?)?;
-            let schema = snapshot.index.schema(&path);
-            description(schema, &Describer::new(snapshot), symbol)
-        });
-    if let Some(text) = found {
+    let described = |data: &Value| {
+        let uri: Uri = serde_json::from_value(data.get(0)?.clone()).ok()?;
+        let path = snapshot.path(&uri)?;
+        let symbol = from_data(data.get(1)?)?;
+        let schema = snapshot.index.schema(&path);
+        description(schema, &Describer::new(snapshot), symbol)
+    };
+    if support.late_documentation
+        && let Some(text) = described(&item["data"])
+    {
         item["documentation"] = json!(markup(text, support.markdown));
     }
     item

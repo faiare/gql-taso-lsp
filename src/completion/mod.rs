@@ -477,13 +477,13 @@ impl<'a> Candidates<'a, '_> {
         let overlaps = self.overlaps(owner);
         // 自分に戻るフラグメントは使えない。
         let nodes = self.marked.tree.document.definitions.iter();
-        let own = nodes.filter_map(|node| match node {
+        let mut own = nodes.filter_map(|node| match node {
             Definition::Fragment(node) if node.range.contains_range(self.marked.marker) => {
                 Some(self.marked.tree.text(node.name?))
             }
             _ => None,
         });
-        let own = own.last().map(|name| reaching(schema, name));
+        let own = own.next().map(|name| reaching(schema, name));
         let mut found: Vec<_> = schema
             .fragments()
             .filter_map(|all| {
