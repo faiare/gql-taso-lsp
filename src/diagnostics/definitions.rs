@@ -42,8 +42,19 @@ pub fn check(checker: &Checker) {
             )
         },
     );
+    let mut parts: HashMap<&str, Vec<&[Directive]>> = HashMap::default();
     for node in directives {
         arguments(checker, &node.arguments);
+        if let Some(name) = node.name {
+            let parts = parts.entry(checker.tree.text(name)).or_default();
+            // 重複した定義は、別のもの。
+            if node.extend.is_some() || parts.is_empty() {
+                parts.push(&node.directives);
+            }
+        }
+    }
+    for parts in parts.values() {
+        repeated(checker, parts);
     }
     schemas(checker);
     types(checker);

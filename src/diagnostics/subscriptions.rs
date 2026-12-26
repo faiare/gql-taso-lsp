@@ -37,6 +37,8 @@ fn check_operation(checker: &Checker, node: &Operation) {
     };
     let root = match *possible_roots(checker.schema, node.kind) {
         [root] => Some(root),
+        // できない操作として、もう知らせている。
+        [] if checker.knows_queries => return,
         _ => None,
     };
     let mut left: Vec<Selected> = Vec::new();

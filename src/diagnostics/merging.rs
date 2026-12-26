@@ -35,6 +35,8 @@ struct Scope<'a> {
     set: &'a SelectionSet,
     file: File<'a>,
     owner: Option<&'a str>,
+    /// `owner` が分からないときの、代わりの印。同じ値の選択には、同じ印が付く。
+    unknown: *const SelectionSet,
 }
 
 #[derive(Clone, Copy)]
@@ -61,7 +63,9 @@ enum Parent<'a> {
     Object(&'a str),
     /// interface か union。どの型とも重なりうる。
     Abstract,
-    /// 分からない型。同じ `{ … }` の中だけで比べる。
+    /// 宣言の見つからない型。同じ名前のものとだけ比べる。
+    Missing(&'a str),
+    /// 分からない型。同じ値の選択の中だけで比べる。
     Unknown(*const SelectionSet),
 }
 
@@ -94,7 +98,15 @@ pub fn check(checker: &Checker) {
             _ => continue,
         };
         if let Some(set) = set {
-            merger.add(Mode::Same, vec![Scope { set, file, owner }]);
+            merger.add(
+                Mode::Same,
+                vec![Scope {
+                    set,
+                    file,
+                    owner,
+                    unknown: set,
+                }],
+            );
             merger.run();
         }
         if merger.left == 0 {
@@ -155,15 +167,21 @@ impl<'a> Merger<'_, 'a> {
         let mut fields: HashSet<*const Field> = HashSet::default();
         let mut fragments: HashSet<*const Fragment> = HashSet::default();
         // 書かれた順に取り出せるように、逆に積む。
-        let mut stack: Vec<(&Selection, File, Option<&str>, *const SelectionSet)> = Vec::new();
-        let push = |stack: &mut Vec<_>, scope: Scope<'a>, unknown: *const SelectionSet| {
+        let mut stack: Vec<(&Selection, Scope)> = Vec::new();
+        let push = |stack: &mut Vec<_>, scope: Scope<'a>| {
             let selections = scope.set.selections.iter().rev();
-            stack.extend(selections.map(|one| (one, scope.file, scope.owner, unknown)));
+            stack.extend(selections.map(|one| (one, scope)));
         };
         for scope in scopes.iter().rev() {
-            push(&mut stack, *scope, scope.set);
+            push(&mut stack, *scope);
         }
-        while let Some((selection, file, owner, unknown)) = stack.pop() {
+        while let Some((selection, scope)) = stack.pop() {
+            let Scope {
+                file,
+                owner,
+                unknown,
+                ..
+            } = scope;
             self.left = self.left.checked_sub(1)?;
             match selection {
                 Selection::Field(node) => {
@@ -177,6 +195,7 @@ impl<'a> Merger<'_, 'a> {
                     let parent = match (owner, kind) {
                         (Some(owner), Some(TypeKind::Object)) => Parent::Object(owner),
                         (Some(_), Some(kind)) if kind.is_composite() => Parent::Abstract,
+                        (Some(owner), None) => Parent::Missing(owner),
                         _ => Parent::Unknown(unknown),
                     };
                     let number = *numbers.entry(file.tree.text(response)).or_insert_with(|| {
@@ -200,7 +219,15 @@ impl<'a> Merger<'_, 'a> {
                     let is_same = node.on.is_none();
                     let owner = if is_same { owner } else { condition };
                     let unknown = if is_same { unknown } else { set };
-                    push(&mut stack, Scope { set, file, owner }, unknown);
+                    push(
+                        &mut stack,
+                        Scope {
+                            set,
+                            file,
+                            owner,
+                            unknown,
+                        },
+                    );
                 }
                 Selection::Spread(node) => {
                     let name = node.name;
@@ -225,8 +252,9 @@ impl<'a> Merger<'_, 'a> {
                             spread: file.spread.or(Some(name.range)).filter(|_| !is_own),
                         },
                         owner: condition.map(|name| source.tree.text(name)),
+                        unknown: set,
                     };
-                    push(&mut stack, scope, set);
+                    push(&mut stack, scope);
                 }
             }
         }
@@ -368,6 +396,7 @@ impl<'a> Merger<'_, 'a> {
         'a: 'u,
     {
         let schema = self.checker.schema;
+        let mut first = None;
         let scopes = uses.filter_map(|one| {
             let set = one.node.selection_set.as_ref()?;
             let owner = one.owner;
@@ -375,6 +404,7 @@ impl<'a> Merger<'_, 'a> {
                 set,
                 file: one.file,
                 owner: owner.and_then(|owner| certain_field_type(schema, owner, one.name)),
+                unknown: *first.get_or_insert(std::ptr::from_ref(set)),
             })
         });
         let scopes = scopes.collect();

@@ -78,7 +78,7 @@ pub fn is_implicit_type(name: &str) -> bool {
         || name.starts_with("AWS")
         // Apollo Federation。取り込んだものは `federation__FieldSet` のように書く。
         || matches!(name, "_Any" | "_Entity" | "_Service" | "FieldSet" | "_FieldSet")
-        || name.contains("__")
+        || name.find("__").is_some_and(|at| at > 0)
 }
 
 /// 宣言がなくても、クエリの型で選べるフィールドの名前か。Apollo Federation が足す。
