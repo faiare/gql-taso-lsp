@@ -6,10 +6,12 @@
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gql_taso_lsp::diagnostics::diagnose;
 use gql_taso_lsp::folders::Folders;
+use gql_taso_lsp::index::Schema;
 use gql_taso_lsp::locale::Locale;
 use gql_taso_lsp::project::{load, read_tree};
 
@@ -40,6 +42,26 @@ fn main() {
             }
         }
         let checked = start.elapsed();
+        // スキーマごとの、ファイルと型の数。
+        let mut schemas: Vec<(&Arc<Schema>, usize)> = Vec::new();
+        for (path, _) in index.files() {
+            let schema = index.schema(path);
+            match schemas
+                .iter_mut()
+                .find(|(known, _)| Arc::ptr_eq(known, schema))
+            {
+                Some((_, count)) => *count += 1,
+                None => schemas.push((schema, 1)),
+            }
+        }
+        for (schema, count) in schemas {
+            let types = schema.types().filter(|entry| !entry.is_builtin()).count();
+            println!(
+                "  {count} files, {types} types, configured: {}, closed: {}",
+                schema.is_configured(),
+                schema.is_closed()
+            );
+        }
         println!("{directory}: {count} files, index {indexed:?}, {errors} errors in {checked:?}");
     }
 }

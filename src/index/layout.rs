@@ -145,6 +145,7 @@ impl Layout {
     pub(super) fn membership(&self, path: &Path) -> Membership {
         // ディスクにない文書（絶対パスでないもの）は、初めの作業フォルダーの直下にあるものとする。
         if path.is_relative()
+            && self.folders.split(path).is_none()
             && let Some(folder) = self.folders.iter().next()
         {
             return self.membership(&folder.join(path));
