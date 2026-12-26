@@ -3,7 +3,7 @@
   "type": "module",
   "description": "公式の実装（graphql-js と TypeScript）との突き合わせ。開発のときだけ使う。",
   "dependencies": {
-    "graphql": "latest",
+    "graphql": "^17.1.0",
     "typescript": "^5.9.0"
   }
 }
