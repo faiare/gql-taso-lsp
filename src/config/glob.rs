@@ -512,7 +512,7 @@ mod tests {
         let network = [
             r"\\\\host\\share/a.graphql",
             r"\\\\host\\share\\a.graphql",
-            r"\\\\?\\UNC\\host\\share/*.graphql",
+            r"\\\\\?\\UNC\\host\\share/*.graphql",
             r"\\\\.\\pipe\\a/*.graphql",
             r"\\a/*.graphql",
             "C:/a.graphql",
@@ -525,5 +525,8 @@ mod tests {
             assert_eq!(found.is_none(), cfg!(windows), "{text}: {found:?}");
             assert!(found.as_ref().is_none_or(is_below), "{text}: {found:?}");
         }
+        // `?` は 1 文字に当たる印なので、つなぐ名前にはならない。
+        let found = parse(directory, r"\\\\?\\UNC\\host\\share/*.graphql").unwrap();
+        assert_eq!(found[0].base, directory);
     }
 }
