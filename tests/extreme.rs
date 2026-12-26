@@ -81,6 +81,24 @@ fn many_names_are_compared_quickly() {
 }
 
 #[test]
+fn long_names_are_compared_quickly() {
+    let names = |end: &str| many(&format!("{}#{end} ", "a".repeat(3000)), 1000);
+    let schema = format!("type Query {{ {} }}", names("b: Int"));
+    let query = format!("{{ {} }}", names(""));
+    let found = count(&[("a.graphql", &query), ("schema.graphql", &schema)]);
+    assert_eq!(found, MAX_FOUND);
+}
+
+/// 候補の多いスキーマで、多くの名前を書き間違えたもの。
+#[test]
+fn many_candidates_are_compared_quickly() {
+    let schema = format!("type Query {{ {} }}", many("fieldNumber#: Int ", 30_000));
+    let query = format!("{{ {} }}", many("fieldNumbr#x ", 1000));
+    let found = count(&[("a.graphql", &query), ("schema.graphql", &schema)]);
+    assert_eq!(found, MAX_FOUND);
+}
+
+#[test]
 fn types_that_refer_to_each_other_are_checked_quickly() {
     let interfaces: String = (0..600)
         .map(|at: usize| {
