@@ -229,7 +229,11 @@ impl Layout {
             && self.folders.split(path).is_none()
             && let Some(folder) = self.folders.iter().next()
         {
-            return self.membership(&folder.join(path));
+            // Windows の `/a` や `C:a` は、絶対パスではないが、つないでもフォルダーの中に入らない。
+            let inner = folder.join(path);
+            if self.folders.split(&inner).is_some() {
+                return self.membership(&inner);
+            }
         }
         let hits = self.matcher.find(path);
         // 外側の設定の `**/*.graphql` は、内側に別の設定のある所のファイルにも当たってしまう。
