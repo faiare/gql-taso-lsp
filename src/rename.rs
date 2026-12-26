@@ -281,6 +281,14 @@ fn check_free_in(target: &references::Target, new: &str) -> Result<(), Refusal> 
                 let mut places = declared(Symbol::Type(new), schema).into_iter();
                 return taken(places.find(|place| *place.path != *Path::new(BUILTIN)));
             }
+            // 宣言のないまま `schema` に書かれた、ルートの型になってしまう。
+            for (path, written) in schema.schemas() {
+                let mut roots = written.roots.iter();
+                if let Some((_, root)) = roots.find(|(_, root)| *root.name == *new) {
+                    let (path, range) = (path.clone(), root.range);
+                    return taken(Some(Place { path, range }));
+                }
+            }
             // ルートの型でなかったものが、名前でルートの型になる。
             let is_defined = schema.schemas().iter().any(|(_, it)| !it.is_extension);
             let mut kinds = OperationKind::ALL.into_iter();
