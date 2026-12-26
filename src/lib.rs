@@ -4,6 +4,7 @@ pub mod declarations;
 pub mod describe;
 pub mod diagnostics;
 pub mod folders;
+pub mod formatting;
 pub mod index;
 pub mod locale;
 pub mod project;
