@@ -6,8 +6,8 @@ use lsp_types::{
     WorkspaceServerCapabilities,
 };
 
-use super::folders;
 use super::query::Client;
+use super::{completion, folders, signature};
 
 /// `has_folders` は、作業フォルダーを相手が扱うか。
 pub fn initialize_result(client: Client, has_folders: bool) -> InitializeResult {
@@ -26,7 +26,9 @@ pub fn initialize_result(client: Client, has_folders: bool) -> InitializeResult 
                 inter_file_dependencies: true,
                 ..DiagnosticOptions::default()
             })),
+            completion_provider: Some(completion::options()),
             definition_provider: Some(OneOf::Left(true)),
+            signature_help_provider: Some(signature::options()),
             workspace: Some(WorkspaceServerCapabilities {
                 workspace_folders: folders::capabilities(has_folders),
                 ..WorkspaceServerCapabilities::default()

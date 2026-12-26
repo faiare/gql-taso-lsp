@@ -13,7 +13,7 @@ pub use schema::{BUILTIN_SOURCE, Declared, META_SOURCE, Part, Schema, TypeEntry}
 pub use summary::{
     DirectiveSummary, FieldSummary, FileSummary, FragmentSummary, InputSummary, Name,
     OperationSummary, Reference, SchemaSummary, TypeRef, TypeSummary, ValueSummary, Wrapper,
-    summarize,
+    summarize, unwrapped,
 };
 
 use crate::folders::Folders;
