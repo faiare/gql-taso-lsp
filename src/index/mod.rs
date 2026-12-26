@@ -268,25 +268,6 @@ impl Index {
         membership.role
     }
 
-    /// `path` と同じスキーマを使うファイル。`path` の順。
-    ///
-    /// `path` がいくつかのプロジェクトに共通のものなら、そのすべてのファイル。それぞれのファイルの名前は、
-    /// そのファイルの [`Self::schema`] で読む。
-    pub fn neighbors<'s>(
-        &'s self,
-        path: &Path,
-    ) -> impl Iterator<Item = (&'s Arc<Path>, &'s Arc<FileSummary>)> + use<'s> {
-        let own = self.membership(path);
-        let projects = 0..self.projects.len();
-        let projects = projects.filter(|project| self.is_in(*project, path, &own));
-        let projects: Vec<usize> = projects.collect();
-        let files = self.files.iter().filter(move |(path, file)| {
-            let mut projects = projects.iter();
-            projects.any(|project| self.is_in(*project, path, &file.membership))
-        });
-        files.map(|(path, file)| (path, &file.summary))
-    }
-
     #[must_use]
     pub fn file(&self, path: &Path) -> Option<&Arc<FileSummary>> {
         self.files.get(path).map(|file| &file.summary)

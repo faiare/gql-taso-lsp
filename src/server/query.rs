@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lsp_server::{ErrorCode, ResponseError};
 use lsp_types::request::{
@@ -442,13 +442,17 @@ impl Query {
         }
     }
 
-    /// 答えを作る。`cancelled` が立ったら、途中でやめてよい（答えは捨てられる）。
+    /// 答えを作る。`cancelled` が立ったら、途中でやめる（答えは捨てられる）。
     pub fn answer(
         &self,
         snapshot: &Snapshot,
         client: Client,
         cancelled: &AtomicBool,
     ) -> Result<Answer, ResponseError> {
+        // 順を待つ間に、要らなくなったもの。
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(Value::Null.into());
+        }
         let pointed = |position| Pointed::new(snapshot, &self.path, position, client);
         Ok(match &self.kind {
             Kind::Actions(asked) => {

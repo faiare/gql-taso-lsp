@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use gql_taso_lsp::folders::Folders;
-use gql_taso_lsp::project::{load, reload, source_files_in, source_files_under};
+use gql_taso_lsp::index::Index;
+use gql_taso_lsp::project::{load, reload};
 
 fn root(name: &str, files: &[&str]) -> PathBuf {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -18,6 +19,19 @@ fn root(name: &str, files: &[&str]) -> PathBuf {
         fs::write(path, "type A { a: Int }").unwrap();
     }
     root
+}
+
+/// 作業フォルダー `folders` の索引に入るファイル。
+fn loaded(folders: &Folders) -> Vec<PathBuf> {
+    let index = load(folders.clone(), |_, _| {});
+    index.files().map(|(path, _)| path.to_path_buf()).collect()
+}
+
+/// `path` が変わったときに、索引に入れるファイル。
+fn reloaded(folders: &Folders, path: PathBuf) -> Vec<PathBuf> {
+    let index = Index::new(folders.clone(), Vec::new());
+    let files = reload(&index, &HashSet::from([path])).files.into_iter();
+    files.map(|(path, _)| path).collect()
 }
 
 fn names(root: &Path, files: &[PathBuf]) -> Vec<String> {
@@ -42,8 +56,8 @@ fn dependencies_and_hidden_directories_are_skipped() {
     fs::write(root.join(".gitignore"), "a.graphql\n").unwrap();
     let folders = Folders::new([&root]);
     let expected = ["a.graphql", "b/c.gql", "b/d.graphqls"];
-    assert_eq!(names(&root, &source_files_in(&folders)), expected);
-    let under = |name: &str| names(&root, &source_files_under(&folders, &root.join(name)));
+    assert_eq!(names(&root, &loaded(&folders)), expected);
+    let under = |name: &str| names(&root, &reloaded(&folders, root.join(name)));
     assert_eq!(under(""), expected);
     assert_eq!(under("b"), ["b/c.gql", "b/d.graphqls"]);
     assert_eq!(under("a.graphql"), ["a.graphql"]);
@@ -56,10 +70,10 @@ fn dependencies_and_hidden_directories_are_skipped() {
     ] {
         assert!(under(name).is_empty(), "{name}");
     }
-    assert!(source_files_under(&folders, Path::new("/other/a.graphql")).is_empty());
+    assert!(reloaded(&folders, "/other/a.graphql".into()).is_empty());
     // 見ないディレクトリの中でも、作業フォルダーそのものなら見る。
     let inner = Folders::new([root.join("node_modules"), root.clone()]);
-    assert_eq!(source_files_in(&inner).len(), 4);
+    assert_eq!(loaded(&inner).len(), 4);
 }
 
 #[test]
