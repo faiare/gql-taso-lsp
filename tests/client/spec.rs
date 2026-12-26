@@ -336,7 +336,9 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
     let document = &capabilities["textDocument"];
     match method {
         "initialize" => check_announced(&result["capabilities"], capabilities),
-        "textDocument/definition" | "textDocument/implementation" => {
+        "textDocument/definition"
+        | "textDocument/implementation"
+        | "textDocument/typeDefinition" => {
             let feature = method.trim_start_matches("textDocument/");
             let has_links = list(result).any(|link| link.get("targetUri").is_some());
             ensure(

@@ -8,11 +8,15 @@ mod completion;
 mod definition;
 mod diagnostics;
 mod folders;
+mod hover;
 mod places;
+mod pointed;
 mod position;
 mod query;
+mod references;
 mod signature;
 mod uri;
+mod writer;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader};
@@ -507,13 +511,13 @@ impl Server {
                 let document = params::<DidOpenTextDocument>(sent)?.text_document;
                 let path = uri::opened(&document.uri, &document.language_id);
                 let edit = |_: Option<&str>| Some(document.text);
-                self.edit(path, &document.uri, edit);
+                self.edit(path, &document.uri, document.version, edit);
             }
             DidChangeTextDocument::METHOD => {
                 let params = params::<DidChangeTextDocument>(sent)?;
                 let encoding = self.client.encoding;
-                let VersionedTextDocumentIdentifier { uri, .. } = &params.text_document;
-                self.edit(self.snapshot.path(uri), uri, |before| {
+                let VersionedTextDocumentIdentifier { uri, version } = &params.text_document;
+                self.edit(self.snapshot.path(uri), uri, *version, |before| {
                     let mut text = before?.to_owned();
                     for change in &params.content_changes {
                         encoding.apply(&mut text, change);
@@ -557,6 +561,7 @@ impl Server {
         &mut self,
         path: Option<PathBuf>,
         uri: &Uri,
+        version: i32,
         edit: impl FnOnce(Option<&str>) -> Option<String>,
     ) {
         let Some(path) = path else {
@@ -569,6 +574,9 @@ impl Server {
         };
         // Taso Code は、索引ができると全体を送り直してくる。答えを作っている要求を捨てない。
         if before == Some(&text) {
+            if let Some(document) = Arc::make_mut(&mut self.snapshot.documents).get_mut(&path) {
+                document.version = version;
+            }
             return;
         }
         let Some(tree) = parse(&path, text) else {
@@ -577,6 +585,7 @@ impl Server {
         Arc::make_mut(&mut self.snapshot.index).set(&path, summarize(&tree));
         let document = Document {
             uri: uri.clone(),
+            version,
             tree: Arc::new(tree),
         };
         Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);

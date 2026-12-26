@@ -1,36 +1,48 @@
-//! 定義への答え。
+//! 定義・型の定義・実装への答え。
 
-use std::path::Path;
-
-use lsp_types::{LocationLink, Position};
+use lsp_types::LocationLink;
 use serde_json::{Value, json};
 
 use super::places::Places;
-use super::query::{Client, Snapshot};
-use crate::declarations::declarations;
-use crate::resolve;
-use crate::sources::Sources as _;
+use super::pointed::Pointed;
+use crate::declarations::{Origin, Place, declarations, implementations, type_declarations};
+use crate::resolve::Occurrence;
 
-pub fn answer(snapshot: &Snapshot, path: &Path, position: Position, client: Client) -> Value {
-    let Some(tree) = snapshot.tree(path) else {
+pub fn declared(pointed: &Pointed) -> Value {
+    answer(pointed, pointed.client.definition_links, declarations)
+}
+
+pub fn typed(pointed: &Pointed) -> Value {
+    let links = pointed.client.type_definition_links;
+    answer(pointed, links, type_declarations)
+}
+
+pub fn implemented(pointed: &Pointed) -> Value {
+    let links = pointed.client.implementation_links;
+    answer(pointed, links, |occurrence, origin| {
+        implementations(occurrence.symbol, origin.schema())
+    })
+}
+
+/// `links` は、相手がその要求で `LocationLink` を受け取るか。
+fn answer(
+    pointed: &Pointed,
+    links: bool,
+    find: impl Fn(Occurrence, &Origin) -> Vec<Place>,
+) -> Value {
+    let Some((origin, offset)) = pointed.origin() else {
         return Value::Null;
     };
-    let schema = snapshot.index.schema(path);
-    let offset = client.encoding.offset(&tree.source, position);
-    let offset = u32::try_from(offset).unwrap_or(u32::MAX);
-    let Some(occurrence) = resolve::at(&tree, schema, offset) else {
+    let Some(occurrence) = origin.at(offset) else {
         return Value::Null;
     };
-    let mut places = Places::new(snapshot, client);
-    let found = declarations(occurrence.symbol, path, &tree, schema);
-    let found = found.iter().filter_map(|place| places.location(place));
-    if !client.definition_links {
-        return json!(found.collect::<Vec<_>>());
+    let mut places = Places::new(pointed.snapshot, pointed.client);
+    let found = places.locations(&find(occurrence, &origin));
+    if !links {
+        return json!(found);
     }
-    let origin = client
-        .encoding
-        .range(tree.source.as_bytes(), occurrence.range);
-    let links = found.map(|location| LocationLink {
+    let origin = pointed.range(&origin, occurrence.range);
+    let links = found.into_iter().map(|location| LocationLink {
         origin_selection_range: Some(origin),
         target_uri: location.uri,
         target_range: location.range,

@@ -326,7 +326,14 @@ fn announced_requests_are_answered_and_others_are_refused() {
         "textDocument/completion",
         "textDocument/definition",
         "textDocument/diagnostic",
+        "textDocument/documentHighlight",
+        "textDocument/hover",
+        "textDocument/implementation",
+        "textDocument/prepareRename",
+        "textDocument/references",
+        "textDocument/rename",
         "textDocument/signatureHelp",
+        "textDocument/typeDefinition",
     ];
     assert!(answered.iter().eq(&expected), "{answered:?}");
 

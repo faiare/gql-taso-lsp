@@ -66,6 +66,18 @@ struct Builtins {
     meta: HashMap<Name, TypeEntry>,
 }
 
+/// GraphQL に初めからある型の名前か。プロジェクトに同じ名前の宣言があっても変わらない。
+#[must_use]
+pub fn is_builtin_type(name: &str) -> bool {
+    BUILTINS.types.contains_key(name)
+}
+
+/// GraphQL に初めからあるディレクティブの名前か。
+#[must_use]
+pub fn is_builtin_directive(name: &str) -> bool {
+    BUILTINS.directives.contains_key(name)
+}
+
 /// 宣言と、その書かれたファイル。
 #[derive(Debug, PartialEq)]
 pub struct Declared<T> {
