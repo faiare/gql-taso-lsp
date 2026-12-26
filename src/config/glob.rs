@@ -133,7 +133,12 @@ fn read(directory: &Path, text: &str) -> Option<Pattern> {
             _ => {
                 let tokens = tokens(name)?;
                 match &tokens[..] {
-                    [Token::Text(name)] if rest.is_empty() => base.push(&**name),
+                    [Token::Text(name)] if rest.is_empty() => {
+                        if !is_plain(name) {
+                            return None;
+                        }
+                        base.push(&**name);
+                    }
                     _ => rest.push(Segment::Name(tokens.into())),
                 }
             }
@@ -143,6 +148,16 @@ fn read(directory: &Path, text: &str) -> Option<Pattern> {
         base,
         rest: rest.into(),
     })
+}
+
+/// つなぐと、すぐ下の 1 つを指す名前か。
+///
+/// `\\` で書いた文字も入っているので、`..` のほか、Windows では `\\host\share` や `C:` にもなる。つなぐと元の
+/// 場所が捨てられ、設定を読むだけで、よそのサーバーにつなぎに行ってしまう。
+fn is_plain(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    let is_same = |part| matches!(part, Component::Normal(part) if part == name);
+    parts.next().is_some_and(is_same) && parts.next().is_none()
 }
 
 fn tokens(name: &str) -> Option<Vec<Token>> {
@@ -485,5 +500,30 @@ mod tests {
         assert!(!matches(&("**/a/".repeat(500) + "b"), &deep));
         assert!(!matches(&("**/*a*/".repeat(300) + "b"), &deep));
         assert!(start.elapsed().as_secs() < 5);
+    }
+
+    /// 逆斜線で書いた文字が、よその場所を指さない。
+    #[test]
+    fn escaped_names_stay_below_the_directory() {
+        let directory = Path::new("/p");
+        for text in [r"\.\./a.graphql", r"\../a.graphql"] {
+            assert_eq!(parse(directory, text), None, "{text}");
+        }
+        let network = [
+            r"\\\\host\\share/a.graphql",
+            r"\\\\host\\share\\a.graphql",
+            r"\\\\?\\UNC\\host\\share/*.graphql",
+            r"\\\\.\\pipe\\a/*.graphql",
+            r"\\a/*.graphql",
+            "C:/a.graphql",
+            "a/C:b/*.graphql",
+        ];
+        for text in network {
+            let found = parse(directory, text);
+            // ほかの OS では、どれも普通の名前。
+            let is_below = |all: &Vec<Pattern>| all.iter().all(|one| one.base.starts_with("/p"));
+            assert_eq!(found.is_none(), cfg!(windows), "{text}: {found:?}");
+            assert!(found.as_ref().is_none_or(is_below), "{text}: {found:?}");
+        }
     }
 }
