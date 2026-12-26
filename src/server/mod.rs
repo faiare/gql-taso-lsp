@@ -4,13 +4,24 @@
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
 mod capabilities;
+mod completion;
 mod definition;
 mod diagnostics;
 mod folders;
+mod folding;
+mod formatting;
+mod hover;
 mod places;
+mod pointed;
 mod position;
 mod query;
+mod references;
+mod selection;
+mod signature;
+mod symbols;
+mod tokens;
 mod uri;
+mod writer;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader};
@@ -29,8 +40,8 @@ use lsp_types::notification::{
     ShowMessage,
 };
 use lsp_types::request::{
-    Initialize, RegisterCapability, Request as _, Shutdown, WorkDoneProgressCreate,
-    WorkspaceDiagnosticRefresh,
+    Initialize, RegisterCapability, Request as _, SemanticTokensRefresh, Shutdown,
+    WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
 };
 use lsp_types::{
     DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern, MessageType,
@@ -55,7 +66,10 @@ const STACK: usize = 8 << 20;
 const RESPONDERS: usize = 2;
 
 /// 索引が変わったら、相手に尋ね直してもらうもの。相手の宣言（`workspace` の下）と、頼む要求。
-const REFRESHED: [(&str, &str); 1] = [("diagnostics", WorkspaceDiagnosticRefresh::METHOD)];
+const REFRESHED: [(&str, &str); 2] = [
+    ("diagnostics", WorkspaceDiagnosticRefresh::METHOD),
+    ("semanticTokens", SemanticTokensRefresh::METHOD),
+];
 
 /// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
 const INDEXING: &str = "gql-taso-lsp/indexing";
@@ -506,13 +520,13 @@ impl Server {
                 let document = params::<DidOpenTextDocument>(sent)?.text_document;
                 let path = uri::opened(&document.uri, &document.language_id);
                 let edit = |_: Option<&str>| Some(document.text);
-                self.edit(path, &document.uri, edit);
+                self.edit(path, &document.uri, document.version, edit);
             }
             DidChangeTextDocument::METHOD => {
                 let params = params::<DidChangeTextDocument>(sent)?;
                 let encoding = self.client.encoding;
-                let VersionedTextDocumentIdentifier { uri, .. } = &params.text_document;
-                self.edit(self.snapshot.path(uri), uri, |before| {
+                let VersionedTextDocumentIdentifier { uri, version } = &params.text_document;
+                self.edit(self.snapshot.path(uri), uri, *version, |before| {
                     let mut text = before?.to_owned();
                     for change in &params.content_changes {
                         encoding.apply(&mut text, change);
@@ -556,6 +570,7 @@ impl Server {
         &mut self,
         path: Option<PathBuf>,
         uri: &Uri,
+        version: i32,
         edit: impl FnOnce(Option<&str>) -> Option<String>,
     ) {
         let Some(path) = path else {
@@ -569,6 +584,9 @@ impl Server {
         };
         // Taso Code は、索引ができると全体を送り直してくる。答えを作っている要求を捨てない。
         if before == Some(&text) {
+            if let Some(document) = Arc::make_mut(&mut self.snapshot.documents).get_mut(&path) {
+                document.version = version;
+            }
             return;
         }
         let Some(tree) = parse(&path, text) else {
@@ -582,6 +600,7 @@ impl Server {
         }
         let document = Document {
             uri: uri.clone(),
+            version,
             tree: Arc::new(tree),
         };
         Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);

@@ -235,6 +235,26 @@ fn the_checker_accepts_samples_and_rejects_mistakes() {
             json!({"range": range(1, 2)}),
             json!([{"range": range(0, 2), "newText": ""}]),
         ),
+        (
+            "textDocument/foldingRange",
+            json!({}),
+            json!([{"startLine": 2, "endLine": 1}]),
+        ),
+        (
+            "textDocument/foldingRange",
+            json!({}),
+            json!([{"startLine": 1, "endLine": 2, "collapsedText": "a"}]),
+        ),
+        (
+            "textDocument/selectionRange",
+            json!({"positions": [{"line": 0, "character": 1}]}),
+            json!([]),
+        ),
+        (
+            "textDocument/selectionRange",
+            json!({"positions": [{"line": 0, "character": 1}]}),
+            json!([{"range": range(0, 2), "parent": {"range": range(1, 3)}}]),
+        ),
     ] {
         let response = json!({"id": 1, "result": result});
         let checked = spec::check_response(method, &params, &response, &nothing);
@@ -321,7 +341,28 @@ fn announced_requests_are_answered_and_others_are_refused() {
             }
         }
     }
-    let expected = ["textDocument/definition", "textDocument/diagnostic"];
+    let expected = [
+        "completionItem/resolve",
+        "textDocument/completion",
+        "textDocument/definition",
+        "textDocument/diagnostic",
+        "textDocument/documentHighlight",
+        "textDocument/documentSymbol",
+        "textDocument/foldingRange",
+        "textDocument/formatting",
+        "textDocument/hover",
+        "textDocument/implementation",
+        "textDocument/prepareRename",
+        "textDocument/rangeFormatting",
+        "textDocument/references",
+        "textDocument/rename",
+        "textDocument/selectionRange",
+        "textDocument/semanticTokens/full",
+        "textDocument/semanticTokens/range",
+        "textDocument/signatureHelp",
+        "textDocument/typeDefinition",
+        "workspace/symbol",
+    ];
     assert!(answered.iter().eq(&expected), "{answered:?}");
 
     let answer = asks(&mut client, "$/unknown", &json!({}));

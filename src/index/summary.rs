@@ -294,6 +294,25 @@ fn description(string: Option<ast::StringValue>) -> Option<TextRange> {
     string.map(|string| string.range)
 }
 
+/// 型の、いちばん内側の名前と、外側から順のリストと `!`。書きかけなら `None`。
+#[must_use]
+pub fn unwrapped(mut ty: &ast::Type) -> Option<(ast::Name, Vec<Wrapper>)> {
+    let mut wrappers = Vec::new();
+    loop {
+        match ty {
+            ast::Type::Named(name) => return Some((*name, wrappers)),
+            ast::Type::List { item, .. } => {
+                wrappers.push(Wrapper::List);
+                ty = item.as_ref()?;
+            }
+            ast::Type::NonNull { item, .. } => {
+                wrappers.push(Wrapper::NonNull);
+                ty = item;
+            }
+        }
+    }
+}
+
 struct Names<'a> {
     tree: &'a Tree,
     known: HashSet<Name>,
@@ -326,21 +345,7 @@ impl Names<'_> {
     }
 
     fn type_ref(&mut self, ty: Option<&ast::Type>) -> Option<TypeRef> {
-        let mut wrappers = Vec::new();
-        let mut ty = ty?;
-        let name = loop {
-            match ty {
-                ast::Type::Named(name) => break *name,
-                ast::Type::List { item, .. } => {
-                    wrappers.push(Wrapper::List);
-                    ty = item.as_ref()?;
-                }
-                ast::Type::NonNull { item, .. } => {
-                    wrappers.push(Wrapper::NonNull);
-                    ty = item;
-                }
-            }
-        };
+        let (name, wrappers) = unwrapped(ty?)?;
         Some(TypeRef {
             name: self.get(name),
             name_range: name.range,

@@ -9,11 +9,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use schema::{BUILTIN_SOURCE, Declared, META_SOURCE, Part, Schema, TypeEntry};
+pub use schema::{
+    BUILTIN_SOURCE, Declared, META_SOURCE, Part, Schema, TypeEntry, is_builtin_directive,
+    is_builtin_type,
+};
 pub use summary::{
     DirectiveSummary, FieldSummary, FileSummary, FragmentSummary, InputSummary, Name,
     OperationSummary, Reference, SchemaSummary, TypeRef, TypeSummary, ValueSummary, Wrapper,
-    summarize,
+    summarize, unwrapped,
 };
 
 use crate::folders::Folders;

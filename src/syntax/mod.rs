@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod lexer;
+pub mod nodes;
 mod parser;
 pub mod strings;
 
