@@ -53,6 +53,8 @@ struct File<'a> {
 struct Use<'a> {
     node: &'a Field,
     name: &'a str,
+    /// 比べるときの名前。
+    written: &'a str,
     file: File<'a>,
     parent: Parent<'a>,
     owner: Option<&'a str>,
@@ -70,9 +72,21 @@ enum Parent<'a> {
     Unknown(*const SelectionSet),
 }
 
+/// 名前を変えた後とみなして調べるときの、変える所と新しい名前。
+#[derive(Clone, Copy)]
+pub struct Renaming<'a> {
+    pub places: &'a HashMap<&'a Path, HashSet<TextRange>>,
+    pub new: &'a str,
+}
+
 pub fn check(checker: &Checker) {
+    check_renamed(checker, None);
+}
+
+pub fn check_renamed<'a>(checker: &Checker<'a>, renaming: Option<Renaming<'a>>) {
     let mut merger = Merger {
         checker,
+        renaming,
         left: LIMIT,
         seen: HashSet::default(),
         reported: HashSet::default(),
@@ -121,6 +135,7 @@ type Key = (Mode, Vec<(*const SelectionSet, Option<TextRange>)>);
 
 struct Merger<'c, 'a> {
     checker: &'c Checker<'a>,
+    renaming: Option<Renaming<'a>>,
     left: usize,
     seen: HashSet<Key>,
     /// 知らせた組。
@@ -129,6 +144,15 @@ struct Merger<'c, 'a> {
 }
 
 impl<'a> Merger<'_, 'a> {
+    /// `file` に書かれた `name`。変えるものなら、新しい名前。
+    fn written(&self, file: File<'a>, name: Name) -> &'a str {
+        let renaming = self.renaming.filter(|renaming| {
+            let places = renaming.places.get(file.path);
+            places.is_some_and(|places| places.contains(&name.range))
+        });
+        renaming.map_or_else(|| file.tree.text(name), |renaming| renaming.new)
+    }
+
     fn add(&mut self, mode: Mode, scopes: Vec<Scope<'a>>) {
         if scopes.is_empty() {
             return;
@@ -199,14 +223,18 @@ impl<'a> Merger<'_, 'a> {
                         (Some(owner), None) => Parent::Missing(owner),
                         _ => Parent::Unknown(unknown),
                     };
-                    let number = *numbers.entry(file.tree.text(response)).or_insert_with(|| {
-                        groups.push(Vec::new());
-                        groups.len() - 1
-                    });
+                    let number =
+                        *numbers
+                            .entry(self.written(file, response))
+                            .or_insert_with(|| {
+                                groups.push(Vec::new());
+                                groups.len() - 1
+                            });
                     let is_checked = !is_hidden(&node.directives, file.tree, checker.schema);
                     groups[number].push(Use {
                         node,
                         name: file.tree.text(name),
+                        written: self.written(file, name),
                         file,
                         parent,
                         owner: owner.filter(|_| is_checked),
@@ -327,7 +355,7 @@ impl<'a> Merger<'_, 'a> {
         let expected = arguments(&first);
         let mut same = Vec::with_capacity(uses.len());
         for one in uses {
-            if one.name != first.name {
+            if one.written != first.written {
                 self.report(&first, &one, |locale, response| {
                     let (a, b) = (first.name, one.name);
                     localized!(

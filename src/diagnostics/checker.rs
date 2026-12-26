@@ -330,9 +330,14 @@ impl<'a> Checker<'a> {
         (text, found)
     }
 
+    /// 見つけたままの誤り。
+    pub fn take(&self) -> Vec<Diagnostic> {
+        self.found.take()
+    }
+
     /// 見つけた誤り。位置の順で、同じものは 1 つにする。
     pub fn finish(self) -> Vec<Diagnostic> {
-        let mut found = self.found.take();
+        let mut found = self.take();
         let definitions = self.tree.document.definitions.iter();
         let holed = definitions.filter(|one| self.tree.has_holes(one.range()));
         let holed: Vec<TextRange> = holed.map(Definition::range).collect();

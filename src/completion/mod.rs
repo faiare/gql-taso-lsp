@@ -424,7 +424,7 @@ impl<'a> Candidates<'a, '_> {
             }
             _ => None,
         });
-        let own = own.next().map(|name| Users::of(schema).reaching(name));
+        let own = own.next().map(|name| Users::of(schema).reaching([name]));
         let mut found: Vec<_> = schema
             .fragments()
             .filter_map(|all| {

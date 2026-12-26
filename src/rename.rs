@@ -2,21 +2,25 @@
 //!
 //! 変えると壊れるものは、理由を添えて断る。確かめられなかった所は、変えずに返し、利用者に知らせる。
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use foldhash::HashSet;
+use foldhash::{HashMap, HashSet};
 use rayon::prelude::*;
 
 use crate::declarations::{Origin, Place, declarations, declared, written};
-use crate::index::{BUILTIN, Schema, is_builtin_directive, is_builtin_type, is_introspection};
+use crate::diagnostics::{Renaming, Target, clash};
+use crate::index::{
+    BUILTIN, Index, Schema, is_builtin_directive, is_builtin_type, is_introspection,
+};
 use crate::locale::{Locale, localized};
-use crate::references::{References, Target, find, linked, with};
+use crate::references::{self, References, find, has_word, linked, with};
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol};
-use crate::responses;
 use crate::syntax::ast::{Definition, OperationKind, TypeKind};
-use crate::variables;
+use crate::text::TextRange;
+use crate::variables::{self, Users};
 
 /// 変えられない理由。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,7 +272,7 @@ fn check_free(origin: &Origin, symbol: Symbol, new: &str) -> Result<(), Refusal>
 }
 
 /// [`check_free`] のうち、1 つのスキーマの中のもの。
-fn check_free_in(target: &Target, new: &str) -> Result<(), Refusal> {
+fn check_free_in(target: &references::Target, new: &str) -> Result<(), Refusal> {
     let (schema, symbol) = (target.schema, target.symbol);
     let taken = |place| Err(Refusal::Taken(new.to_owned(), place));
     let same: Vec<Symbol> = match symbol {
@@ -381,21 +385,72 @@ fn check_responses(
     new: &str,
     cancelled: &AtomicBool,
 ) -> Result<(), Refusal> {
-    let files: Vec<&[Place]> = edits
-        .chunk_by(|one, other| one.path == other.path)
-        .collect();
-    let clash = files.par_iter().find_map_first(|places| {
+    let mut places: HashMap<&Path, HashSet<TextRange>> = HashMap::default();
+    for edit in edits {
+        places.entry(&edit.path).or_default().insert(edit.range);
+    }
+    let files = merged_files(origin.index, &places);
+    // 新しい名前がどこにもなければ、ぶつからない。フラグメントは、これらのほかのファイルにもある。
+    let mut queries = origin.index.files().filter(|(_, file)| file.queries());
+    let is_known = |path: &Path| {
+        let source = origin.sources.text(path);
+        source.is_some_and(|source| has_word(&source, new))
+    };
+    if files.is_empty() || !queries.any(|(path, _)| is_known(path)) {
+        return Ok(());
+    }
+    let renaming = Renaming {
+        places: &places,
+        new,
+    };
+    let clash = files.par_iter().find_map_first(|path| {
         if cancelled.load(Ordering::Relaxed) {
             return Some(Refusal::Cancelled);
         }
-        let path = &places[0].path;
-        let renamed: HashSet<_> = places.iter().map(|place| place.range).collect();
         // 読めなければ、編集を作るときに分かる。
         let tree = origin.sources.tree(path)?;
-        let mut views = origin.index.schemas(path).into_iter();
-        let range = views.find_map(|view| responses::clash(&tree, view.schema, &renamed, new))?;
-        let path = path.clone();
-        Some(Refusal::Clash(new.to_owned(), Place { path, range }))
+        let target = Target {
+            path,
+            tree: &tree,
+            index: origin.index,
+            sources: origin.sources,
+        };
+        let place = clash(target, renaming, cancelled)?;
+        Some(Refusal::Clash(new.to_owned(), place))
     });
     clash.map_or(Ok(()), Err)
+}
+
+/// `places` の選択と合わさりうる選択の書かれたファイル。そのフラグメントを、間接に使うものも含む。
+fn merged_files<'a>(
+    index: &'a Index,
+    places: &HashMap<&'a Path, HashSet<TextRange>>,
+) -> Vec<&'a Path> {
+    let has_queries = |path: &Path| index.file(path).is_some_and(|file| file.queries());
+    let edited = places.keys().copied().filter(|path| has_queries(path));
+    let mut files: BTreeSet<&Path> = edited.clone().collect();
+    let mut schemas: Vec<&Schema> = Vec::new();
+    for view in edited.flat_map(|path| index.schemas(path)) {
+        if !schemas
+            .iter()
+            .any(|known| std::ptr::eq(*known, &**view.schema))
+        {
+            schemas.push(view.schema);
+        }
+    }
+    for schema in schemas {
+        let fragments = schema.fragments().flatten();
+        let edited = fragments.filter(|one| places.contains_key(&*one.path));
+        let users = Users::of(schema);
+        let reaching = users.reaching(edited.map(|one| &*one.item.name));
+        let fragments = schema.fragments().flatten();
+        let fragments = fragments.filter(|one| reaching.contains(&*one.item.name));
+        files.extend(fragments.map(|one| &*one.path));
+        let operations = schema.operations().iter().filter(|one| {
+            let mut spreads = one.item.spreads.iter();
+            spreads.any(|name| reaching.contains(&**name))
+        });
+        files.extend(operations.map(|one| &*one.path));
+    }
+    files.into_iter().collect()
 }

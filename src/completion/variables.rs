@@ -58,7 +58,7 @@ pub fn variables(request: &Request, marked: &Marked) -> Vec<Variable> {
             let Some(name) = node.name else {
                 return found;
             };
-            let used = Users::of(request.schema).reaching(tree.text(name));
+            let used = Users::of(request.schema).reaching([tree.text(name)]);
             for operation in request.schema.operations() {
                 let mut spreads = operation.item.spreads.iter();
                 if !spreads.any(|spread| used.contains(&**spread)) {

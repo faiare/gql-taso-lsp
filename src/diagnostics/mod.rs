@@ -25,6 +25,8 @@ mod types;
 mod values;
 mod variables;
 
+pub(crate) use merging::Renaming;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -203,6 +205,33 @@ fn is_declaration(definition: &Definition) -> bool {
         definition,
         Definition::Operation(_) | Definition::Fragment(_)
     )
+}
+
+/// 名前を変えると、`target` で新しくぶつかる、結果の同じ所のフィールド。
+pub(crate) fn clash(target: Target, renaming: Renaming, cancelled: &AtomicBool) -> Option<Place> {
+    let is_renamed = |place: &Place| {
+        let mut ranges = renaming.places.get(&*place.path).into_iter().flatten();
+        ranges.any(|range| place.range.contains_range(*range))
+    };
+    let mut views = target.index.schemas(target.path).into_iter();
+    views.find_map(|view| {
+        let library = Library::load(target, view.schema);
+        let checker = Checker::new(target, view, &library, Locale::default(), cancelled);
+        merging::check(&checker);
+        let known: Vec<TextRange> = checker.take().iter().map(|one| one.range).collect();
+        merging::check_renamed(&checker, Some(renaming));
+        let mut found = checker.take().into_iter();
+        let new = found.find(|one| !known.contains(&one.range))?;
+        // 変えない方を見せる。
+        let related = new.related.into_iter().map(|related| related.place);
+        let mut places = related.chain([checker.here(new.range)]);
+        let first = places.next()?;
+        Some(if is_renamed(&first) {
+            places.next()?
+        } else {
+            first
+        })
+    })
 }
 
 /// `view` のスキーマで見た、構文のほかの誤り。
