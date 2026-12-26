@@ -166,7 +166,7 @@ impl<'a> Checker<'a> {
         }
         // 書かれた型が、手元のスキーマのすべてか。`extend` だけの型や、クエリの型がないときは、元のスキーマが
         // ほかの所（introspection の JSON や、サーバー）にあるかもしれない。
-        let is_defined = |entry: &TypeEntry| entry.definitions().next().is_some();
+        let is_defined = |entry: &TypeEntry| entry.is_defined();
         let has_query = possible_roots(schema, OperationKind::Query)
             .iter()
             .any(|name| {
@@ -246,7 +246,7 @@ impl<'a> Checker<'a> {
     /// 種類が 1 つに決まり、定義が手元にある型。
     pub fn whole(&self, name: &str) -> Option<&'a TypeEntry> {
         let entry = self.schema.ty(name)?;
-        let is_defined = entry.definitions().next().is_some() || is_given_root(self.schema, name);
+        let is_defined = entry.is_defined() || is_given_root(self.schema, name);
         (entry.has_one_kind() && is_defined).then_some(entry)
     }
 

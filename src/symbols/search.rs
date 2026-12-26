@@ -116,7 +116,7 @@ fn each<'a>(
     };
     for ty in &file.types {
         let entry = index.schema(path).ty(&ty.name);
-        let has_definition = entry.is_some_and(|entry| entry.definitions().next().is_some());
+        let has_definition = entry.is_some_and(|entry| entry.is_defined());
         if !ty.is_extension || !has_definition {
             add(&*ty.name, ty.name_range, ty.kind.into(), None, false);
         }

@@ -10,7 +10,7 @@ use lsp_types::{
 use serde_json::{Value, json};
 
 use super::query::{Client, Snapshot, includes};
-use crate::completion::{Item, ItemKind, Request, complete, description, opens_after_space};
+use crate::completion::{Item, ItemKind, Request, complete, opens_after_space};
 use crate::describe::Describer;
 use crate::resolve::{ArgumentOwner, Symbol};
 use crate::sources::Sources as _;
@@ -105,7 +105,7 @@ pub fn answer(
         let symbol = item.symbol;
         let is_late = support.late_documentation;
         let text = symbol.filter(|_| !is_late);
-        let text = text.and_then(|symbol| description(schema, &describer, symbol));
+        let text = text.and_then(|symbol| describer.symbol(symbol, schema));
         let snippet = item.snippet.as_ref().filter(|_| support.snippets);
         CompletionItem {
             kind: Some(kind(&item, support.every_kind)),
@@ -208,7 +208,7 @@ pub fn resolve(snapshot: &Snapshot, item: &Value, client: Client) -> Value {
         let path = snapshot.path(&uri)?;
         let symbol = from_data(data.get(1)?)?;
         let schema = snapshot.index.schema(&path);
-        description(schema, &Describer::new(snapshot), symbol)
+        Describer::new(snapshot).symbol(symbol, schema)
     };
     if support.late_documentation
         && let Some(text) = described(&item["data"])

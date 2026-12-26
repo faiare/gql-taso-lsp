@@ -162,7 +162,7 @@ pub fn prepare(origin: &Origin, occurrence: Occurrence) -> Result<(), Refusal> {
     let declared = declarations(occurrence, origin);
     // `extend` だけなら、定義はプロジェクトの外にある。
     let is_extended_only = matches!(symbol, Symbol::Type(name)
-        if schema.ty(name).is_some_and(|entry| entry.definitions().next().is_none()));
+        if schema.ty(name).is_some_and(|entry| !entry.is_defined()));
     if declared.is_empty() || is_extended_only {
         return Err(Refusal::Undeclared(name));
     }

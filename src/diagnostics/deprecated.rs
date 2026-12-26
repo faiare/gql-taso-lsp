@@ -2,9 +2,10 @@
 
 use super::checker::Checker;
 use super::{Diagnostic, Tag};
-use crate::index::{InputSummary, Name};
+use crate::declarations::find;
+use crate::index::Name;
 use crate::locale::localized;
-use crate::resolve::{ArgumentOwner, Symbol, walk_certain};
+use crate::resolve::{Symbol, walk_certain};
 
 pub fn check(checker: &Checker) {
     walk_certain(checker.tree, checker.schema, |occurrence| {
@@ -39,55 +40,8 @@ pub fn check(checker: &Checker) {
 }
 
 /// すべての宣言が非推奨のときの、初めの理由。
-fn reason<'a>(checker: &Checker<'a>, symbol: Symbol) -> Option<&'a Name> {
-    let schema = checker.schema;
-    let named = |inputs: &'a [InputSummary], name: &str| {
-        let mut inputs = inputs.iter();
-        inputs.find(|input| *input.name == *name)
-    };
-    let all: Vec<Option<&Name>> = match symbol {
-        Symbol::Field { owner, name } => schema
-            .fields_named(owner?, name)
-            .map(|(_, field)| field.deprecated.as_ref())
-            .collect(),
-        Symbol::Argument {
-            owner:
-                ArgumentOwner::Field {
-                    owner: Some(owner),
-                    field,
-                },
-            name,
-        } => schema
-            .fields_named(owner, field)
-            .filter_map(|(_, field)| Some(named(&field.arguments, name)?.deprecated.as_ref()))
-            .collect(),
-        Symbol::Argument {
-            owner: ArgumentOwner::Directive(directive),
-            name,
-        } => schema
-            .directive(directive)
-            .iter()
-            .filter_map(|one| Some(named(&one.item.arguments, name)?.deprecated.as_ref()))
-            .collect(),
-        Symbol::InputField { owner, name } => {
-            let inputs = schema.ty(owner?)?.inputs();
-            let inputs = inputs.filter(|(_, input)| *input.name == *name);
-            inputs.map(|(_, input)| input.deprecated.as_ref()).collect()
-        }
-        Symbol::EnumValue { owner, name } => {
-            let values = schema.ty(owner?)?.values();
-            let values = values.filter(|(_, value)| *value.name == *name);
-            values.map(|(_, value)| value.deprecated.as_ref()).collect()
-        }
-        Symbol::Directive(name) => schema
-            .directive(name)
-            .iter()
-            .map(|declared| declared.item.deprecated.as_ref())
-            .collect(),
-        _ => return None,
-    };
-    all.into_iter()
-        .collect::<Option<Vec<_>>>()?
-        .first()
-        .copied()
+fn reason<'a>(checker: &Checker<'a>, symbol: Symbol<'a>) -> Option<&'a Name> {
+    let mut all = find(symbol, checker.schema).map(|(_, item)| item.deprecated());
+    let first = all.next()??;
+    all.all(|other| other.is_some()).then_some(first)
 }

@@ -4,9 +4,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use gql_taso_lsp::completion::{
-    Completion, ItemKind, Request, complete, description, opens_after_space,
-};
+use gql_taso_lsp::completion::{Completion, ItemKind, Request, complete, opens_after_space};
 use gql_taso_lsp::describe::Describer;
 use gql_taso_lsp::index::{Index, summarize};
 use gql_taso_lsp::resolve::{Symbol, walk};
@@ -472,7 +470,7 @@ fn items_are_described() {
     let of = |name| {
         let owner = Some("Query");
         let symbol = Symbol::Field { owner, name };
-        description(schema, &describer, symbol)
+        describer.symbol(symbol, schema)
     };
     assert_eq!(of("user").as_deref(), Some("探す。"));
     assert_eq!(of("old"), None);
