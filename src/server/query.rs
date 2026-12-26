@@ -20,6 +20,7 @@ use lsp_types::{
     DiagnosticTag, FormattingOptions, Position, Range, TextDocumentPositionParams, Uri,
 };
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::folding::{self, Folding};
@@ -98,9 +99,8 @@ impl Snapshot {
             return false;
         };
         let tree = &document.tree;
-        let offset = encoding.offset(&tree.source, position);
-        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
-        tree.section_at(offset).is_none()
+        tree.section_at(encoding.at(&tree.source, position))
+            .is_none()
     }
 
     /// 文書の、相手に伝える URI。開いていれば、相手の書いたままのもの。
@@ -266,17 +266,19 @@ pub fn read(
             about(uri, kind, Value::Null)
         }
     };
-    let at = |params: TextDocumentPositionParams, kind: fn(Position) -> Kind| {
-        let position = params.position;
-        placed(&params.text_document.uri, position, kind(position))
+    // 位置だけを尋ねる要求。ほかの項目は使わないので読まない。
+    let at = |params: Value, kind: fn(Position) -> Kind| {
+        read_params(params).map(|params: TextDocumentPositionParams| {
+            let position = params.position;
+            placed(&params.text_document.uri, position, kind(position))
+        })
     };
     Some(match method {
         CodeActionRequest::METHOD => match actions::Asked::read(&params) {
             Ok((uri, asked)) => Ok(about(&uri, Kind::Actions(asked), json!([]))),
             Err(cause) => Err(error(ErrorCode::InvalidParams, &cause.to_string())),
         },
-        GotoDefinition::METHOD => parsed::<GotoDefinition>(params)
-            .map(|params| at(params.text_document_position_params, Kind::Definition)),
+        GotoDefinition::METHOD => at(params, Kind::Definition),
         Completion::METHOD => parsed::<Completion>(params).map(|params| {
             let typed = params.context.and_then(|context| context.trigger_character);
             let kind = Kind::Completion {
@@ -289,33 +291,28 @@ pub fn read(
             } = &params.text_document_position;
             placed(&text_document.uri, *position, kind)
         }),
-        // 相手の候補をそのまま返すので、読めるかだけを確かめる。
+        // 相手の候補をそのまま返すので、候補に見えるかだけを確かめる。
         ResolveCompletionItem::METHOD => {
-            parsed::<ResolveCompletionItem>(params.clone()).map(|_| {
-                Asked::Query(Query {
+            if params["label"].is_string() {
+                Ok(Asked::Query(Query {
                     kind: Kind::ResolveCompletion(params),
                     path: PathBuf::new(),
-                })
-            })
+                }))
+            } else {
+                Err(error(ErrorCode::InvalidParams, "missing field `label`"))
+            }
         }
-        SignatureHelpRequest::METHOD => parsed::<SignatureHelpRequest>(params)
-            .map(|params| at(params.text_document_position_params, Kind::Signature)),
-        GotoTypeDefinition::METHOD => parsed::<GotoTypeDefinition>(params)
-            .map(|params| at(params.text_document_position_params, Kind::TypeDefinition)),
-        GotoImplementation::METHOD => parsed::<GotoImplementation>(params)
-            .map(|params| at(params.text_document_position_params, Kind::Implementation)),
-        HoverRequest::METHOD => parsed::<HoverRequest>(params)
-            .map(|params| at(params.text_document_position_params, Kind::Hover)),
-        DocumentHighlightRequest::METHOD => parsed::<DocumentHighlightRequest>(params)
-            .map(|params| at(params.text_document_position_params, Kind::Highlight)),
+        SignatureHelpRequest::METHOD => at(params, Kind::Signature),
+        GotoTypeDefinition::METHOD => at(params, Kind::TypeDefinition),
+        GotoImplementation::METHOD => at(params, Kind::Implementation),
+        HoverRequest::METHOD => at(params, Kind::Hover),
+        DocumentHighlightRequest::METHOD => at(params, Kind::Highlight),
         References::METHOD => parsed::<References>(params).map(|params| {
             let place = params.text_document_position;
             let kind = Kind::References(place.position, params.context.include_declaration);
             placed(&place.text_document.uri, place.position, kind)
         }),
-        PrepareRenameRequest::METHOD => {
-            parsed::<PrepareRenameRequest>(params).map(|params| at(params, Kind::PrepareRename))
-        }
+        PrepareRenameRequest::METHOD => at(params, Kind::PrepareRename),
         Rename::METHOD => parsed::<Rename>(params).map(|params| {
             let place = params.text_document_position;
             let kind = Kind::Rename(place.position, params.new_name);
@@ -363,6 +360,10 @@ pub fn read(
 }
 
 fn parsed<R: Request>(params: Value) -> Result<R::Params, ResponseError> {
+    read_params(params)
+}
+
+fn read_params<T: DeserializeOwned>(params: Value) -> Result<T, ResponseError> {
     serde_json::from_value(params)
         .map_err(|cause| error(ErrorCode::InvalidParams, &cause.to_string()))
 }
