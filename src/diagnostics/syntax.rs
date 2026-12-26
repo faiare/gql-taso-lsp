@@ -1,21 +1,17 @@
 //! 構文の誤りの文。
 
-use super::MAX_FOUND;
-use super::checker::Checker;
+use super::{Diagnostic, MAX_FOUND};
 use crate::locale::{Locale, localized};
 use crate::syntax::{ErrorKind, Expected, SyntaxError, Tree};
 
 /// 構文の誤りの `code`。
-pub const CODE: &str = "syntax";
+const CODE: &str = "syntax";
 
-pub fn check(checker: &Checker) {
-    for error in checker.tree.errors.iter().take(MAX_FOUND) {
-        checker.error(
-            error.range,
-            CODE,
-            message(checker.tree, error, checker.locale),
-        );
-    }
+pub fn diagnose(tree: &Tree, locale: Locale) -> Vec<Diagnostic> {
+    let errors = tree.errors.iter().take(MAX_FOUND);
+    errors
+        .map(|error| Diagnostic::error(error.range, CODE, message(tree, error, locale)))
+        .collect()
 }
 
 fn message(tree: &Tree, error: &SyntaxError, locale: Locale) -> String {

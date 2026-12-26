@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lsp_types::{DocumentSymbol, Location, OneOf, SymbolKind, SymbolTag, WorkspaceSymbol};
+use lsp_types::{
+    DocumentSymbol, DocumentSymbolResponse, Location, OneOf, SymbolKind, SymbolTag, WorkspaceSymbol,
+};
 use serde_json::{Value, json};
 
 use super::position::Positions;
@@ -57,9 +59,9 @@ impl Support {
 }
 
 /// ファイル `path` の宣言。読めなければ空。
-pub fn document(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
+pub fn document(snapshot: &Snapshot, path: &Path, client: Client) -> DocumentSymbolResponse {
     let (Some(tree), Some(uri)) = (snapshot.tree(path), snapshot.uri(path)) else {
-        return json!([]);
+        return DocumentSymbolResponse::Nested(Vec::new());
     };
     let items = outline(&tree);
     let mut offsets = Vec::new();
@@ -67,7 +69,7 @@ pub fn document(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
     let positions = Positions::new(client.encoding, tree.source.as_bytes(), offsets);
     let support = client.outline;
     if support.nests {
-        return json!(nested(items, &positions, support));
+        return nested(items, &positions, support).into();
     }
     let mut found = Vec::new();
     flatten(&items, None, &mut |item, container| {
@@ -81,7 +83,7 @@ pub fn document(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
             container_name: container.map(str::to_owned),
         });
     });
-    json!(found)
+    found.into()
 }
 
 fn collect_offsets(items: &[Item], offsets: &mut Vec<u32>) {
@@ -120,10 +122,13 @@ fn flatten(items: &[Item], container: Option<&str>, found: &mut dyn FnMut(&Item,
 }
 
 /// プロジェクト全体の、`query` に合う宣言。取り消したら `null`（捨てられる）。
-pub fn search(snapshot: &Snapshot, query: &str, client: Client, cancelled: &AtomicBool) -> Value {
-    let Some(declared) = search::search(&snapshot.index, query, cancelled) else {
-        return Value::Null;
-    };
+pub fn search(
+    snapshot: &Snapshot,
+    query: &str,
+    client: Client,
+    cancelled: &AtomicBool,
+) -> Option<Vec<WorkspaceSymbol>> {
+    let declared = search::search(&snapshot.index, query, cancelled)?;
     // 同じファイルは、1 度だけ読む。
     let mut files: HashMap<&Arc<Path>, Vec<TextRange>> = HashMap::new();
     for found in &declared {
@@ -132,7 +137,7 @@ pub fn search(snapshot: &Snapshot, query: &str, client: Client, cancelled: &Atom
     let mut read = HashMap::new();
     for (path, ranges) in files {
         if cancelled.load(Ordering::Relaxed) {
-            return Value::Null;
+            return None;
         }
         // 初めからある宣言は、相手が開けない。
         if let (Some(uri), Some(text)) = (snapshot.uri(path), snapshot.text(path)) {
@@ -163,5 +168,5 @@ pub fn search(snapshot: &Snapshot, query: &str, client: Client, cancelled: &Atom
             data: None,
         })
     });
-    json!(found.collect::<Vec<_>>())
+    Some(found.collect())
 }

@@ -113,6 +113,12 @@ impl TypeEntry {
         self.0.iter().filter(|part| !part.item.is_extension)
     }
 
+    /// 拡張だけでなく、定義もあるか。
+    #[must_use]
+    pub fn is_defined(&self) -> bool {
+        self.definitions().next().is_some()
+    }
+
     /// 代表の 1 つ。拡張より定義を選ぶ。
     #[must_use]
     pub fn main(&self) -> &Declared<TypeSummary> {

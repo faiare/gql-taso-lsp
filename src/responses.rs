@@ -2,12 +2,9 @@
 //!
 //! 1 つの選択と、その中のインラインフラグメントで選んだフィールドは、結果の同じ所に入る。
 
-use foldhash::{HashMap, HashSet};
-
-use crate::index::{Schema, TypeRef};
-use crate::resolve::{Symbol, walk};
+use crate::index::TypeRef;
 use crate::syntax::Tree;
-use crate::syntax::ast::{Definition, Field, Selection, SelectionSet, TypeKind};
+use crate::syntax::ast::{Definition, Field, Selection, SelectionSet};
 use crate::text::TextRange;
 
 /// 結果の形が同じか。どちらも、型と、選択のできない型かの組。仕様の「SameResponseShape」。
@@ -70,58 +67,4 @@ pub fn same_aliases(tree: &Tree, at: TextRange) -> Vec<TextRange> {
         }
     }
     vec![at]
-}
-
-/// `renamed` に書かれた名前を `new` に変えると、合わせられなくなるフィールドの、結果の中の名前。
-///
-/// 決まりは、仕様の「Field Selection Merging」。
-#[must_use]
-pub fn clash(
-    tree: &Tree,
-    schema: &Schema,
-    renamed: &HashSet<TextRange>,
-    new: &str,
-) -> Option<TextRange> {
-    let mut owners: HashMap<TextRange, Option<&str>> = HashMap::default();
-    walk(tree, schema, |occurrence| {
-        if let Symbol::Field { owner, .. } = occurrence.symbol {
-            owners.insert(occurrence.range, owner);
-        }
-    });
-    let owner = |field: &Field| *owners.get(&field.name?.range)?;
-    let is_object = |name: &str| {
-        let entry = schema.ty(name);
-        entry.is_some_and(|entry| entry.kind() == TypeKind::Object)
-    };
-    let ty = |field: &Field| {
-        let (_, declared) = schema.field(owner(field)?, tree.text(field.name?))?;
-        declared.ty.as_ref()
-    };
-    let is_leaf = |name: &str| {
-        let entry = schema.ty(name);
-        entry.is_some_and(|entry| !entry.kind().is_composite())
-    };
-    let clashes = |one: &Field, other: &Field| {
-        // 別の type のフィールドは、同時には選ばれない。結果の形さえ同じならよい。
-        let apart = owner(one).zip(owner(other));
-        if !apart.is_some_and(|(one, other)| one != other && is_object(one) && is_object(other)) {
-            return true;
-        }
-        ty(one).zip(ty(other)).is_some_and(|(one, other)| {
-            !has_same_shape((one, is_leaf(&one.name)), (other, is_leaf(&other.name)))
-        })
-    };
-    let is_renamed = |field: &Field| {
-        let name = field.response_name();
-        name.is_some_and(|name| renamed.contains(&name.range))
-    };
-    groups(tree).iter().find_map(|group| {
-        let (changed, rest): (Vec<&Field>, Vec<&Field>) =
-            group.iter().partition(|field| is_renamed(field));
-        rest.iter().find_map(|field| {
-            let name = field.response_name()?;
-            let clashes = tree.text(name) == new && changed.iter().any(|one| clashes(one, field));
-            clashes.then_some(name.range)
-        })
-    })
 }

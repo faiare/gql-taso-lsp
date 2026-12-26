@@ -217,6 +217,94 @@ type User { name: String age: Int post: Post } type Post { title: String count: 
     }
 }
 
+/// 選択は、フラグメントの先や、同じ結果になる別の選択とも合わさる。
+#[test]
+fn clashes_across_selections_are_refused() {
+    let schema =
+        "type Query { user: User } type User { name: String age: Int post: Post user: User }
+type Post { title: String count: Int }";
+    for (files, new, is_refused) in [
+        // 同じファイルのフラグメント。
+        (
+            [
+                "{ user { na$0me ...F } } fragment F on User { title: age }",
+                "",
+            ],
+            "title",
+            true,
+        ),
+        // 変える名前が、ほかのファイルのフラグメントの中にある。
+        (
+            [
+                "fragment F on User { na$0me }",
+                "{ user { ...F title: age } }",
+            ],
+            "title",
+            true,
+        ),
+        (
+            [
+                "fragment F on User { na$0me } fragment G on User { ...F }",
+                "{ user { ...G title: age } }",
+            ],
+            "title",
+            true,
+        ),
+        // 変えないフラグメントの中と、ぶつかる。
+        (
+            [
+                "{ user { ...F $0x: name } }",
+                "fragment F on User { y: age }",
+            ],
+            "y",
+            true,
+        ),
+        // 別々に書いた、同じ名前の結果の中。
+        (
+            ["{ user { na$0me } user { title: age } }", ""],
+            "title",
+            true,
+        ),
+        // 名前を変えると合わさるものの中で、ぶつかる。
+        (
+            ["{ user { $0x: user { a: name } y: user { a: age } } }", ""],
+            "y",
+            true,
+        ),
+        // 前からぶつかっているものは、改名のせいではない。
+        (
+            [
+                "{ user { na$0me b: age b: name } }",
+                "fragment F on Post { title }",
+            ],
+            "title",
+            false,
+        ),
+        // 結果の同じ所には入らない。
+        (
+            [
+                "{ user { na$0me post { ...F } } }",
+                "fragment F on Post { title }",
+            ],
+            "title",
+            false,
+        ),
+    ] {
+        let project = Project::new(&[
+            ("s.graphql", schema),
+            ("a.graphql", files[0]),
+            ("b.graphql", files[1]),
+        ]);
+        let result = renamed(&project, new);
+        assert_eq!(
+            matches!(result, Err(Refusal::Clash(..))),
+            is_refused,
+            "{files:?}: {result:?}"
+        );
+        assert_eq!(result.is_err(), is_refused, "{files:?}");
+    }
+}
+
 #[test]
 fn a_cancelled_rename_is_refused() {
     let project = Project::new(&[("s.graphql", "type $0A { a: Int }")]);

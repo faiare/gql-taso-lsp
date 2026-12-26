@@ -1,5 +1,7 @@
 //! 構文解析。壊れた入力からの回復を含む。
 
+use std::time::Instant;
+
 use gql_taso_lsp::syntax::ast::{Definition, Selection, SelectionSet};
 use gql_taso_lsp::syntax::{ErrorKind, Expected, Language, MAX_DEPTH, Tree};
 
@@ -275,4 +277,19 @@ fn any_damage_is_survived() {
             }
         }
     }
+}
+
+/// 改行のない大きなスキーマや、読めない文字の並びでも、長さの 2 乗の時間はかからない。
+#[test]
+fn broken_documents_are_read_in_linear_time() {
+    let start = Instant::now();
+    let types: String = (0..20_000)
+        .map(|at| format!("type A{at} {{ a: Int b: [Int!]! }} "))
+        .collect();
+    let tree = parse(&format!("{types} type {{"));
+    assert_eq!(tree.document.definitions.len(), 20_001);
+    assert_eq!(parse(&"\"a\" ".repeat(100_000)).errors.len(), 100_000);
+    let tree = parse(&format!("{{{}", "? ".repeat(100_000)));
+    assert_eq!(tree.errors.len(), 100_001);
+    assert!(start.elapsed().as_secs() < 5);
 }

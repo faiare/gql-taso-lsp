@@ -33,6 +33,8 @@ lto = "thin"
 # 配布と計測に使う。速さは release とほぼ同じで、小さくなるがビルドは遅い。
 [profile.dist]
 inherits = "release"
+# 3 とは命令数がほぼ同じで、6% ほど小さい。"s" はさらに小さいが、命令数が 2 割ほど増える。
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 strip = "symbols"

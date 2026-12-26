@@ -3,10 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use lsp_types::{
-    CodeActionKind, CodeActionOptions, CodeActionProviderCapability, Range, TextDocumentIdentifier,
-    Uri,
-};
+use lsp_types::{CodeActionKind, Range, TextDocumentIdentifier, Uri};
 use serde_json::{Value, json};
 
 use super::diagnostics::SOURCE;
@@ -51,13 +48,8 @@ impl Asked {
 }
 
 /// `CodeAction` を受け取れない相手には、返せるものがない。
-pub fn capabilities(client: Client) -> Option<CodeActionProviderCapability> {
-    client.code_actions.then(|| {
-        CodeActionProviderCapability::Options(CodeActionOptions {
-            code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
-            ..CodeActionOptions::default()
-        })
-    })
+pub fn options() -> Value {
+    json!({ "codeActionKinds": [CodeActionKind::QUICKFIX] })
 }
 
 /// ファイル `path` への提案。
@@ -74,10 +66,7 @@ pub fn answer(
     if !client.code_actions || !asked.wants_fixes() {
         return json!([]);
     }
-    let offset = |position| {
-        let offset = client.encoding.offset(&tree.source, position);
-        u32::try_from(offset).unwrap_or(u32::MAX)
-    };
+    let offset = |position| client.encoding.at(&tree.source, position);
     let start = offset(asked.range.start);
     let range = TextRange::new(start, offset(asked.range.end).max(start));
     let target = Target {

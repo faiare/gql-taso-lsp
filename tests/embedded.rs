@@ -3,7 +3,7 @@
 use gql_taso_lsp::declarations::{Origin, declarations};
 use gql_taso_lsp::embedded::{Host, sections};
 use gql_taso_lsp::folders::Folders;
-use gql_taso_lsp::index::{Index, summarize};
+use gql_taso_lsp::index::summarize;
 use gql_taso_lsp::resolve::{self, Symbol};
 use gql_taso_lsp::syntax::ast::Definition;
 use gql_taso_lsp::syntax::{ErrorKind, Language, Tree};
@@ -733,12 +733,7 @@ fn only_files_with_graphql_are_indexed() {
             (".next/h.js", query),
         ],
     );
-    let folders = Folders::new([&root]);
-    let files = gql_taso_lsp::project::source_files_in(&folders);
-    let index = Index::new(
-        folders,
-        gql_taso_lsp::project::summarize_files(files, || {}),
-    );
+    let index = gql_taso_lsp::project::load(Folders::new([&root]), |_, _| {});
     let names = index
         .files()
         .map(|(path, _)| path.strip_prefix(&root).unwrap());

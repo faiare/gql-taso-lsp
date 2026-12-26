@@ -62,14 +62,14 @@ impl<'a> Users<'a> {
         Self(users)
     }
 
-    /// フラグメント `name` と、それを直接か間接に使うフラグメントの名前。
+    /// フラグメント `names` と、それを直接か間接に使うフラグメントの名前。
     #[must_use]
-    pub fn reaching<'n>(&self, name: &'n str) -> HashSet<&'n str>
+    pub fn reaching<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> HashSet<&'n str>
     where
         'a: 'n,
     {
-        let mut found: HashSet<&str> = HashSet::from_iter([name]);
-        let mut left = vec![name];
+        let mut left: Vec<&str> = names.into_iter().collect();
+        let mut found: HashSet<&str> = left.iter().copied().collect();
         while let Some(name) = left.pop() {
             for user in self.0.get(name).into_iter().flatten() {
                 if found.insert(user) {

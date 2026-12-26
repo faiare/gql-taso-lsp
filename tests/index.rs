@@ -121,7 +121,7 @@ fn changes_reach_only_their_project() {
     index.apply([(path("a.graphql"), None)]);
     assert!(index.schema(&path("a.graphql")).ty("A").is_none());
     assert!(before.ty("A").is_some());
-    assert_eq!(index.neighbors(&path("x")).count(), 1);
+    assert!(index.file(&path("b.graphql")).is_some() && index.file(&path("a.graphql")).is_none());
     assert!(Index::default().schema("/a".as_ref()).is_empty());
     // 相対パスの作業フォルダー。
     let relative = Index::new(Folders::new(["p"]), Vec::new());

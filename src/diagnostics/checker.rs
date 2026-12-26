@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use foldhash::{HashMap, HashSet};
 
-use super::{Diagnostic, MAX_FOUND, Target, is_declaration};
+use super::{Diagnostic, MAX_FOUND, Target};
 use crate::declarations::Place;
 use crate::embedded::Section;
 use crate::index::{InputSummary, Schema, TypeEntry, TypeSummary, View};
@@ -166,7 +166,7 @@ impl<'a> Checker<'a> {
         }
         // 書かれた型が、手元のスキーマのすべてか。`extend` だけの型や、クエリの型がないときは、元のスキーマが
         // ほかの所（introspection の JSON や、サーバー）にあるかもしれない。
-        let is_defined = |entry: &TypeEntry| entry.definitions().next().is_some();
+        let is_defined = |entry: &TypeEntry| entry.is_defined();
         let has_query = possible_roots(schema, OperationKind::Query)
             .iter()
             .any(|name| {
@@ -184,7 +184,7 @@ impl<'a> Checker<'a> {
             sound: judged(target.tree)
                 .into_iter()
                 .filter(|(definition, is_sound)| {
-                    *is_sound && (view.declares || !is_declaration(definition))
+                    *is_sound && (view.declares || definition.is_query())
                 })
                 .map(|(definition, _)| definition)
                 .collect(),
@@ -247,7 +247,7 @@ impl<'a> Checker<'a> {
     /// 種類が 1 つに決まり、定義が手元にある型。
     pub fn whole(&self, name: &str) -> Option<&'a TypeEntry> {
         let entry = self.schema.ty(name)?;
-        let is_defined = entry.definitions().next().is_some() || is_given_root(self.schema, name);
+        let is_defined = entry.is_defined() || is_given_root(self.schema, name);
         (entry.has_one_kind() && is_defined).then_some(entry)
     }
 
@@ -332,9 +332,14 @@ impl<'a> Checker<'a> {
         (text, found)
     }
 
+    /// 見つけたままの誤り。
+    pub fn take(&self) -> Vec<Diagnostic> {
+        self.found.take()
+    }
+
     /// 見つけた誤り。位置の順で、同じものは 1 つにする。
     pub fn finish(self) -> Vec<Diagnostic> {
-        let mut found = self.found.take();
+        let mut found = self.take();
         let definitions = self.tree.document.definitions.iter();
         let holed = definitions.filter(|one| self.tree.has_holes(one.range()));
         let holed: Vec<TextRange> = holed.map(Definition::range).collect();
@@ -399,11 +404,7 @@ pub fn judged(tree: &Tree) -> Vec<(&Definition, bool)> {
             is_sound &= !errors.any(|error| range.contains_range(error.range));
         }
         // 宣言は、`${…}` で書かれたものを知らずに調べられない。
-        let is_query = matches!(
-            definition,
-            Definition::Operation(_) | Definition::Fragment(_)
-        );
-        is_sound &= is_query || !tree.has_holes(definition.range());
+        is_sound &= definition.is_query() || !tree.has_holes(definition.range());
         found.push((definition, is_sound));
     }
     found

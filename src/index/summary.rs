@@ -41,6 +41,12 @@ impl FileSummary {
         !(self.types.is_empty() && self.directives.is_empty() && self.schemas.is_empty())
     }
 
+    /// クエリの側の定義があるか。
+    #[must_use]
+    pub fn queries(&self) -> bool {
+        !(self.operations.is_empty() && self.fragments.is_empty())
+    }
+
     /// スキーマの側が、位置も含めて `other` と同じか。
     #[must_use]
     pub fn declares_same(&self, other: &Self) -> bool {
@@ -371,11 +377,7 @@ fn has_hidden_declarations(tree: &Tree) -> bool {
         let mut inside = inside.take_while(|one| one.range().start <= range.end);
         !section.holes.is_empty()
             && inside.any(|definition| {
-                range.contains_range(definition.range())
-                    && !matches!(
-                        definition,
-                        Definition::Operation(_) | Definition::Fragment(_)
-                    )
+                range.contains_range(definition.range()) && !definition.is_query()
             })
     })
 }
@@ -570,19 +572,11 @@ fn hides_declarations(tree: &Tree) -> bool {
         while let Some(next) = definitions.next_if(|next| next.range().start <= error.range.start) {
             current = Some(next);
         }
-        !matches!(
-            current,
-            Some(Definition::Operation(_) | Definition::Fragment(_))
-        )
+        !current.is_some_and(Definition::is_query)
     })
 }
 
 fn hides_uses(tree: &Tree) -> bool {
     let mut definitions = tree.document.definitions.iter();
-    definitions.any(|definition| {
-        matches!(
-            definition,
-            Definition::Operation(_) | Definition::Fragment(_)
-        ) && tree.has_holes(definition.range())
-    })
+    definitions.any(|definition| definition.is_query() && tree.has_holes(definition.range()))
 }

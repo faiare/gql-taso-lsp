@@ -6,6 +6,8 @@
 //! `${…}`（[`Kind::Hole`]）の所には、要るものが書かれているとみなす。すぐ隣で足りないものも、その中にあるかも
 //! しれないので、誤りにしない。
 
+use foldhash::HashSet;
+
 use super::ast::*;
 use super::lexer::{Kind, Lexed, Token, lex};
 use super::{ErrorKind, Expected, MAX_DEPTH, SyntaxError};
@@ -32,8 +34,6 @@ pub fn parse(source: &str, section: &Section) -> Parsed {
             limit: tokens.len() - 1,
             by_layout,
             depth: 0,
-            described: 0,
-            next: 0,
             errors: Vec::new(),
         };
         let definitions = parser.document();
@@ -44,12 +44,8 @@ pub fn parse(source: &str, section: &Section) -> Parsed {
         (definitions, errors) = read(true);
     }
     // 読めない字句の所では、文法の誤りを重ねて知らせない。
-    errors.retain(|error| {
-        let same = lexical.partition_point(|known| known.range.start < error.range.start);
-        lexical
-            .get(same)
-            .is_none_or(|known| known.range != error.range)
-    });
+    let known: HashSet<TextRange> = lexical.iter().map(|error| error.range).collect();
+    errors.retain(|error| !known.contains(&error.range));
     errors.extend(lexical);
     errors.sort_by_key(|error| error.range.start);
     Parsed {
@@ -69,9 +65,6 @@ struct Parser<'a> {
     /// 行の始まりの単語で、定義を区切るか。
     by_layout: bool,
     depth: usize,
-    /// [`Self::next_definition`] の調べた所。同じ所を、定義ごとに調べ直さない。
-    described: usize,
-    next: usize,
     errors: Vec<SyntaxError>,
 }
 
@@ -79,6 +72,40 @@ pub(super) fn is_definition_keyword(word: &str) -> bool {
     matches!(word, "fragment" | "schema" | "directive" | "extend")
         || OperationKind::of(word).is_some()
         || TypeKind::of(word).is_some()
+}
+
+/// 行の始まりにある字句の、字下げの幅。
+fn indent(source: &str, token: &Token) -> Option<usize> {
+    // 改行のない大きなファイルもあるので、行の始まりまでは戻らない。
+    let before = &source[..token.range.start as usize];
+    let line =
+        before.trim_end_matches(|character: char| character != '\n' && character.is_whitespace());
+    (line.is_empty() || line.ends_with('\n')).then_some(before.len() - line.len())
+}
+
+/// 行の始まりにあって、定義の始まりに見える字句の、番号と字下げの幅。
+fn line_starts(source: &str, tokens: &[Token]) -> Vec<(usize, usize)> {
+    let is_keyword = |token: &Token| is_definition_keyword(token.range.of(source));
+    let is_followed = |after: &[Token]| {
+        let next = after.first().map(|token| token.kind);
+        matches!(next, Some(Kind::Name | Kind::At | Kind::BraceL))
+    };
+    let starts = (0..tokens.len()).filter_map(|at| {
+        let is_start = match &tokens[at..] {
+            [token, after @ ..] if token.kind == Kind::Name => {
+                is_keyword(token) && is_followed(after)
+            }
+            [token, keyword, after @ ..]
+                if matches!(token.kind, Kind::String | Kind::BlockString) =>
+            {
+                is_keyword(keyword) && is_followed(after)
+            }
+            _ => false,
+        };
+        let indent = is_start.then(|| indent(source, &tokens[at]))??;
+        Some((at, indent))
+    });
+    starts.collect()
 }
 
 impl Parser<'_> {
@@ -330,9 +357,15 @@ impl Parser<'_> {
             return definitions;
         }
         let end = self.limit;
+        // 1 行に書かれた大きなスキーマもあるので、定義ごとに探し直さない。
+        let starts = if self.by_layout {
+            line_starts(self.source, self.tokens)
+        } else {
+            Vec::new()
+        };
         while self.at < end {
             if self.by_layout {
-                self.limit = self.next_definition(end);
+                self.limit = self.next_definition(&starts, end);
             }
             if self.kind() == Kind::Hole {
                 self.skip_unknown_definition();
@@ -380,45 +413,18 @@ impl Parser<'_> {
     }
 
     /// いまの定義より後で、行の始まりにあって、定義の始まりに見える最初の字句。
-    fn next_definition(&mut self, end: usize) -> usize {
-        let indent = |token: &Token| {
-            // 改行のない大きなファイルもあるので、行の始まりまでは戻らない。
-            let before = &self.source[..token.range.start as usize];
-            let line = before
-                .trim_end_matches(|character: char| character != '\n' && character.is_whitespace());
-            (line.is_empty() || line.ends_with('\n')).then_some(before.len() - line.len())
-        };
+    fn next_definition(&self, starts: &[(usize, usize)], end: usize) -> usize {
         // 埋め込んだものは、始まりが行の途中にある。後ろの定義の字下げを上限にはできない。
-        let own = indent(&self.tokens[self.at]);
+        let own = indent(self.source, &self.tokens[self.at]);
         // 説明の後の定義を、別のものとみなさない。
-        let mut at = self.at.max(self.described);
-        while matches!(self.tokens[at].kind, Kind::String | Kind::BlockString) {
-            at += 1;
-        }
-        self.described = at;
-        let (tokens, source) = (self.tokens, self.source);
-        let is_word = |at: usize| {
-            let follows = tokens.get(at + 1).map(|token| token.kind);
-            is_definition_keyword(tokens[at].range.of(source))
-                && matches!(follows, Some(Kind::Name | Kind::At | Kind::BraceL))
-        };
-        let is_start = |at: &usize| match tokens[*at].kind {
-            Kind::Name => is_word(*at),
-            Kind::String | Kind::BlockString => is_word(at + 1),
-            _ => false,
-        };
-        if self.next <= at {
-            self.next = (at + 1..end).find(is_start).unwrap_or(end);
-        }
+        let at = self.at + usize::from(self.is_string());
         // `extend type` の `type` は、行を分けて書かれていても続き。
-        let is_extension = at < end && tokens[at].range.of(source) == "extend";
-        let is_own = |next: &usize| {
-            let indent = indent(&tokens[*next]);
-            !(is_extension && *next == at + 1)
-                && indent.is_some_and(|indent| own.is_none_or(|own| indent <= own))
-        };
-        let mut starts = (self.next..end).filter(is_start);
-        starts.find(is_own).unwrap_or(end)
+        let is_extension = self.tokens[at].range.of(self.source) == "extend";
+        let after = at + usize::from(is_extension);
+        let starts = &starts[starts.partition_point(|(start, _)| *start <= after)..];
+        let mut starts = starts.iter();
+        let next = starts.find(|(_, indent)| own.is_none_or(|own| *indent <= own));
+        next.map_or(end, |(start, _)| *start)
     }
 
     fn definition(&mut self) -> Option<Definition> {

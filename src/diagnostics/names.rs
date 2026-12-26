@@ -6,7 +6,7 @@ use crate::frameworks::{adds_arguments, is_client_directive, is_implicit_field, 
 use crate::index::{FieldSummary, InputSummary, TypeEntry};
 use crate::locale::localized;
 use crate::resolve::{ArgumentOwner, Occurrence, Symbol, walk_certain};
-use crate::syntax::ast::{Definition, TypeKind};
+use crate::syntax::ast::TypeKind;
 
 pub fn check(checker: &Checker) {
     // 名前は書かれた順に届くので、定義も前から順に見ていけばよい。
@@ -23,11 +23,7 @@ pub fn check(checker: &Checker) {
         if checker.is_done() || occurrence.is_definition || !definition.range().contains(start) {
             return;
         }
-        let is_query = matches!(
-            definition,
-            Definition::Operation(_) | Definition::Fragment(_)
-        );
-        let knows = if is_query {
+        let knows = if definition.is_query() {
             checker.knows_queries
         } else {
             checker.knows_types
