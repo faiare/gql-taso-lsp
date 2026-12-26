@@ -19,6 +19,7 @@ use lsp_types::request::{
 use lsp_types::{
     DiagnosticTag, FormattingOptions, Position, Range, TextDocumentPositionParams, Uri,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::folding::{self, Folding};
@@ -376,14 +377,16 @@ pub fn error(code: ErrorCode, message: &str) -> ResponseError {
 
 /// 要求への答えと、利用者に知らせること。
 pub struct Answer {
-    pub value: Value,
+    /// 結果の JSON。[`Value`] に組み立てずに書く。大きなファイルの色分けなどは、数 MB になる。
+    pub result: String,
     pub notice: Option<String>,
 }
 
-impl From<Value> for Answer {
-    fn from(value: Value) -> Self {
+impl<T: Serialize> From<T> for Answer {
+    fn from(result: T) -> Self {
         Self {
-            value,
+            // 失敗するのは、文字列にならない名前の対応があるときだけ。
+            result: serde_json::to_string(&result).expect("the answer cannot be written as JSON"),
             notice: None,
         }
     }

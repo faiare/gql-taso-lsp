@@ -21,10 +21,11 @@ mod selection;
 mod signature;
 mod symbols;
 mod tokens;
+mod transport;
 mod uri;
 mod writer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufReader};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -55,11 +56,12 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Value, json};
 
 use crate::config;
-use crate::index::{Index, Watched};
+use crate::index::{FileSummary, Index, Watched};
 use crate::locale::{Locale, localized};
 use crate::project::{Reloaded, indexed, is_ignored, load, reload};
 use crate::syntax::{Language, Tree};
 use query::{Answer, Asked, Client, Document, Query, Snapshot, error};
+use transport::Outgoing;
 
 /// 構文木の深さには上限がある（[`crate::syntax::MAX_DEPTH`]）ので、これで足りる。
 const STACK: usize = 8 << 20;
@@ -107,7 +109,7 @@ enum Event {
 /// スレッドを作れないとき。
 pub fn run() -> io::Result<ExitCode> {
     let (events, incoming) = channel();
-    let (outgoing, messages) = channel::<Message>();
+    let (outgoing, messages) = channel::<Outgoing>();
     let input = events.clone();
     thread::Builder::new()
         .name("reader".into())
@@ -135,7 +137,7 @@ pub fn run() -> io::Result<ExitCode> {
 fn read(events: &Sender<Event>) {
     let mut input = BufReader::new(io::stdin());
     loop {
-        let event = match Message::read(&mut input) {
+        let event = match transport::read(&mut input) {
             Ok(Some(message)) => Event::Message(message),
             // 壊れたメッセージは飛ばす。番号も読めないので、応えようがない。
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -154,13 +156,13 @@ fn read(events: &Sender<Event>) {
 fn serve(
     events: Sender<Event>,
     incoming: &Receiver<Event>,
-    outgoing: Sender<Message>,
+    outgoing: Sender<Outgoing>,
 ) -> io::Result<ExitCode> {
     let Some((id, params)) = await_initialize(incoming, &outgoing) else {
         return Ok(ExitCode::FAILURE);
     };
     let mut server = Server::new(&params, events, outgoing)?;
-    let result = serde_json::to_value(capabilities::initialize_result(
+    let result = serde_json::to_string(&capabilities::initialize_result(
         server.client,
         server.has_folders,
     ))?;
@@ -180,7 +182,7 @@ fn serve(
 /// 項目のために話を始められなくならないよう、要るものだけを読む。
 fn await_initialize(
     incoming: &Receiver<Event>,
-    outgoing: &Sender<Message>,
+    outgoing: &Sender<Outgoing>,
 ) -> Option<(RequestId, Value)> {
     for event in incoming {
         let (id, code, message) = match event {
@@ -206,7 +208,7 @@ fn await_initialize(
             _ => continue,
         };
         let response = Response::new_err(id, code as i32, message);
-        outgoing.send(response.into()).ok();
+        outgoing.send(Outgoing::Message(response.into())).ok();
     }
     None
 }
@@ -247,17 +249,18 @@ enum Reporting {
 struct Server {
     client: Client,
     events: Sender<Event>,
-    outgoing: Sender<Message>,
+    outgoing: Sender<Outgoing>,
     responders: ThreadPool,
     /// 参照の検索。長くかかっても、ほかの応答と、ファイルの読み直しを待たせない。
     searchers: ThreadPool,
     background: ThreadPool,
 
     snapshot: Snapshot,
-    /// `snapshot` が変わるたびに増やす。
+    /// `snapshot` が変わるたびに増やす（[`Self::snapshot_changed`]）。
     revision: u64,
 
-    requests: HashMap<u64, Pending>,
+    /// 届いた順。待っていたものも、この順に答えを作り始める。
+    requests: BTreeMap<u64, Pending>,
     next_ticket: u64,
 
     /// ディスクから読む回。最初の索引作りが 1 回目。
@@ -285,7 +288,7 @@ struct Server {
 }
 
 impl Server {
-    fn new(params: &Value, events: Sender<Event>, outgoing: Sender<Message>) -> io::Result<Self> {
+    fn new(params: &Value, events: Sender<Event>, outgoing: Sender<Outgoing>) -> io::Result<Self> {
         let capabilities = &params["capabilities"];
         let workspace = &capabilities["workspace"];
         let folders = folders::initial(params);
@@ -303,7 +306,7 @@ impl Server {
                 documents: Arc::default(),
             },
             revision: 0,
-            requests: HashMap::new(),
+            requests: BTreeMap::new(),
             next_ticket: 0,
             received: 0,
             applied: 0,
@@ -360,14 +363,20 @@ impl Server {
 
     fn send(&self, message: impl Into<Message>) {
         // 相手が閉じていれば、まもなく `Disconnected` が届く。
-        self.outgoing.send(message.into()).ok();
+        self.outgoing.send(Outgoing::Message(message.into())).ok();
     }
 
-    fn respond(&self, id: RequestId, response_result: Result<Value, ResponseError>) {
-        self.send(Response {
-            id,
-            response_result,
-        });
+    /// `answer` は、結果を JSON にしたもの。
+    fn respond(&self, id: RequestId, answer: Result<String, ResponseError>) {
+        match answer {
+            Ok(result) => {
+                self.outgoing.send(Outgoing::Answer { id, result }).ok();
+            }
+            Err(error) => self.send(Response {
+                id,
+                response_result: Err(error),
+            }),
+        }
     }
 
     // 要求。
@@ -409,7 +418,7 @@ impl Server {
         };
         match asked {
             Ok(Asked::Query(query)) => self.start(id, query),
-            Ok(Asked::Known(value)) => self.respond(id, Ok(value)),
+            Ok(Asked::Known(value)) => self.respond(id, Ok(value.to_string())),
             Err(error) => self.respond(id, Err(error)),
         }
     }
@@ -469,10 +478,11 @@ impl Server {
         if request.revision != Some(self.revision) {
             // ほかのファイルが変わった。尋ねられた位置は変わらないので、作り直す。
             request.revision = None;
+            request.cancelled = Arc::default();
             return self.start_ready();
         }
         if let Some(request) = self.requests.remove(&ticket) {
-            let answer = answer.map(|Answer { value, notice }| {
+            let answer = answer.map(|Answer { result, notice }| {
                 if let Some(message) = notice {
                     self.send(Notification::new(
                         ShowMessage::METHOD.into(),
@@ -482,9 +492,18 @@ impl Server {
                         },
                     ));
                 }
-                value
+                result
             });
             self.respond(request.id, answer);
+        }
+    }
+
+    /// `snapshot` が変わった。作りかけの答えは、もう使えないので、やめさせる（[`Self::answered`] で作り直す）。
+    fn snapshot_changed(&mut self) {
+        self.revision += 1;
+        let requests = self.requests.values();
+        for request in requests.filter(|request| request.revision.is_some()) {
+            request.cancelled.store(true, Ordering::Relaxed);
         }
     }
 
@@ -492,7 +511,7 @@ impl Server {
     fn abandon(&mut self, code: ErrorCode, message: &str, matches: impl Fn(&Pending) -> bool) {
         let abandoned: Vec<Pending> = self
             .requests
-            .extract_if(|_, request| matches(request))
+            .extract_if(.., |_, request| matches(request))
             .map(|(_, request)| request)
             .collect();
         for request in abandoned {
@@ -607,10 +626,9 @@ impl Server {
             }
             return;
         }
-        let Some(tree) = parse(&path, text) else {
+        let Some((tree, summary)) = parse(&path, text) else {
             return;
         };
-        let summary = indexed(&tree);
         let has_graphql = had_graphql || summary.is_some();
         // 答えを作っている間は、書き換えるときに索引が複製される。GraphQL のないファイルでは触れない。
         if summary.is_some() || self.snapshot.index.file(&path).is_some() {
@@ -632,7 +650,7 @@ impl Server {
     ///
     /// 位置を尋ねない要求（[`Query::survives_edits`]）は、いまの内容で作り直す。
     fn content_changed(&mut self, path: &Path) {
-        self.revision += 1;
+        self.snapshot_changed();
         let message = localized!(self.client.locale, "Content modified", "内容が変わった");
         self.abandon(ErrorCode::ContentModified, &message, |request| {
             request.query.path == path && !request.query.survives_edits()
@@ -784,7 +802,7 @@ impl Server {
         }
         Arc::make_mut(&mut self.snapshot.index).set_folders(folders.clone());
         self.snapshot.folders = folders;
-        self.revision += 1;
+        self.snapshot_changed();
         self.reload(removed.iter().chain(added).cloned());
         // 索引が変わらなくても、どのファイルを調べるかは変わる。
         self.refresh();
@@ -835,7 +853,7 @@ impl Server {
     }
 
     fn finish_reading(&mut self) {
-        self.revision += 1;
+        self.snapshot_changed();
         if let Some(read) = self.reading.take() {
             self.applied = read;
         }
@@ -924,10 +942,15 @@ fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {
         .map_err(io::Error::other)
 }
 
-/// 開いた文書の構文木。扱わない種類か、解析が落ちたら `None`。
-fn parse(path: &Path, text: String) -> Option<Tree> {
+/// 開いた文書の構文木と要約。扱わない種類か、解析が落ちたら `None`。
+fn parse(path: &Path, text: String) -> Option<(Tree, Option<FileSummary>)> {
     let language = Language::of(path)?;
-    catch_unwind(AssertUnwindSafe(|| Tree::parse(text, language))).ok()
+    let parse = || {
+        let tree = Tree::parse(text, language);
+        let summary = indexed(&tree);
+        (tree, summary)
+    };
+    catch_unwind(AssertUnwindSafe(parse)).ok()
 }
 
 /// `work` が落ちても、サーバーを続ける。落ちた場所は標準エラーに出る。

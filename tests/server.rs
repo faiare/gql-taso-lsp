@@ -1,6 +1,7 @@
 //! 実行ファイルを起動し、LSP で話す。機能ごとの答えの中身は、それぞれのテストで確かめる。
 
 use std::fs;
+use std::io::Write as _;
 
 use serde_json::{Value, json};
 
@@ -197,15 +198,52 @@ fn broken_input_does_not_stop_the_server() {
     assert!(errors.contains("unreadable") && errors.contains("cannot read"));
 }
 
+/// 届かない長さを知らされても、落ちずに、入力が閉じたら終わる。
+#[test]
+fn a_message_that_never_ends_does_not_hold_the_server() {
+    let root = project("endless", &[]);
+    for length in ["18446744073709551615", "9999999999999999"] {
+        let mut client = Client::open(&root, &json!({}));
+        write!(client.input, "Content-Length: {length}\r\n\r\n{{}}").unwrap();
+        client.close_input();
+        assert_eq!(client.exit_code(), Some(1), "{length}");
+    }
+}
+
+/// 索引を待っていた要求には、届いた順に答える。
+#[test]
+fn waiting_requests_are_answered_in_order() {
+    const COUNT: i64 = 200;
+    let names: Vec<String> = (0..300).map(|at| format!("{at}.graphql")).collect();
+    let files: Vec<_> = names.iter().map(|name| (&**name, BROKEN)).collect();
+    let root = project("order", &files);
+    let mut client = Client::start();
+    let params = json!({"processId": null, "rootUri": uri(&root), "capabilities": {}});
+    let first = client.send("initialize", &params);
+    client.notify("initialized", &json!({}));
+    let document = json!({"textDocument": {"uri": uri(&root.join("0.graphql"))}});
+    for _ in 0..COUNT {
+        client.send("textDocument/diagnostic", &document);
+    }
+    client.response(first);
+    // 2 つのスレッドで答えるので、少しは前後する。
+    let distance: i64 = (0..COUNT)
+        .map(|at| (client.receive()["id"].as_i64().unwrap() - first - 1 - at).abs())
+        .sum();
+    assert!(distance < COUNT * 10, "{distance}");
+}
+
 #[test]
 fn a_closed_input_ends_the_server() {
     let root = project("closed", &[]);
-    let mut client = Client::open(&root, &json!({}));
-    let (_, writer) = std::io::pipe().unwrap();
-    drop(writer);
-    client.request("shutdown", &Value::Null);
-    client.notify("exit", &Value::Null);
-    assert_eq!(client.exit_code(), Some(0));
+    for (shuts_down, code) in [(true, 0), (false, 1)] {
+        let mut client = Client::open(&root, &json!({}));
+        if shuts_down {
+            client.request("shutdown", &Value::Null);
+        }
+        client.close_input();
+        assert_eq!(client.exit_code(), Some(code));
+    }
 }
 
 /// 保存していない文書と、作業フォルダーの足し引き。
