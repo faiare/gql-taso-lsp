@@ -1,13 +1,12 @@
 //! カーソルで使える変数。
 
-use foldhash::{HashSet, HashSetExt as _};
-
 use super::Request;
 use super::marked::Marked;
-use crate::index::{Schema, Wrapper, unwrapped};
+use crate::index::{TypeView, Wrapper, unwrapped};
 use crate::resolve::Slot;
 use crate::syntax::Tree;
 use crate::syntax::ast::*;
+use crate::variables::{Users, is_usage_allowed};
 
 pub struct Variable {
     pub name: String,
@@ -35,50 +34,13 @@ impl Variable {
         })
     }
 
-    /// 仕様の「IsVariableUsageAllowed」。
+    /// `slot` に書けるか。
     pub fn is_allowed(&self, slot: &Slot) -> bool {
-        let is_non_null = |wrappers: &[Wrapper]| wrappers.first() == Some(&Wrapper::NonNull);
-        let mut wanted = &*slot.wrappers;
-        if slot.is_non_null() && !is_non_null(&self.wrappers) {
-            if !self.has_default && !slot.has_default {
-                return false;
-            }
-            if is_non_null(wanted) {
-                wanted = &wanted[1..];
-            }
-        }
-        self.ty_name == slot.name && are_compatible(&self.wrappers, wanted)
-    }
-}
-
-/// 仕様の「AreTypesCompatible」。内側の名前は比べない。
-fn are_compatible(variable: &[Wrapper], location: &[Wrapper]) -> bool {
-    match (variable, location) {
-        ([Wrapper::NonNull, variable @ ..], [Wrapper::NonNull, location @ ..])
-        | ([Wrapper::List, variable @ ..], [Wrapper::List, location @ ..]) => {
-            are_compatible(variable, location)
-        }
-        (_, [Wrapper::NonNull, ..]) => false,
-        ([Wrapper::NonNull, variable @ ..], location) => are_compatible(variable, location),
-        (variable, location) => variable.is_empty() && location.is_empty(),
-    }
-}
-
-/// フラグメント `name` と、それを直接か間接に使うフラグメントの名前。
-pub fn reaching<'a>(schema: &'a Schema, name: &'a str) -> HashSet<&'a str> {
-    let mut found = HashSet::new();
-    found.insert(name);
-    loop {
-        let before = found.len();
-        for fragment in schema.fragments().flatten() {
-            let mut spreads = fragment.item.spreads.iter();
-            if spreads.any(|spread| found.contains(&**spread)) {
-                found.insert(&fragment.item.name);
-            }
-        }
-        if found.len() == before {
-            return found;
-        }
+        let ty = TypeView {
+            name: &self.ty_name,
+            wrappers: &self.wrappers,
+        };
+        is_usage_allowed(ty, self.has_default, slot)
     }
 }
 
@@ -96,7 +58,7 @@ pub fn variables(request: &Request, marked: &Marked) -> Vec<Variable> {
             let Some(name) = node.name else {
                 return found;
             };
-            let used = reaching(request.schema, tree.text(name));
+            let used = Users::of(request.schema).reaching(tree.text(name));
             for operation in request.schema.operations() {
                 let mut spreads = operation.item.spreads.iter();
                 if !spreads.any(|spread| used.contains(&**spread)) {

@@ -187,6 +187,7 @@ pub struct Schema {
     operations: Vec<Declared<OperationSummary>>,
     is_configured: bool,
     has_all_fragments: bool,
+    has_all_uses: bool,
 }
 
 /// スキーマの側の宣言。クエリを編集する間は、作り直さずに使い続ける。
@@ -197,6 +198,8 @@ pub(super) struct Declarations {
     schemas: Vec<(Arc<Path>, SchemaSummary)>,
     implementers: HashMap<Name, Vec<Name>>,
     is_closed: bool,
+    /// [`FileSummary::hides_inputs`] のファイル。
+    hiding_inputs: Vec<Arc<Path>>,
 }
 
 fn declared<T>(path: &Arc<Path>, item: &Arc<T>) -> Declared<T> {
@@ -239,7 +242,10 @@ impl Declarations {
                 .schemas
                 .extend(schemas.map(|item| (path.clone(), item.clone())));
             applied.extend(&file.applied);
-            found.is_closed &= !file.is_broken;
+            found.is_closed &= !file.hides_declarations;
+            if file.hides_inputs {
+                found.hiding_inputs.push(path.clone());
+            }
         }
         found.is_closed &= applied
             .into_iter()
@@ -259,6 +265,7 @@ impl Schema {
             declared: declared_types,
             is_configured,
             has_all_fragments: true,
+            has_all_uses: true,
             ..Self::default()
         };
         for (path, file) in files {
@@ -271,6 +278,7 @@ impl Schema {
                 .operations
                 .extend(operations.map(|item| declared(path, item)));
             schema.has_all_fragments &= !file.is_broken;
+            schema.has_all_uses &= !file.is_broken && !file.hides_uses;
         }
         schema
     }
@@ -292,6 +300,18 @@ impl Schema {
     #[must_use]
     pub fn has_all_fragments(&self) -> bool {
         self.has_all_fragments
+    }
+
+    /// ファイル `path` に、書かれていない引数と input のフィールドがあるかもしれないか。
+    #[must_use]
+    pub fn hides_inputs(&self, path: &Path) -> bool {
+        self.declared.hiding_inputs.iter().any(|one| **one == *path)
+    }
+
+    /// 使われないフラグメントを言えるほど、クエリの側のファイルが読めているか。`${…}` の中でも、使うことがある。
+    #[must_use]
+    pub fn has_all_uses(&self) -> bool {
+        self.has_all_uses
     }
 
     /// スキーマのファイルが、設定で決められているか。

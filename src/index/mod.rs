@@ -20,8 +20,8 @@ pub use schema::{
 };
 pub use summary::{
     DirectiveSummary, FieldSummary, FileSummary, FragmentSummary, InputSummary, Name,
-    OperationSummary, Reference, SchemaSummary, TypeRef, TypeSummary, ValueSummary, Wrapper,
-    summarize, unwrapped,
+    OperationSummary, Reference, SchemaSummary, TypeRef, TypeSummary, TypeView, ValueSummary,
+    Wrapper, summarize, type_ref, unwrapped,
 };
 
 use crate::config::Config;

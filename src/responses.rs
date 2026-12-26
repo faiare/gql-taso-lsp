@@ -4,11 +4,24 @@
 
 use foldhash::{HashMap, HashSet};
 
-use crate::index::Schema;
+use crate::index::{Schema, TypeRef};
 use crate::resolve::{Symbol, walk};
 use crate::syntax::Tree;
 use crate::syntax::ast::{Definition, Field, Selection, SelectionSet, TypeKind};
 use crate::text::TextRange;
+
+/// 結果の形が同じか。どちらも、型と、選択のできない型かの組。仕様の「SameResponseShape」。
+///
+/// 複合型どうしなら、中の選択は別に比べる。
+#[must_use]
+pub fn has_same_shape(
+    (one, is_leaf): (&TypeRef, bool),
+    (other, is_other_leaf): (&TypeRef, bool),
+) -> bool {
+    one.wrappers == other.wrappers
+        && is_leaf == is_other_leaf
+        && (!is_leaf || one.name == other.name)
+}
 
 /// 結果の同じ所に入るフィールドの組のすべて。
 fn groups(tree: &Tree) -> Vec<Vec<&Field>> {
@@ -95,8 +108,7 @@ pub fn clash(
             return true;
         }
         ty(one).zip(ty(other)).is_some_and(|(one, other)| {
-            one.wrappers != other.wrappers
-                || (one.name != other.name && (is_leaf(&one.name) || is_leaf(&other.name)))
+            !has_same_shape((one, is_leaf(&one.name)), (other, is_leaf(&other.name)))
         })
     };
     let is_renamed = |field: &Field| {

@@ -343,6 +343,7 @@ fn announced_requests_are_answered_and_others_are_refused() {
     }
     let expected = [
         "completionItem/resolve",
+        "textDocument/codeAction",
         "textDocument/completion",
         "textDocument/definition",
         "textDocument/diagnostic",

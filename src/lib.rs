@@ -1,5 +1,6 @@
 //! Taso Code の GraphQL 言語サーバー。
 
+pub mod actions;
 pub mod completion;
 pub mod config;
 pub mod declarations;
@@ -9,6 +10,7 @@ pub mod embedded;
 pub mod folders;
 pub mod folding;
 pub mod formatting;
+pub mod frameworks;
 pub mod hover;
 pub mod index;
 pub mod introspection;
@@ -21,6 +23,7 @@ pub mod responses;
 pub mod selection;
 pub mod server;
 pub mod signature;
+pub mod similar;
 pub mod sources;
 pub mod symbols;
 pub mod syntax;

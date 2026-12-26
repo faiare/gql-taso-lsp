@@ -5,7 +5,8 @@
 
 use std::borrow::Cow;
 
-use crate::index::{InputSummary, Schema, TypeRef, Wrapper, unwrapped};
+use crate::frameworks::hides_field;
+use crate::index::{FieldSummary, InputSummary, Schema, TypeRef, Wrapper, unwrapped};
 use crate::syntax::Tree;
 use crate::syntax::ast::*;
 use crate::text::TextRange;
@@ -167,13 +168,30 @@ impl<'a, F: FnMut(Occurrence<'a>)> Visitor<'a> for Names<F> {
 }
 
 /// `tree` に書かれたすべての名前を、書かれた順に `found` に渡す。
+///
+/// 宣言が重なって食い違うときは、初めのものの型とみなす。
 pub fn walk<'a>(tree: &'a Tree, schema: &'a Schema, found: impl FnMut(Occurrence<'a>)) {
     visit(tree, schema, &mut Names(found));
 }
 
+/// [`walk`] と同じだが、`owner` は、確かに分かるときだけ書く。
+pub fn walk_certain<'a>(tree: &'a Tree, schema: &'a Schema, found: impl FnMut(Occurrence<'a>)) {
+    visit_as(Reading::Certain, tree, schema, &mut Names(found));
+}
+
 /// `tree` に書かれたすべてのものを、書かれた順に `found` に渡す。
 pub fn visit<'a>(tree: &'a Tree, schema: &'a Schema, found: &mut impl Visitor<'a>) {
+    visit_as(Reading::First, tree, schema, found);
+}
+
+fn visit_as<'a>(
+    reading: Reading,
+    tree: &'a Tree,
+    schema: &'a Schema,
+    found: &mut impl Visitor<'a>,
+) {
     let mut walker = Walker {
+        reading,
         tree,
         schema,
         found,
@@ -183,6 +201,62 @@ pub fn visit<'a>(tree: &'a Tree, schema: &'a Schema, found: &mut impl Visitor<'a
         walker.definition = definition.range().start;
         walker.definition(definition);
     }
+}
+
+/// 重なった宣言の読み方。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// 初めの 1 つ。
+    First,
+    /// 食い違うものと、書かれたとおりでないものは、分からないとする。
+    Certain,
+}
+
+/// 重なった宣言の、どれもが指す型の名前。食い違うか、型のないものがあれば `None`。
+#[must_use]
+pub fn agreed<'a>(types: impl IntoIterator<Item = Option<&'a TypeRef>>) -> Option<&'a str> {
+    let mut types = types.into_iter().map(|ty| ty.map(|ty| &*ty.name));
+    let first = types.next()??;
+    types.all(|other| other == Some(first)).then_some(first)
+}
+
+/// 操作のルートの型になりうるものの名前。1 つなら確か。
+///
+/// `schema` に書いていなくても、決まった名前の型があれば含める。別のスキーマのものかもしれない。
+#[must_use]
+pub fn possible_roots(schema: &Schema, kind: OperationKind) -> Vec<&str> {
+    let roots = schema
+        .schemas()
+        .iter()
+        .flat_map(|(_, schema)| &schema.roots);
+    let roots = roots.filter(|(known, _)| *known == kind);
+    let mut names: Vec<&str> = roots.map(|(_, root)| &*root.name).collect();
+    let default = schema.ty(kind.default_type());
+    names.extend(
+        default
+            .filter(|entry| entry.kind() == TypeKind::Object)
+            .map(|entry| &**entry.name()),
+    );
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// 型 `owner` のフィールド `name` の宣言のすべてが指す、結果の型の名前。
+#[must_use]
+pub fn certain_field_type<'a>(schema: &'a Schema, owner: &str, name: &str) -> Option<&'a str> {
+    agreed(schema.fields_named(owner, name).map(|(_, field)| {
+        let is_as_written = !field.is_rewritten;
+        field.ty.as_ref().filter(|_| is_as_written)
+    }))
+}
+
+/// スキーマにないディレクティブが付いていて、フィールドを照合できないか。
+#[must_use]
+pub fn is_hidden(directives: &[Directive], tree: &Tree, schema: &Schema) -> bool {
+    let names = directives.iter().filter_map(|node| node.name);
+    let mut names = names.map(|name| tree.text(name));
+    names.any(|name| schema.directive(name).is_empty() && hides_field(name))
 }
 
 /// カーソル `offset` にある名前。
@@ -199,6 +273,7 @@ pub fn at<'a>(tree: &'a Tree, schema: &'a Schema, offset: u32) -> Option<Occurre
 }
 
 struct Walker<'a, 'v, V> {
+    reading: Reading,
     tree: &'a Tree,
     schema: &'a Schema,
     found: &'v mut V,
@@ -243,7 +318,13 @@ impl<'a, V: Visitor<'a>> Walker<'a, '_, V> {
                 }
                 let location = DirectiveLocation::of_operation(node.kind);
                 self.directives(&node.directives, location);
-                let root = self.schema.root(node.kind).map(|name| &**name);
+                let root = match self.reading {
+                    Reading::First => self.schema.root(node.kind).map(|name| &**name),
+                    Reading::Certain => match *possible_roots(self.schema, node.kind) {
+                        [root] => Some(root),
+                        _ => None,
+                    },
+                };
                 self.selection_set(node.selection_set.as_ref(), root);
             }
             Definition::Fragment(node) => {
@@ -348,6 +429,7 @@ impl<'a, V: Visitor<'a>> Walker<'a, '_, V> {
                     self.directives(&node.directives, DirectiveLocation::InlineFragment);
                     // `on` だけが書かれていれば、型は分からない。
                     let inner = if node.on.is_some() { condition } else { owner };
+                    let inner = inner.filter(|_| self.is_checked(&node.directives));
                     self.selection_set(node.selection_set.as_ref(), inner);
                 }
             }
@@ -363,16 +445,47 @@ impl<'a, V: Visitor<'a>> Walker<'a, '_, V> {
             return self.selection_set(node.selection_set.as_ref(), None);
         };
         let text = self.tree.text(name);
+        let owner = owner.filter(|_| self.is_checked(&node.directives));
         self.emit(name, Symbol::Field { owner, name: text }, false);
-        let schema = self.schema;
-        let declared = owner.and_then(|owner| schema.field(owner, text));
-        let declared = declared.map(|(_, field)| field);
+        let declared = self.fields(owner, text);
         let field_owner = ArgumentOwner::Field { owner, field: text };
-        let inputs = declared.map(|field| &*field.arguments);
-        self.arguments(&node.arguments, field_owner, inputs);
+        let inputs = declared.iter().map(|field| &*field.arguments);
+        self.arguments(&node.arguments, field_owner, &inputs.collect::<Vec<_>>());
         self.directives(&node.directives, DirectiveLocation::Field);
-        let ty = declared.and_then(|field| field.ty.as_ref());
-        self.selection_set(node.selection_set.as_ref(), ty.map(|ty| &*ty.name));
+        let ty = match self.reading {
+            Reading::First => agreed(declared.iter().map(|field| field.ty.as_ref())),
+            Reading::Certain => {
+                owner.and_then(|owner| certain_field_type(self.schema, owner, text))
+            }
+        };
+        self.selection_set(node.selection_set.as_ref(), ty);
+    }
+
+    /// 選んだフィールドを、スキーマと照合できるか。
+    fn is_checked(&self, directives: &[Directive]) -> bool {
+        self.reading == Reading::First || !is_hidden(directives, self.tree, self.schema)
+    }
+
+    /// 読む宣言。[`Reading::First`] なら、多くても 1 つ。
+    fn read<T>(&self, all: impl Iterator<Item = T>) -> Vec<T> {
+        all.take(match self.reading {
+            Reading::First => 1,
+            Reading::Certain => usize::MAX,
+        })
+        .collect()
+    }
+
+    fn fields(&self, owner: Option<&'a str>, name: &'a str) -> Vec<&'a FieldSummary> {
+        let schema = self.schema;
+        let all = owner.into_iter();
+        let all = all.flat_map(|owner| schema.fields_named(owner, name));
+        self.read(all.map(|(_, field)| field))
+    }
+
+    /// 宣言 `inputs` の値の入る所。指す型が食い違えば `None`。
+    fn slot(inputs: &[&'a InputSummary]) -> Option<Slot<'a>> {
+        agreed(inputs.iter().map(|input| input.ty.as_ref()))?;
+        Slot::declared(inputs.first()?)
     }
 
     fn directives(&mut self, nodes: &'a [Directive], location: DirectiveLocation) {
@@ -386,27 +499,29 @@ impl<'a, V: Visitor<'a>> Walker<'a, '_, V> {
             let text = self.tree.text(name);
             self.emit(name, Symbol::Directive(text), false);
             let schema = self.schema;
-            let declared = schema.directive(text).first();
-            let inputs = declared.map(|declared| &*declared.item.arguments);
-            self.arguments(&node.arguments, ArgumentOwner::Directive(text), inputs);
+            let declared = schema.directive(text).iter();
+            let inputs = self.read(declared.map(|declared| &*declared.item.arguments));
+            self.arguments(&node.arguments, ArgumentOwner::Directive(text), &inputs);
         }
     }
 
+    /// `declared` は、宣言ごとの引数。
     fn arguments(
         &mut self,
         node: &'a Arguments,
         owner: ArgumentOwner<'a>,
-        declared: Option<&'a [InputSummary]>,
+        declared: &[&'a [InputSummary]],
     ) {
         if node.range.is_some() {
-            self.found.arguments(node, owner, declared);
+            self.found.arguments(node, owner, declared.first().copied());
         }
         for argument in &node.items {
             let name = self.tree.text(argument.name);
             self.emit(argument.name, Symbol::Argument { owner, name }, false);
-            let mut inputs = declared.iter().copied().flatten();
-            let input = inputs.find(|input| *input.name == *name);
-            self.value(argument.value.as_ref(), input.and_then(Slot::declared));
+            let inputs = declared.iter().copied().flatten();
+            let inputs = inputs.filter(|input| *input.name == *name);
+            let slot = Self::slot(&inputs.collect::<Vec<_>>());
+            self.value(argument.value.as_ref(), slot);
         }
     }
 
@@ -429,7 +544,8 @@ impl<'a, V: Visitor<'a>> Walker<'a, '_, V> {
         let owner = |kind| {
             let name = slot.as_ref()?.name;
             let entry = self.schema.ty(name)?;
-            (entry.kind() == kind).then_some(name)
+            let is_certain = self.reading == Reading::First || entry.has_one_kind();
+            (is_certain && entry.kind() == kind).then_some(name)
         };
         match value {
             Value::Variable(node) => self.variable(*node, false),
@@ -453,9 +569,10 @@ impl<'a, V: Visitor<'a>> Walker<'a, '_, V> {
                 for field in &object.fields {
                     let name = self.tree.text(field.name);
                     self.emit(field.name, Symbol::InputField { owner, name }, false);
-                    let declared = owner.and_then(|owner| schema.input(owner, name));
-                    let slot = declared.and_then(|(_, input)| Slot::declared(input));
-                    let slot = slot.map(|slot| Slot { is_one_of, ..slot });
+                    let inputs = entry.into_iter().flat_map(|entry| entry.inputs());
+                    let inputs = inputs.map(|(_, input)| input);
+                    let inputs = self.read(inputs.filter(|input| *input.name == *name));
+                    let slot = Self::slot(&inputs).map(|slot| Slot { is_one_of, ..slot });
                     self.value(field.value.as_ref(), slot);
                 }
             }

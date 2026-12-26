@@ -19,9 +19,10 @@ use crate::syntax::Tree;
 use crate::syntax::ast::*;
 use crate::syntax::lexer::Kind;
 use crate::text::TextRange;
+use crate::variables::Users;
 use marked::Marked;
 use place::{Place, Wanted, place};
-use variables::{reaching, variables};
+use variables::variables;
 
 /// 一度に返す候補の数。これより多ければ、続きを打つたびに選び直す。
 const LIMIT: usize = 300;
@@ -483,7 +484,7 @@ impl<'a> Candidates<'a, '_> {
             }
             _ => None,
         });
-        let own = own.next().map(|name| reaching(schema, name));
+        let own = own.next().map(|name| Users::of(schema).reaching(name));
         let mut found: Vec<_> = schema
             .fragments()
             .filter_map(|all| {

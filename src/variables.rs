@@ -10,11 +10,76 @@ use foldhash::{HashMap, HashSet, HashSetExt as _};
 use rayon::prelude::*;
 
 use crate::declarations::{Origin, Place};
-use crate::index::{Name, Schema};
+use crate::index::{Name, Schema, TypeView, Wrapper};
 use crate::references::has_word;
-use crate::resolve::{Symbol, walk};
+use crate::resolve::{Slot, Symbol, walk};
 use crate::syntax::Tree;
 use crate::syntax::ast::{Definition, VariableDefinition};
+
+/// 型 `ty` の変数を `slot` に書けるか。仕様の「IsVariableUsageAllowed」。
+///
+/// `has_default` は、`null` でない既定の値が変数にあるか。
+#[must_use]
+pub fn is_usage_allowed(ty: TypeView, has_default: bool, slot: &Slot) -> bool {
+    let mut wanted = TypeView {
+        name: slot.name,
+        wrappers: &slot.wrappers,
+    };
+    if slot.is_non_null() && !ty.is_non_null() {
+        if !has_default && !slot.has_default {
+            return false;
+        }
+        wanted = wanted.nullable();
+    }
+    ty.name == wanted.name && are_compatible(ty.wrappers, wanted.wrappers)
+}
+
+/// 仕様の「AreTypesCompatible」。内側の名前は比べない。
+fn are_compatible(variable: &[Wrapper], location: &[Wrapper]) -> bool {
+    match (variable, location) {
+        ([Wrapper::NonNull, variable @ ..], [Wrapper::NonNull, location @ ..])
+        | ([Wrapper::List, variable @ ..], [Wrapper::List, location @ ..]) => {
+            are_compatible(variable, location)
+        }
+        (_, [Wrapper::NonNull, ..]) => false,
+        ([Wrapper::NonNull, variable @ ..], location) => are_compatible(variable, location),
+        (variable, location) => variable.is_empty() && location.is_empty(),
+    }
+}
+
+/// フラグメントごとの、それを直接に使うフラグメント。
+pub struct Users<'a>(HashMap<&'a str, Vec<&'a str>>);
+
+impl<'a> Users<'a> {
+    #[must_use]
+    pub fn of(schema: &'a Schema) -> Self {
+        let mut users: HashMap<&str, Vec<&str>> = HashMap::default();
+        for one in schema.fragments().flatten() {
+            for spread in &one.item.spreads {
+                users.entry(spread).or_default().push(&one.item.name);
+            }
+        }
+        Self(users)
+    }
+
+    /// フラグメント `name` と、それを直接か間接に使うフラグメントの名前。
+    #[must_use]
+    pub fn reaching<'n>(&self, name: &'n str) -> HashSet<&'n str>
+    where
+        'a: 'n,
+    {
+        let mut found: HashSet<&str> = HashSet::from_iter([name]);
+        let mut left = vec![name];
+        while let Some(name) = left.pop() {
+            for user in self.0.get(name).into_iter().flatten() {
+                if found.insert(user) {
+                    left.push(user);
+                }
+            }
+        }
+        found
+    }
+}
 
 /// `spreads` から、ほかのフラグメントを通しても使われるフラグメントの名前。
 fn reached<'a>(schema: &'a Schema, spreads: &'a [Name]) -> HashSet<&'a str> {

@@ -259,6 +259,7 @@ pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(Path
             {
                 FileSummary {
                     is_broken: true,
+                    hides_declarations: true,
                     ..FileSummary::default()
                 }
             }

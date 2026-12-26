@@ -1,0 +1,6453 @@
+# graphql/graphql-js の src/validation/__tests__（a58e1fb9c38e3483ee7ac9380e11cd1715ebe5e6、v17.1.0）から移した。MIT（THIRD_PARTY_LICENSES）。
+#
+# 1 つの例は `=== 規則 / 名前`、`--- schema` か `--- sdl`、`--- text`、`--- errors` の順に書く。`schema` は初めの
+# 例のものと違うときだけ書き、`same` が付けば前のスキーマと同じ。`errors` は公式の実装の挙げた場所（行。関連する場所は `+` でつなぐ）。
+#
+# 除いたもの: フラグメントの引数と `@stream`（仕様の草案にない）、JavaScript で作ったスカラーと、初めからある
+# スカラーのないスキーマ（文書で書けない）、名前だけが違う同じ内容の例。
+
+=== schema
+  interface Mammal {
+    mother: Mammal
+    father: Mammal
+  }
+
+  interface Pet {
+    name(surname: Boolean): String
+  }
+
+  interface Canine implements Mammal {
+    name(surname: Boolean): String
+    mother: Canine
+    father: Canine
+  }
+
+  enum DogCommand {
+    SIT
+    HEEL
+    DOWN
+  }
+
+  scalar GeoPoint
+
+  type Dog implements Pet & Mammal & Canine {
+    name(surname: Boolean): String
+    nickname: String
+    barkVolume: Int
+    barks: Boolean
+    doesKnowCommand(dogCommand: DogCommand): Boolean
+    isHouseTrained(atOtherHomes: Boolean = true): Boolean
+    isAtLocation(x: Int, y: Int): Boolean
+    distanceFrom(loc: GeoPoint): Float
+    mother: Dog
+    father: Dog
+  }
+
+  type Cat implements Pet {
+    name(surname: Boolean): String
+    nickname: String
+    meows: Boolean
+    meowsVolume: Int
+    furColor: FurColor
+  }
+
+  union CatOrDog = Cat | Dog
+
+  type Human {
+    name(surname: Boolean): String
+    pets: [Pet]
+    relatives: [Human]!
+  }
+
+  enum FurColor {
+    BROWN
+    BLACK
+    TAN
+    SPOTTED
+    NO_FUR
+    UNKNOWN
+  }
+
+  input ComplexInput {
+    requiredField: Boolean!
+    nonNullField: Boolean! = false
+    intField: Int
+    stringField: String
+    booleanField: Boolean
+    stringListField: [String]
+  }
+
+  input OneOfInput @oneOf {
+    stringField: String
+    intField: Int
+  }
+
+  type ComplicatedArgs {
+    # TODO List
+    # TODO Coercion
+    # TODO NotNulls
+    intArgField(intArg: Int): String
+    nonNullIntArgField(nonNullIntArg: Int!): String
+    stringArgField(stringArg: String): String
+    booleanArgField(booleanArg: Boolean): String
+    enumArgField(enumArg: FurColor): String
+    floatArgField(floatArg: Float): String
+    idArgField(idArg: ID): String
+    stringListArgField(stringListArg: [String]): String
+    stringListNonNullArgField(stringListNonNullArg: [String!]): String
+    complexArgField(complexArg: ComplexInput): String
+    oneOfArgField(oneOfArg: OneOfInput): String
+    multipleReqs(req1: Int!, req2: Int!): String
+    nonNullFieldWithDefault(arg: Int! = 0): String
+    multipleOpts(opt1: Int = 0, opt2: Int = 0): String
+    multipleOptAndReq(req1: Int!, req2: Int!, opt1: Int = 0, opt2: Int = 0): String
+  }
+
+  type QueryRoot {
+    human(id: ID): Human
+    dog: Dog
+    cat: Cat
+    pet: Pet
+    catOrDog: CatOrDog
+    complicatedArgs: ComplicatedArgs
+  }
+
+  schema {
+    query: QueryRoot
+  }
+
+  directive @onField on FIELD
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / valid subscription
+--- schema
+schema {
+  query: QueryRoot
+  subscription: SubscriptionRoot
+}
+
+type Message {
+  body: String
+  sender: String
+}
+
+type SubscriptionRoot {
+  importantEmails: [String]
+  notImportantEmails: [String]
+  moreImportantEmails: [String]
+  spamEmails: [String]
+  deletedEmails: [String]
+  newMessage: Message
+}
+
+type QueryRoot {
+  dummy: String
+}
+--- text
+subscription ImportantEmails {
+  importantEmails
+}
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with no root field
+--- same schema
+--- text
+subscription NoRootField {
+}
+--- errors
+1
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with no root field in anonymous subscription
+--- same schema
+--- text
+subscription {
+}
+--- errors
+1
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with no root field through empty fragment
+--- same schema
+--- text
+subscription {
+  ...Empty
+}
+fragment Empty on SubscriptionRoot {
+}
+--- errors
+1
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / valid subscription with fragment
+--- same schema
+--- text
+subscription sub {
+  ...newMessageFields
+}
+
+fragment newMessageFields on SubscriptionRoot {
+  newMessage {
+    body
+    sender
+  }
+}
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / valid subscription with fragment and field
+--- same schema
+--- text
+subscription sub {
+  newMessage {
+    body
+  }
+  ...newMessageFields
+}
+
+fragment newMessageFields on SubscriptionRoot {
+  newMessage {
+    body
+    sender
+  }
+}
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with more than one root field
+--- same schema
+--- text
+subscription ImportantEmails {
+  importantEmails
+  notImportantEmails
+}
+--- errors
+3
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with more than one root field including introspection
+--- same schema
+--- text
+subscription ImportantEmails {
+  importantEmails
+  __typename
+}
+--- errors
+3 3
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with more than one root field including aliased introspection via fragment
+--- same schema
+--- text
+subscription ImportantEmails {
+  importantEmails
+  ...Introspection
+}
+fragment Introspection on SubscriptionRoot {
+  typename: __typename
+}
+--- errors
+6 6
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with many more than one root field
+--- same schema
+--- text
+subscription ImportantEmails {
+  importantEmails
+  notImportantEmails
+  spamEmails
+}
+--- errors
+3+4
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with many more than one root field via fragments
+--- same schema
+--- text
+subscription ImportantEmails {
+  importantEmails
+  ... {
+    more: moreImportantEmails
+  }
+  ...NotImportantEmails
+}
+fragment NotImportantEmails on SubscriptionRoot {
+  notImportantEmails
+  deleted: deletedEmails
+  ...SpamEmails
+}
+fragment SpamEmails on SubscriptionRoot {
+  spamEmails
+}
+--- errors
+4+9+10+14
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / does not infinite loop on recursive fragments
+--- same schema
+--- text
+subscription NoInfiniteLoop {
+  ...A
+}
+fragment A on SubscriptionRoot {
+  ...A
+}
+--- errors
+1
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with many more than one root field via fragments (anonymous)
+--- same schema
+--- text
+subscription {
+  importantEmails
+  ... {
+    more: moreImportantEmails
+    ...NotImportantEmails
+  }
+  ...NotImportantEmails
+}
+fragment NotImportantEmails on SubscriptionRoot {
+  notImportantEmails
+  deleted: deletedEmails
+  ... {
+    ... {
+      archivedEmails
+    }
+  }
+  ...SpamEmails
+}
+fragment SpamEmails on SubscriptionRoot {
+  spamEmails
+  ...NonExistentFragment
+}
+--- errors
+4+10+11+14+20
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with more than one root field in anonymous subscriptions
+--- same schema
+--- text
+subscription {
+  importantEmails
+  notImportantEmails
+}
+--- errors
+3
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with introspection field
+--- same schema
+--- text
+subscription ImportantEmails {
+  __typename
+}
+--- errors
+2
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with introspection field in anonymous subscription
+--- same schema
+--- text
+subscription {
+  __typename
+}
+--- errors
+2
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with @skip or @include directive
+--- same schema
+--- text
+subscription RequiredRuntimeValidation($bool: Boolean!) {
+  newMessage @include(if: $bool) {
+    body
+    sender
+  }
+  disallowedSecondRootField @skip(if: $bool)
+}
+--- errors
+2+6
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / fails with @skip or @include directive in anonymous subscription
+--- same schema
+--- text
+subscription ($bool: Boolean!) {
+  newMessage @include(if: $bool) {
+    body
+    sender
+  }
+  disallowedSecondRootField @skip(if: $bool)
+}
+--- errors
+2+6
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / skips if not subscription type
+--- schema
+type Query {
+  dummy: String
+}
+--- text
+subscription {
+  __typename
+}
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / shared fragment in multiple subscriptions
+--- schema
+schema {
+  query: QueryRoot
+  subscription: SubscriptionRoot
+}
+
+type Message {
+  body: String
+  sender: String
+}
+
+type SubscriptionRoot {
+  importantEmails: [String]
+  notImportantEmails: [String]
+  moreImportantEmails: [String]
+  spamEmails: [String]
+  deletedEmails: [String]
+  newMessage: Message
+}
+
+type QueryRoot {
+  dummy: String
+}
+--- text
+subscription sub {
+  ...newMessageFields
+}
+subscription other {
+  ...newMessageFields
+}
+
+fragment newMessageFields on SubscriptionRoot {
+  newMessage {
+    body
+    sender
+  }
+}
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / collects fields with a directive variable
+--- same schema
+--- text
+subscription S($condition: Boolean!) {
+  ...newMessageFields @defer(if: $condition)
+}
+fragment newMessageFields on SubscriptionRoot {
+  newMessage {
+    body
+    sender
+  }
+}
+
+=== SingleFieldSubscriptionsRule / Subscriptions with single field / collects fields from fragments with different defer conditions
+--- same schema
+--- text
+subscription {
+  ...newMessageFields @defer
+  ...newMessageFields @defer(if: false)
+}
+fragment newMessageFields on SubscriptionRoot {
+  newMessage {
+    body
+    sender
+  }
+}
+
+=== NoUnusedFragmentsRule / No unused fragments / all fragment names are used
+--- text
+{
+  human(id: 4) {
+    ...HumanFields1
+    ... on Human {
+      ...HumanFields2
+    }
+  }
+}
+fragment HumanFields1 on Human {
+  name
+  ...HumanFields3
+}
+fragment HumanFields2 on Human {
+  name
+}
+fragment HumanFields3 on Human {
+  name
+}
+
+=== NoUnusedFragmentsRule / No unused fragments / all fragment names are used by multiple operations
+--- text
+query Foo {
+  human(id: 4) {
+    ...HumanFields1
+  }
+}
+query Bar {
+  human(id: 4) {
+    ...HumanFields2
+  }
+}
+fragment HumanFields1 on Human {
+  name
+  ...HumanFields3
+}
+fragment HumanFields2 on Human {
+  name
+}
+fragment HumanFields3 on Human {
+  name
+}
+
+=== NoUnusedFragmentsRule / No unused fragments / contains unknown fragments
+--- text
+query Foo {
+  human(id: 4) {
+    ...HumanFields1
+  }
+}
+query Bar {
+  human(id: 4) {
+    ...HumanFields2
+  }
+}
+fragment HumanFields1 on Human {
+  name
+  ...HumanFields3
+}
+fragment HumanFields2 on Human {
+  name
+}
+fragment HumanFields3 on Human {
+  name
+}
+fragment Unused1 on Human {
+  name
+}
+fragment Unused2 on Human {
+  name
+}
+--- errors
+21 24
+
+=== NoUnusedFragmentsRule / No unused fragments / contains unknown fragments with ref cycle
+--- text
+query Foo {
+  human(id: 4) {
+    ...HumanFields1
+  }
+}
+query Bar {
+  human(id: 4) {
+    ...HumanFields2
+  }
+}
+fragment HumanFields1 on Human {
+  name
+  ...HumanFields3
+}
+fragment HumanFields2 on Human {
+  name
+}
+fragment HumanFields3 on Human {
+  name
+}
+fragment Unused1 on Human {
+  name
+  ...Unused2
+}
+fragment Unused2 on Human {
+  name
+  ...Unused1
+}
+--- errors
+21 25
+
+=== NoUnusedFragmentsRule / No unused fragments / contains unknown and undef fragments
+--- text
+query Foo {
+  human(id: 4) {
+    ...bar
+  }
+}
+fragment foo on Human {
+  name
+}
+--- errors
+6
+
+=== LoneAnonymousOperationRule / Anonymous operation must be alone / no operations
+--- text
+fragment fragA on Type {
+  field
+}
+
+=== LoneAnonymousOperationRule / Anonymous operation must be alone / one anon operation
+--- text
+{
+  field
+}
+
+=== LoneAnonymousOperationRule / Anonymous operation must be alone / multiple named operations
+--- text
+query Foo {
+  field
+}
+
+query Bar {
+  field
+}
+
+=== LoneAnonymousOperationRule / Anonymous operation must be alone / anon operation with fragment
+--- text
+{
+  ...Foo
+}
+fragment Foo on Type {
+  field
+}
+
+=== LoneAnonymousOperationRule / Anonymous operation must be alone / multiple anon operations
+--- text
+{
+  fieldA
+}
+{
+  fieldB
+}
+--- errors
+1 4
+
+=== LoneAnonymousOperationRule / Anonymous operation must be alone / anon operation with a mutation
+--- text
+{
+  fieldA
+}
+mutation Foo {
+  fieldB
+}
+--- errors
+1
+
+=== LoneAnonymousOperationRule / Anonymous operation must be alone / anon operation with a subscription
+--- text
+{
+  fieldA
+}
+subscription Foo {
+  fieldB
+}
+--- errors
+1
+
+=== KnownOperationTypesRule / Known operation types / one known operation
+--- text
+{ field }
+
+=== KnownOperationTypesRule / Known operation types / unknown mutation operation
+--- text
+mutation { field }
+--- errors
+1
+
+=== KnownOperationTypesRule / Known operation types / unknown subscription operation
+--- text
+subscription { field }
+--- errors
+1
+
+=== KnownOperationTypesRule / Known operation types / mixture of known and unknown operations
+--- text
+query { field }
+mutation { field }
+subscription { field }
+--- errors
+2 3
+
+=== KnownTypeNamesRule / Known type names / known type names are valid
+--- text
+query Foo(
+  $var: String
+  $required: [Int!]!
+  $introspectionType: __EnumValue
+) {
+  user(id: 4) {
+    pets { ... on Pet { name }, ...PetFields, ... { name } }
+  }
+}
+
+fragment PetFields on Pet {
+  name
+}
+
+=== KnownTypeNamesRule / Known type names / unknown type names are invalid
+--- text
+query Foo($var: [JumbledUpLetters!]!) {
+  user(id: 4) {
+    name
+    pets { ... on Badger { name }, ...PetFields }
+  }
+}
+fragment PetFields on Peat {
+  name
+}
+--- errors
+1 4 7
+
+=== KnownTypeNamesRule / Known type names / within SDL / use standard types
+--- sdl
+--- text
+type Query {
+  string: String
+  int: Int
+  float: Float
+  boolean: Boolean
+  id: ID
+  introspectionType: __EnumValue
+}
+
+=== KnownTypeNamesRule / Known type names / within SDL / reference types defined inside the same document
+--- sdl
+--- text
+union SomeUnion = SomeObject | AnotherObject
+
+type SomeObject implements SomeInterface {
+  someScalar(arg: SomeInputObject): SomeScalar
+}
+
+type AnotherObject {
+  foo(arg: SomeInputObject): String
+}
+
+type SomeInterface {
+  someScalar(arg: SomeInputObject): SomeScalar
+}
+
+input SomeInputObject {
+  someScalar: SomeScalar
+}
+
+scalar SomeScalar
+
+type RootQuery {
+  someInterface: SomeInterface
+  someUnion: SomeUnion
+  someScalar: SomeScalar
+  someObject: SomeObject
+}
+
+schema {
+  query: RootQuery
+}
+
+=== KnownTypeNamesRule / Known type names / within SDL / unknown type references
+--- sdl
+--- text
+type A
+type B
+
+type SomeObject implements C {
+  e(d: D): E
+}
+
+union SomeUnion = F | G
+
+interface SomeInterface {
+  i(h: H): I
+}
+
+input SomeInput {
+  j: J
+}
+
+directive @SomeDirective(k: K) on QUERY
+
+schema {
+  query: L
+  mutation: M
+  subscription: N
+}
+--- errors
+4 5 5 8 8 11 11 15 18 21 22 23
+
+=== KnownTypeNamesRule / Known type names / within SDL / does not consider non-type definitions
+--- sdl
+--- text
+query Foo { __typename }
+fragment Foo on Query { __typename }
+directive @Foo on QUERY
+
+type Query {
+  foo: Foo
+}
+--- errors
+6
+
+=== KnownTypeNamesRule / Known type names / within SDL / reference standard types inside extension document
+--- sdl
+type Foo
+--- text
+type SomeType {
+  string: String
+  int: Int
+  float: Float
+  boolean: Boolean
+  id: ID
+  introspectionType: __EnumValue
+}
+
+=== KnownTypeNamesRule / Known type names / within SDL / reference types inside extension document
+--- same sdl
+--- text
+type QueryRoot {
+  foo: Foo
+  bar: Bar
+}
+
+scalar Bar
+
+schema {
+  query: QueryRoot
+}
+
+=== KnownTypeNamesRule / Known type names / within SDL / unknown type references inside extension document
+--- sdl
+type A
+--- text
+type B
+
+type SomeObject implements C {
+  e(d: D): E
+}
+
+union SomeUnion = F | G
+
+interface SomeInterface {
+  i(h: H): I
+}
+
+input SomeInput {
+  j: J
+}
+
+directive @SomeDirective(k: K) on QUERY
+
+schema {
+  query: L
+  mutation: M
+  subscription: N
+}
+--- errors
+3 4 4 7 7 10 10 14 17 20 21 22
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Object field selection
+--- schema
+interface Pet {
+  name: String
+}
+
+type Dog implements Pet {
+  name: String
+  nickname: String
+  barkVolume: Int
+}
+
+type Cat implements Pet {
+  name: String
+  nickname: String
+  meowVolume: Int
+}
+
+union CatOrDog = Cat | Dog
+
+type Human {
+  name: String
+  pets: [Pet]
+}
+
+type Query {
+  human: Human
+}
+--- text
+fragment objectFieldSelection on Dog {
+  __typename
+  name
+}
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Aliased object field selection
+--- same schema
+--- text
+fragment aliasedObjectFieldSelection on Dog {
+  tn : __typename
+  otherName : name
+}
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Interface field selection
+--- same schema
+--- text
+fragment interfaceFieldSelection on Pet {
+  __typename
+  name
+}
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Aliased interface field selection
+--- same schema
+--- text
+fragment interfaceFieldSelection on Pet {
+  otherName : name
+}
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Lying alias selection
+--- same schema
+--- text
+fragment lyingAliasSelection on Dog {
+  name : nickname
+}
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Ignores fields on unknown type
+--- same schema
+--- text
+fragment unknownSelection on UnknownType {
+  unknownField
+}
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / reports errors when type is known again
+--- same schema
+--- text
+fragment typeKnownAgain on Pet {
+  unknown_pet_field {
+    ... on Cat {
+      unknown_cat_field
+    }
+  }
+}
+--- errors
+2 4
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Field not defined on fragment
+--- same schema
+--- text
+fragment fieldNotDefined on Dog {
+  meowVolume
+}
+--- errors
+2
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Ignores deeply unknown field
+--- same schema
+--- text
+fragment deepFieldNotDefined on Dog {
+  unknown_field {
+    deeper_unknown_field
+  }
+}
+--- errors
+2
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Sub-field not defined
+--- same schema
+--- text
+fragment subFieldNotDefined on Human {
+  pets {
+    unknown_field
+  }
+}
+--- errors
+3
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Field not defined on inline fragment
+--- same schema
+--- text
+fragment fieldNotDefined on Pet {
+  ... on Dog {
+    meowVolume
+  }
+}
+--- errors
+3
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Aliased field target not defined
+--- same schema
+--- text
+fragment aliasedFieldTargetNotDefined on Dog {
+  volume : mooVolume
+}
+--- errors
+2
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Aliased lying field target not defined
+--- same schema
+--- text
+fragment aliasedLyingFieldTargetNotDefined on Dog {
+  barkVolume : kawVolume
+}
+--- errors
+2
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Not defined on interface
+--- same schema
+--- text
+fragment notDefinedOnInterface on Pet {
+  tailLength
+}
+--- errors
+2
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Defined on implementors but not on interface
+--- same schema
+--- text
+fragment definedOnImplementorsButNotInterface on Pet {
+  nickname
+}
+--- errors
+2
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Meta field selection on union
+--- same schema
+--- text
+fragment directFieldSelectionOnUnion on CatOrDog {
+  __typename
+}
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Direct field selection on union
+--- same schema
+--- text
+fragment directFieldSelectionOnUnion on CatOrDog {
+  directField
+}
+--- errors
+2
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / Defined on implementors queried on union
+--- same schema
+--- text
+fragment definedOnImplementorsQueriedOnUnion on CatOrDog {
+  name
+}
+--- errors
+2
+
+=== FieldsOnCorrectTypeRule / Fields on correct type / valid field in inline fragment
+--- same schema
+--- text
+fragment objectFieldSelection on Pet {
+  ... on Dog {
+    name
+  }
+  ... {
+    name
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Good int value
+--- text
+{
+  complicatedArgs {
+    intArgField(intArg: 2)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Good negative int value
+--- text
+{
+  complicatedArgs {
+    intArgField(intArg: -2)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Good boolean value
+--- text
+{
+  complicatedArgs {
+    booleanArgField(booleanArg: true)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Good string value
+--- text
+{
+  complicatedArgs {
+    stringArgField(stringArg: "foo")
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Good float value
+--- text
+{
+  complicatedArgs {
+    floatArgField(floatArg: 1.1)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Good negative float value
+--- text
+{
+  complicatedArgs {
+    floatArgField(floatArg: -1.1)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Int into Float
+--- text
+{
+  complicatedArgs {
+    floatArgField(floatArg: 1)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Int into ID
+--- text
+{
+  complicatedArgs {
+    idArgField(idArg: 1)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / String into ID
+--- text
+{
+  complicatedArgs {
+    idArgField(idArg: "someIdString")
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Good enum value
+--- text
+{
+  dog {
+    doesKnowCommand(dogCommand: SIT)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Enum with undefined value
+--- text
+{
+  complicatedArgs {
+    enumArgField(enumArg: UNKNOWN)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / Enum with null value
+--- text
+{
+  complicatedArgs {
+    enumArgField(enumArg: NO_FUR)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / null into nullable type
+--- text
+{
+  complicatedArgs {
+    intArgField(intArg: null)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid values / null into nullable type
+--- text
+{
+  dog(a: null, b: null, c:{ requiredField: true, intField: null }) {
+    name
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid String values / Int into String
+--- text
+{
+  complicatedArgs {
+    stringArgField(stringArg: 1)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid String values / Float into String
+--- text
+{
+  complicatedArgs {
+    stringArgField(stringArg: 1.0)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid String values / Boolean into String
+--- text
+{
+  complicatedArgs {
+    stringArgField(stringArg: true)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid String values / Unquoted String into String
+--- text
+{
+  complicatedArgs {
+    stringArgField(stringArg: BAR)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Int values / String into Int
+--- text
+{
+  complicatedArgs {
+    intArgField(intArg: "3")
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Int values / Big Int into Int
+--- text
+{
+  complicatedArgs {
+    intArgField(intArg: 829384293849283498239482938)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Int values / Unquoted String into Int
+--- text
+{
+  complicatedArgs {
+    intArgField(intArg: FOO)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Int values / Simple Float into Int
+--- text
+{
+  complicatedArgs {
+    intArgField(intArg: 3.0)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Int values / Float into Int
+--- text
+{
+  complicatedArgs {
+    intArgField(intArg: 3.333)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Float values / String into Float
+--- text
+{
+  complicatedArgs {
+    floatArgField(floatArg: "3.333")
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Float values / Boolean into Float
+--- text
+{
+  complicatedArgs {
+    floatArgField(floatArg: true)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Float values / Unquoted into Float
+--- text
+{
+  complicatedArgs {
+    floatArgField(floatArg: FOO)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Boolean value / Int into Boolean
+--- text
+{
+  complicatedArgs {
+    booleanArgField(booleanArg: 2)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Boolean value / Float into Boolean
+--- text
+{
+  complicatedArgs {
+    booleanArgField(booleanArg: 1.0)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Boolean value / String into Boolean
+--- text
+{
+  complicatedArgs {
+    booleanArgField(booleanArg: "true")
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Boolean value / Unquoted into Boolean
+--- text
+{
+  complicatedArgs {
+    booleanArgField(booleanArg: TRUE)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid ID value / Float into ID
+--- text
+{
+  complicatedArgs {
+    idArgField(idArg: 1.0)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid ID value / Boolean into ID
+--- text
+{
+  complicatedArgs {
+    idArgField(idArg: true)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid ID value / Unquoted into ID
+--- text
+{
+  complicatedArgs {
+    idArgField(idArg: SOMETHING)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Enum value / Int into Enum
+--- text
+{
+  dog {
+    doesKnowCommand(dogCommand: 2)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Enum value / Float into Enum
+--- text
+{
+  dog {
+    doesKnowCommand(dogCommand: 1.0)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Enum value / String into Enum
+--- text
+{
+  dog {
+    doesKnowCommand(dogCommand: "SIT")
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Enum value / Boolean into Enum
+--- text
+{
+  dog {
+    doesKnowCommand(dogCommand: true)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Enum value / Unknown Enum Value into Enum
+--- text
+{
+  dog {
+    doesKnowCommand(dogCommand: JUGGLE)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid Enum value / Different case Enum Value into Enum
+--- text
+{
+  dog {
+    doesKnowCommand(dogCommand: sit)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid List value / Good list value
+--- text
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: ["one", null, "two"])
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid List value / Empty list value
+--- text
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: [])
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid List value / Null value
+--- text
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: null)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid List value / Single value into List
+--- text
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: "one")
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid List value / Incorrect item type
+--- text
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: ["one", 2])
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid List value / Single value of incorrect type
+--- text
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: 1)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / Arg on optional arg
+--- text
+{
+  dog {
+    isHouseTrained(atOtherHomes: true)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / No Arg on optional arg
+--- text
+{
+  dog {
+    isHouseTrained
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / Multiple args
+--- text
+{
+  complicatedArgs {
+    multipleReqs(req1: 1, req2: 2)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / Multiple args reverse order
+--- text
+{
+  complicatedArgs {
+    multipleReqs(req2: 2, req1: 1)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / No args on multiple optional
+--- text
+{
+  complicatedArgs {
+    multipleOpts
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / One arg on multiple optional
+--- text
+{
+  complicatedArgs {
+    multipleOpts(opt1: 1)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / Second arg on multiple optional
+--- text
+{
+  complicatedArgs {
+    multipleOpts(opt2: 1)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / Multiple required args on mixedList
+--- text
+{
+  complicatedArgs {
+    multipleOptAndReq(req1: 3, req2: 4)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / Multiple required and one optional arg on mixedList
+--- text
+{
+  complicatedArgs {
+    multipleOptAndReq(req1: 3, req2: 4, opt1: 5)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid non-nullable value / All required and optional args on mixedList
+--- text
+{
+  complicatedArgs {
+    multipleOptAndReq(req1: 3, req2: 4, opt1: 5, opt2: 6)
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid non-nullable value / Incorrect value type
+--- text
+{
+  complicatedArgs {
+    multipleReqs(req2: "two", req1: "one")
+  }
+}
+--- errors
+3 3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid non-nullable value / Incorrect value and missing argument (ProvidedRequiredArgumentsRule)
+--- text
+{
+  complicatedArgs {
+    multipleReqs(req1: "one")
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid non-nullable value / Null value
+--- text
+{
+  complicatedArgs {
+    multipleReqs(req1: null)
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid input object value / Optional arg, despite required field in type
+--- text
+{
+  complicatedArgs {
+    complexArgField
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid input object value / Partial object, only required
+--- text
+{
+  complicatedArgs {
+    complexArgField(complexArg: { requiredField: true })
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid input object value / Partial object, required field can be falsy
+--- text
+{
+  complicatedArgs {
+    complexArgField(complexArg: { requiredField: false })
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid input object value / Partial object, including required
+--- text
+{
+  complicatedArgs {
+    complexArgField(complexArg: { requiredField: true, intField: 4 })
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid input object value / Full object
+--- text
+{
+  complicatedArgs {
+    complexArgField(complexArg: {
+      requiredField: true,
+      intField: 4,
+      stringField: "foo",
+      booleanField: false,
+      stringListField: ["one", "two"]
+    })
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid input object value / Full object with fields in different order
+--- text
+{
+  complicatedArgs {
+    complexArgField(complexArg: {
+      stringListField: ["one", "two"],
+      booleanField: false,
+      requiredField: true,
+      stringField: "foo",
+      intField: 4,
+    })
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid oneOf input object value / Exactly one field
+--- text
+{
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: "abc" })
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Valid oneOf input object value / Exactly one non-nullable variable
+--- text
+query ($string: String!) {
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: $string })
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid input object value / Partial object, missing required
+--- text
+{
+  complicatedArgs {
+    complexArgField(complexArg: { intField: 4 })
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid input object value / Partial object, invalid field type
+--- text
+{
+  complicatedArgs {
+    complexArgField(complexArg: {
+      stringListField: ["one", 2],
+      requiredField: true,
+    })
+  }
+}
+--- errors
+4
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid input object value / Partial object, null to non-null field
+--- text
+{
+  complicatedArgs {
+    complexArgField(complexArg: {
+      requiredField: true,
+      nonNullField: null,
+    })
+  }
+}
+--- errors
+5
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid input object value / Partial object, unknown field arg
+--- text
+{
+  complicatedArgs {
+    complexArgField(complexArg: {
+      requiredField: true,
+      invalidField: "value"
+    })
+  }
+}
+--- errors
+5
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid input object value / allows custom scalar to accept complex literals
+--- schema
+type Query {
+  anyArg(arg: Any): String
+}
+
+scalar Any
+--- text
+{
+  test1: anyArg(arg: 123)
+  test2: anyArg(arg: "abc")
+  test3: anyArg(arg: [123, "abc"])
+  test4: anyArg(arg: {deep: [123, "abc"]})
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid oneOf input object value / Invalid field type
+--- text
+{
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: 2 })
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid oneOf input object value / Exactly one null field
+--- text
+{
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: null })
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid oneOf input object value / More than one field
+--- text
+{
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: "abc", intField: 123 })
+  }
+}
+--- errors
+3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Invalid oneOf input object value / Unknown field does not add a oneOf error
+--- text
+{
+  complicatedArgs {
+    oneOfArgField(oneOfArg: {
+      stringField: "abc",
+      invalidField: 123
+    })
+  }
+}
+--- errors
+5
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Directive arguments / with directives of valid types
+--- text
+{
+  dog @include(if: true) {
+    name
+  }
+  human @skip(if: false) {
+    name
+  }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Directive arguments / with directive with incorrect types
+--- text
+{
+  dog @include(if: "yes") {
+    name @skip(if: ENUM)
+  }
+}
+--- errors
+2 3
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Variable default values / variables with valid default values
+--- text
+query WithDefaultValues(
+  $a: Int = 1,
+  $b: String = "ok",
+  $c: ComplexInput = { requiredField: true, intField: 3 }
+  $d: Int! = 123
+) {
+  dog { name }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Variable default values / variables with valid default null values
+--- text
+query WithDefaultValues(
+  $a: Int = null,
+  $b: String = null,
+  $c: ComplexInput = { requiredField: true, intField: null }
+) {
+  dog { name }
+}
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Variable default values / variables with invalid default null values
+--- text
+query WithDefaultValues(
+  $a: Int! = null,
+  $b: String! = null,
+  $c: ComplexInput = { requiredField: null, intField: null }
+) {
+  dog { name }
+}
+--- errors
+2 3 4
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Variable default values / variables with invalid default values
+--- text
+query InvalidDefaultValues(
+  $a: Int = "one",
+  $b: String = 4,
+  $c: ComplexInput = "NotVeryComplex"
+) {
+  dog { name }
+}
+--- errors
+2 3 4
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Variable default values / variables with complex invalid default values
+--- text
+query WithDefaultValues(
+  $a: ComplexInput = { requiredField: 123, intField: "abc" }
+) {
+  dog { name }
+}
+--- errors
+2 2
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Variable default values / complex variables missing required field
+--- text
+query MissingRequiredField($a: ComplexInput = {intField: 3}) {
+  dog { name }
+}
+--- errors
+1
+
+=== ValuesOfCorrectTypeRule / Values of correct type / Variable default values / list variables with invalid item
+--- text
+query InvalidItem($a: [String] = ["one", 2]) {
+  dog { name }
+}
+--- errors
+1
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / ignores unknown arguments
+--- text
+{
+  dog {
+    isHouseTrained(unknownArgument: true)
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / Arg on optional arg
+--- text
+{
+  dog {
+    isHouseTrained(atOtherHomes: true)
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / No Arg on optional arg
+--- text
+{
+  dog {
+    isHouseTrained
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / No arg on non-null field with default
+--- text
+{
+  complicatedArgs {
+    nonNullFieldWithDefault
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / Multiple args
+--- text
+{
+  complicatedArgs {
+    multipleReqs(req1: 1, req2: 2)
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / Multiple args reverse order
+--- text
+{
+  complicatedArgs {
+    multipleReqs(req2: 2, req1: 1)
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / No args on multiple optional
+--- text
+{
+  complicatedArgs {
+    multipleOpts
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / One arg on multiple optional
+--- text
+{
+  complicatedArgs {
+    multipleOpts(opt1: 1)
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / Second arg on multiple optional
+--- text
+{
+  complicatedArgs {
+    multipleOpts(opt2: 1)
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / Multiple required args on mixedList
+--- text
+{
+  complicatedArgs {
+    multipleOptAndReq(req1: 3, req2: 4)
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / Multiple required and one optional arg on mixedList
+--- text
+{
+  complicatedArgs {
+    multipleOptAndReq(req1: 3, req2: 4, opt1: 5)
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Valid non-nullable value / All required and optional args on mixedList
+--- text
+{
+  complicatedArgs {
+    multipleOptAndReq(req1: 3, req2: 4, opt1: 5, opt2: 6)
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Invalid non-nullable value / Missing one non-nullable argument
+--- text
+{
+  complicatedArgs {
+    multipleReqs(req2: 2)
+  }
+}
+--- errors
+3
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Invalid non-nullable value / Missing multiple non-nullable arguments
+--- text
+{
+  complicatedArgs {
+    multipleReqs
+  }
+}
+--- errors
+3 3
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Invalid non-nullable value / Incorrect value and missing argument
+--- text
+{
+  complicatedArgs {
+    multipleReqs(req1: "one")
+  }
+}
+--- errors
+3
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Directive arguments / ignores unknown directives
+--- text
+{
+  dog @unknown
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Directive arguments / with directives of valid types
+--- text
+{
+  dog @include(if: true) {
+    name
+  }
+  human @skip(if: false) {
+    name
+  }
+}
+
+=== ProvidedRequiredArgumentsRule / Provided required arguments / Directive arguments / with directive with missing types
+--- text
+{
+  dog @include {
+    name @skip
+  }
+}
+--- errors
+2 3
+
+=== ProvidedRequiredArgumentsOnDirectivesRule / Provided required arguments / within SDL / Missing optional args on directive defined inside SDL
+--- sdl
+--- text
+type Query {
+  foo: String @test
+}
+
+directive @test(arg1: String, arg2: String! = "") on FIELD_DEFINITION
+
+=== ProvidedRequiredArgumentsOnDirectivesRule / Provided required arguments / within SDL / Missing arg on directive defined inside SDL
+--- sdl
+--- text
+type Query {
+  foo: String @test
+}
+
+directive @test(arg: String!) on FIELD_DEFINITION
+--- errors
+2
+
+=== ProvidedRequiredArgumentsOnDirectivesRule / Provided required arguments / within SDL / Missing arg on standard directive
+--- sdl
+--- text
+type Query {
+  foo: String @include
+}
+--- errors
+2
+
+=== ProvidedRequiredArgumentsOnDirectivesRule / Provided required arguments / within SDL / Missing arg on overridden standard directive
+--- sdl
+--- text
+type Query {
+  foo: String @deprecated
+}
+directive @deprecated(reason: String!) on FIELD
+--- errors
+2
+
+=== ProvidedRequiredArgumentsOnDirectivesRule / Provided required arguments / within SDL / Missing arg on directive defined in schema extension
+--- sdl
+type Query {
+  foo: String
+}
+--- text
+directive @test(arg: String!) on OBJECT
+
+extend type Query  @test
+--- errors
+3
+
+=== ProvidedRequiredArgumentsOnDirectivesRule / Provided required arguments / within SDL / Missing arg on directive used in schema extension
+--- sdl
+directive @test(arg: String!) on OBJECT
+
+type Query {
+  foo: String
+}
+--- text
+extend type Query @test
+--- errors
+1
+
+=== LoneSchemaDefinitionRule / Schema definition should be alone / no schema
+--- sdl
+--- text
+type Query {
+  foo: String
+}
+
+=== LoneSchemaDefinitionRule / Schema definition should be alone / one schema definition
+--- sdl
+--- text
+schema {
+  query: Foo
+}
+
+type Foo {
+  foo: String
+}
+
+=== LoneSchemaDefinitionRule / Schema definition should be alone / multiple schema definitions
+--- sdl
+--- text
+schema {
+  query: Foo
+}
+
+type Foo {
+  foo: String
+}
+
+schema {
+  mutation: Foo
+}
+
+schema {
+  subscription: Foo
+}
+--- errors
+9 13
+
+=== LoneSchemaDefinitionRule / Schema definition should be alone / define schema in schema extension
+--- sdl
+type Foo {
+  foo: String
+}
+--- text
+schema {
+  query: Foo
+}
+
+=== LoneSchemaDefinitionRule / Schema definition should be alone / redefine schema in schema extension
+--- sdl
+schema {
+  query: Foo
+}
+
+type Foo {
+  foo: String
+}
+--- text
+schema {
+  mutation: Foo
+}
+--- errors
+1
+
+=== LoneSchemaDefinitionRule / Schema definition should be alone / redefine implicit schema in schema extension
+--- sdl
+type Query {
+  fooField: Foo
+}
+
+type Foo {
+  foo: String
+}
+--- text
+schema {
+  mutation: Foo
+}
+--- errors
+1
+
+=== LoneSchemaDefinitionRule / Schema definition should be alone / extend schema in schema extension
+--- same sdl
+--- text
+extend schema {
+  mutation: Foo
+}
+
+=== KnownDirectivesRule / Known directives / with no directives
+--- schema
+directive @onQuery on QUERY
+
+directive @onMutation on MUTATION
+
+directive @onSubscription on SUBSCRIPTION
+
+directive @onField on FIELD
+
+directive @onFragmentDefinition on FRAGMENT_DEFINITION
+
+directive @onFragmentSpread on FRAGMENT_SPREAD
+
+directive @onInlineFragment on INLINE_FRAGMENT
+
+directive @onVariableDefinition on VARIABLE_DEFINITION
+
+
+type Query {
+  dummy: String
+}
+--- text
+query Foo {
+  name
+  ...Frag
+}
+
+fragment Frag on Dog {
+  name
+}
+
+=== KnownDirectivesRule / Known directives / with standard directives
+--- same schema
+--- text
+{
+  human @skip(if: false) {
+    name
+    pets {
+      ... on Dog @include(if: true) {
+        name
+      }
+    }
+  }
+}
+
+=== KnownDirectivesRule / Known directives / with unknown directive
+--- same schema
+--- text
+{
+  human @unknown(directive: "value") {
+    name
+  }
+}
+--- errors
+2
+
+=== KnownDirectivesRule / Known directives / with many unknown directives
+--- same schema
+--- text
+{
+  __typename @unknown
+  human @unknown {
+    name
+    pets @unknown {
+      name
+    }
+  }
+}
+--- errors
+2 3 5
+
+=== KnownDirectivesRule / Known directives / within SDL / with directive defined inside SDL
+--- sdl
+--- text
+type Query {
+  foo: String @test
+}
+
+directive @test on FIELD_DEFINITION
+
+=== KnownDirectivesRule / Known directives / within SDL / with standard directive
+--- sdl
+--- text
+type Query {
+  foo: String @deprecated
+}
+
+=== KnownDirectivesRule / Known directives / within SDL / with overridden standard directive
+--- sdl
+--- text
+schema @deprecated {
+  query: Query
+}
+directive @deprecated on SCHEMA
+
+=== KnownDirectivesRule / Known directives / within SDL / with directive defined in schema extension
+--- sdl
+type Query {
+  foo: String
+}
+--- text
+directive @test on OBJECT
+
+extend type Query @test
+
+=== KnownDirectivesRule / Known directives / within SDL / with directive used in schema extension
+--- sdl
+directive @test on OBJECT
+
+type Query {
+  foo: String
+}
+--- text
+extend type Query @test
+
+=== KnownDirectivesRule / Known directives / within SDL / with unknown directive in schema extension
+--- sdl
+type Query {
+  foo: String
+}
+--- text
+extend type Query @unknown
+--- errors
+1
+
+=== KnownDirectivesRule / Known directives / within SDL / with well placed directives
+--- sdl
+directive @onSchema on SCHEMA
+
+directive @onScalar on SCALAR
+
+directive @onObject on OBJECT
+
+directive @onFieldDefinition on FIELD_DEFINITION
+
+directive @onArgumentDefinition on ARGUMENT_DEFINITION
+
+directive @onInterface on INTERFACE
+
+directive @onUnion on UNION
+
+directive @onEnum on ENUM
+
+directive @onEnumValue on ENUM_VALUE
+
+directive @onInputObject on INPUT_OBJECT
+
+directive @onInputFieldDefinition on INPUT_FIELD_DEFINITION
+
+directive @onDirective on DIRECTIVE_DEFINITION
+--- text
+type MyObj implements MyInterface @onObject {
+  myField(myArg: Int @onArgumentDefinition): String @onFieldDefinition
+}
+
+extend type MyObj @onObject {
+  myExtensionField(myArg: Int @onArgumentDefinition): String @onFieldDefinition
+}
+
+scalar MyScalar @onScalar
+
+extend scalar MyScalar @onScalar
+
+interface MyInterface @onInterface {
+  myField(myArg: Int @onArgumentDefinition): String @onFieldDefinition
+}
+
+extend interface MyInterface @onInterface {
+  myExtensionField(myArg: Int @onArgumentDefinition): String @onFieldDefinition
+}
+
+union MyUnion @onUnion = MyObj | Other
+
+extend union MyUnion @onUnion
+
+enum MyEnum @onEnum {
+  MY_VALUE @onEnumValue
+}
+
+extend enum MyEnum @onEnum
+
+input MyInput @onInputObject {
+  myField: Int @onInputFieldDefinition
+}
+
+extend input MyInput @onInputObject {
+  myExtensionField: Int @onInputFieldDefinition
+}
+
+schema @onSchema {
+  query: MyQuery
+}
+
+directive @myDirective(arg:String) on ARGUMENT_DEFINITION
+directive @myDirective2(arg:String @myDirective) on FIELD
+
+extend schema @onSchema
+
+directive @myDirective3 on OBJECT
+
+=== KnownDirectivesRule / Known directives / within SDL / with misplaced directives
+--- same sdl
+--- text
+type MyObj implements MyInterface @onInterface {
+  myField(myArg: Int @onInputFieldDefinition): String @onInputFieldDefinition
+}
+
+extend type MyObj @onDirective {
+  myExtensionField(myArg: Int @onInputFieldDefinition): String @onInputFieldDefinition
+}
+
+scalar MyScalar @onEnum
+
+interface MyInterface @onObject {
+  myField(myArg: Int @onInputFieldDefinition): String @onInputFieldDefinition
+}
+
+extend interface MyInterface @onObject {
+  myExtensionField(myArg: Int @onInputFieldDefinition): String @onInputFieldDefinition
+}
+
+union MyUnion @onEnumValue = MyObj | Other
+
+enum MyEnum @onScalar {
+  MY_VALUE @onUnion
+}
+
+input MyInput @onEnum {
+  myField: Int @onArgumentDefinition
+}
+
+extend input MyInput {
+  myExtensionField: Int @onArgumentDefinition
+}
+
+schema @onObject {
+  query: MyQuery
+}
+
+extend schema @onObject
+--- errors
+1 2 2 5 6 6 9 11 12 12 15 16 16 19 21 22 25 26 30 33 37
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / no fields
+--- sdl
+--- text
+type SomeObject
+interface SomeInterface
+input SomeInputObject
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / one field
+--- sdl
+--- text
+type SomeObject {
+  foo: String
+}
+
+interface SomeInterface {
+  foo: String
+}
+
+input SomeInputObject {
+  foo: String
+}
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / multiple fields
+--- sdl
+--- text
+type SomeObject {
+  foo: String
+  bar: String
+}
+
+interface SomeInterface {
+  foo: String
+  bar: String
+}
+
+input SomeInputObject {
+  foo: String
+  bar: String
+}
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / duplicate fields inside the same type definition
+--- sdl
+--- text
+type SomeObject {
+  foo: String
+  bar: String
+  foo: String
+}
+
+interface SomeInterface {
+  foo: String
+  bar: String
+  foo: String
+}
+
+input SomeInputObject {
+  foo: String
+  bar: String
+  foo: String
+}
+--- errors
+2+4 8+10 14+16
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / extend type with new field
+--- sdl
+--- text
+type SomeObject {
+  foo: String
+}
+extend type SomeObject {
+  bar: String
+}
+extend type SomeObject {
+  baz: String
+}
+
+interface SomeInterface {
+  foo: String
+}
+extend interface SomeInterface {
+  bar: String
+}
+extend interface SomeInterface {
+  baz: String
+}
+
+input SomeInputObject {
+  foo: String
+}
+extend input SomeInputObject {
+  bar: String
+}
+extend input SomeInputObject {
+  baz: String
+}
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / extend type with duplicate field
+--- sdl
+--- text
+extend type SomeObject {
+  foo: String
+}
+type SomeObject {
+  foo: String
+}
+
+extend interface SomeInterface {
+  foo: String
+}
+interface SomeInterface {
+  foo: String
+}
+
+extend input SomeInputObject {
+  foo: String
+}
+input SomeInputObject {
+  foo: String
+}
+--- errors
+2+5 9+12 16+19
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / duplicate field inside extension
+--- sdl
+--- text
+type SomeObject
+extend type SomeObject {
+  foo: String
+  bar: String
+  foo: String
+}
+
+interface SomeInterface
+extend interface SomeInterface {
+  foo: String
+  bar: String
+  foo: String
+}
+
+input SomeInputObject
+extend input SomeInputObject {
+  foo: String
+  bar: String
+  foo: String
+}
+--- errors
+3+5 10+12 17+19
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / duplicate field inside different extensions
+--- sdl
+--- text
+type SomeObject
+extend type SomeObject {
+  foo: String
+}
+extend type SomeObject {
+  foo: String
+}
+
+interface SomeInterface
+extend interface SomeInterface {
+  foo: String
+}
+extend interface SomeInterface {
+  foo: String
+}
+
+input SomeInputObject
+extend input SomeInputObject {
+  foo: String
+}
+extend input SomeInputObject {
+  foo: String
+}
+--- errors
+3+6 11+14 19+22
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / adding new field to the type inside existing schema
+--- sdl
+type SomeObject
+
+interface SomeInterface
+
+input SomeInputObject
+--- text
+extend type SomeObject {
+  foo: String
+}
+
+extend interface SomeInterface {
+  foo: String
+}
+
+extend input SomeInputObject {
+  foo: String
+}
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / adding conflicting fields to existing schema twice
+--- sdl
+type SomeObject {
+  foo: String
+}
+
+interface SomeInterface {
+  foo: String
+}
+
+input SomeInputObject {
+  foo: String
+}
+--- text
+extend type SomeObject {
+  foo: String
+}
+extend interface SomeInterface {
+  foo: String
+}
+extend input SomeInputObject {
+  foo: String
+}
+
+extend type SomeObject {
+  foo: String
+}
+extend interface SomeInterface {
+  foo: String
+}
+extend input SomeInputObject {
+  foo: String
+}
+--- errors
+2 5 8 12 15 18
+
+=== UniqueFieldDefinitionNamesRule / Unique field definition names / adding fields to existing schema twice
+--- sdl
+type SomeObject
+
+interface SomeInterface
+
+input SomeInputObject
+--- text
+extend type SomeObject {
+  foo: String
+}
+extend type SomeObject {
+  foo: String
+}
+
+extend interface SomeInterface {
+  foo: String
+}
+extend interface SomeInterface {
+  foo: String
+}
+
+extend input SomeInputObject {
+  foo: String
+}
+extend input SomeInputObject {
+  foo: String
+}
+--- errors
+2+5 9+12 16+19
+
+=== UniqueOperationTypesRule / Unique operation types / no schema definition
+--- sdl
+--- text
+type Foo
+
+=== UniqueOperationTypesRule / Unique operation types / schema definition with all types
+--- sdl
+--- text
+type Foo
+
+schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+
+=== UniqueOperationTypesRule / Unique operation types / schema definition with single extension
+--- sdl
+--- text
+type Foo
+
+schema { query: Foo }
+
+extend schema {
+  mutation: Foo
+  subscription: Foo
+}
+
+=== UniqueOperationTypesRule / Unique operation types / schema definition with separate extensions
+--- sdl
+--- text
+type Foo
+
+schema { query: Foo }
+extend schema { mutation: Foo }
+extend schema { subscription: Foo }
+
+=== UniqueOperationTypesRule / Unique operation types / extend schema before definition
+--- sdl
+--- text
+type Foo
+
+extend schema { mutation: Foo }
+extend schema { subscription: Foo }
+
+schema { query: Foo }
+
+=== UniqueOperationTypesRule / Unique operation types / duplicate operation types inside single schema definition
+--- sdl
+--- text
+type Foo
+
+schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+--- errors
+4+8 5+9 6+10
+
+=== UniqueOperationTypesRule / Unique operation types / duplicate operation types inside schema extension
+--- sdl
+--- text
+type Foo
+
+schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+
+extend schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+--- errors
+4+10 5+11 6+12
+
+=== UniqueOperationTypesRule / Unique operation types / duplicate operation types inside schema extension twice
+--- sdl
+--- text
+type Foo
+
+schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+
+extend schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+
+extend schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+--- errors
+4+10 5+11 6+12 4+16 5+17 6+18
+
+=== UniqueOperationTypesRule / Unique operation types / duplicate operation types inside second schema extension
+--- sdl
+--- text
+type Foo
+
+schema {
+  query: Foo
+}
+
+extend schema {
+  mutation: Foo
+  subscription: Foo
+}
+
+extend schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+--- errors
+4+13 8+14 9+15
+
+=== UniqueOperationTypesRule / Unique operation types / define schema inside extension SDL
+--- sdl
+type Foo
+--- text
+schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+
+=== UniqueOperationTypesRule / Unique operation types / define and extend schema inside extension SDL
+--- same sdl
+--- text
+schema { query: Foo }
+extend schema { mutation: Foo }
+extend schema { subscription: Foo }
+
+=== UniqueOperationTypesRule / Unique operation types / adding new operation types to existing schema
+--- sdl
+type Query
+--- text
+extend schema { mutation: Foo }
+extend schema { subscription: Foo }
+
+=== UniqueOperationTypesRule / Unique operation types / adding conflicting operation types to existing schema
+--- sdl
+type Query
+
+type Mutation
+
+type Subscription
+
+type Foo
+--- text
+extend schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+--- errors
+2 3 4
+
+=== UniqueOperationTypesRule / Unique operation types / adding conflicting operation types to existing schema twice
+--- sdl
+type Query
+
+type Mutation
+
+type Subscription
+--- text
+extend schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+
+extend schema {
+  query: Foo
+  mutation: Foo
+  subscription: Foo
+}
+--- errors
+2 3 4 8 9 10
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Boolean => Boolean
+--- text
+query Query($booleanArg: Boolean)
+{
+  complicatedArgs {
+    booleanArgField(booleanArg: $booleanArg)
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Boolean => Boolean within fragment
+--- text
+fragment booleanArgFrag on ComplicatedArgs {
+  booleanArgField(booleanArg: $booleanArg)
+}
+query Query($booleanArg: Boolean)
+{
+  complicatedArgs {
+    ...booleanArgFrag
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Boolean => Boolean within fragment
+--- text
+query Query($booleanArg: Boolean)
+{
+  complicatedArgs {
+    ...booleanArgFrag
+  }
+}
+fragment booleanArgFrag on ComplicatedArgs {
+  booleanArgField(booleanArg: $booleanArg)
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Boolean! => Boolean
+--- text
+query Query($nonNullBooleanArg: Boolean!)
+{
+  complicatedArgs {
+    booleanArgField(booleanArg: $nonNullBooleanArg)
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Boolean! => Boolean within fragment
+--- text
+fragment booleanArgFrag on ComplicatedArgs {
+  booleanArgField(booleanArg: $nonNullBooleanArg)
+}
+
+query Query($nonNullBooleanArg: Boolean!)
+{
+  complicatedArgs {
+    ...booleanArgFrag
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / [String] => [String]
+--- text
+query Query($stringListVar: [String])
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: $stringListVar)
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / [String!] => [String]
+--- text
+query Query($stringListVar: [String!])
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: $stringListVar)
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / String => [String] in item position
+--- text
+query Query($stringVar: String)
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: [$stringVar])
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / String! => [String] in item position
+--- text
+query Query($stringVar: String!)
+{
+  complicatedArgs {
+    stringListArgField(stringListArg: [$stringVar])
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / ComplexInput => ComplexInput
+--- text
+query Query($complexVar: ComplexInput)
+{
+  complicatedArgs {
+    complexArgField(complexArg: $complexVar)
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / ComplexInput => ComplexInput in field position
+--- text
+query Query($boolVar: Boolean = false)
+{
+  complicatedArgs {
+    complexArgField(complexArg: {requiredArg: $boolVar})
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Boolean! => Boolean! in directive
+--- text
+query Query($boolVar: Boolean!)
+{
+  dog @include(if: $boolVar)
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Int => Int!
+--- text
+query Query($intArg: Int) {
+  complicatedArgs {
+    nonNullIntArgField(nonNullIntArg: $intArg)
+  }
+}
+--- errors
+1+3
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Int => Int! within fragment
+--- text
+fragment nonNullIntArgFieldFrag on ComplicatedArgs {
+  nonNullIntArgField(nonNullIntArg: $intArg)
+}
+
+query Query($intArg: Int) {
+  complicatedArgs {
+    ...nonNullIntArgFieldFrag
+  }
+}
+--- errors
+5+2
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Int => Int! within nested fragment
+--- text
+fragment outerFrag on ComplicatedArgs {
+  ...nonNullIntArgFieldFrag
+}
+
+fragment nonNullIntArgFieldFrag on ComplicatedArgs {
+  nonNullIntArgField(nonNullIntArg: $intArg)
+}
+
+query Query($intArg: Int) {
+  complicatedArgs {
+    ...outerFrag
+  }
+}
+--- errors
+9+6
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / String over Boolean
+--- text
+query Query($stringVar: String) {
+  complicatedArgs {
+    booleanArgField(booleanArg: $stringVar)
+  }
+}
+--- errors
+1+3
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / String => [String]
+--- text
+query Query($stringVar: String) {
+  complicatedArgs {
+    stringListArgField(stringListArg: $stringVar)
+  }
+}
+--- errors
+1+3
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Boolean => Boolean! in directive
+--- text
+query Query($boolVar: Boolean) {
+  dog @include(if: $boolVar)
+}
+--- errors
+1+2
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / String => Boolean! in directive
+--- text
+query Query($stringVar: String) {
+  dog @include(if: $stringVar)
+}
+--- errors
+1+2
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / [String] => [String!]
+--- text
+query Query($stringListVar: [String])
+{
+  complicatedArgs {
+    stringListNonNullArgField(stringListNonNullArg: $stringListVar)
+  }
+}
+--- errors
+1+4
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Allows optional (nullable) variables with default values / Int => Int! fails when variable provides null default value
+--- text
+query Query($intVar: Int = null) {
+  complicatedArgs {
+    nonNullIntArgField(nonNullIntArg: $intVar)
+  }
+}
+--- errors
+1+3
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Allows optional (nullable) variables with default values / Int => Int! when variable provides non-null default value
+--- text
+query Query($intVar: Int = 1) {
+  complicatedArgs {
+    nonNullIntArgField(nonNullIntArg: $intVar)
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Allows optional (nullable) variables with default values / Int => Int! when optional argument provides default value
+--- text
+query Query($intVar: Int) {
+  complicatedArgs {
+    nonNullFieldWithDefault(arg: $intVar)
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Allows optional (nullable) variables with default values / Int => Int! when an argument default is inside a fragment
+--- text
+fragment defaultArgFrag on ComplicatedArgs {
+  nonNullFieldWithDefault(arg: $intVar)
+}
+
+query Query($intVar: Int) {
+  complicatedArgs {
+    ...defaultArgFrag
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Allows optional (nullable) variables with default values / Boolean => Boolean! in directive with default value with option
+--- text
+query Query($boolVar: Boolean = false) {
+  dog @include(if: $boolVar)
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Allows optional (nullable) variables with default values / undefined in directive with default value with option
+--- text
+{
+  dog @include(if: $x)
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Validates OneOf Input Objects / Allows exactly one non-nullable variable
+--- text
+query ($string: String!) {
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: $string })
+  }
+}
+
+=== VariablesInAllowedPositionRule / Variables are in allowed positions / Validates OneOf Input Objects / Forbids one nullable variable
+--- text
+query ($string: String) {
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: $string })
+  }
+}
+--- errors
+1+3
+
+=== VariablesInAllowedPositionRule / Validates OneOf Input Objects / Allows exactly one non-nullable variable
+--- text
+query ($string: String!) {
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: $string })
+  }
+}
+
+=== VariablesInAllowedPositionRule / Validates OneOf Input Objects / Undefined variable in oneOf input object
+--- text
+{
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: $undefinedVariable })
+  }
+}
+
+=== VariablesInAllowedPositionRule / Validates OneOf Input Objects / Forbids one nullable variable
+--- text
+query ($string: String) {
+  complicatedArgs {
+    oneOfArgField(oneOfArg: { stringField: $string })
+  }
+}
+--- errors
+1+3
+
+=== VariablesInAllowedPositionRule / Non-specified behavior of variables within custom scalars / Allows using variables inside object literal in custom scalar
+--- text
+query Query($x: Float) {
+  dog {
+    distanceFrom(loc: {x: $x, y: 10.0})
+  }
+}
+
+=== VariablesInAllowedPositionRule / Non-specified behavior of variables within custom scalars / Allows using variables inside list literal in custom scalar
+--- text
+query Query($x: Float) {
+  dog {
+    distanceFrom(loc: [$x, 10.0])
+  }
+}
+
+=== VariablesAreInputTypesRule / Variables are input types / output types are invalid
+--- text
+query Foo($a: Dog, $b: [[CatOrDog!]]!, $c: Pet) {
+  field(a: $a, b: $b, c: $c)
+}
+--- errors
+1 1 1
+
+=== UniqueOperationNamesRule / Unique operation names / no operations
+--- text
+fragment fragA on Type {
+  field
+}
+
+=== UniqueOperationNamesRule / Unique operation names / one anon operation
+--- text
+{
+  field
+}
+
+=== UniqueOperationNamesRule / Unique operation names / one named operation
+--- text
+query Foo {
+  field
+}
+
+=== UniqueOperationNamesRule / Unique operation names / multiple operations
+--- text
+query Foo {
+  field
+}
+
+query Bar {
+  field
+}
+
+=== UniqueOperationNamesRule / Unique operation names / multiple operations of different types
+--- text
+query Foo {
+  field
+}
+
+mutation Bar {
+  field
+}
+
+subscription Baz {
+  field
+}
+
+=== UniqueOperationNamesRule / Unique operation names / fragment and operation named the same
+--- text
+query Foo {
+  ...Foo
+}
+fragment Foo on Type {
+  field
+}
+
+=== UniqueOperationNamesRule / Unique operation names / multiple operations of same name
+--- text
+query Foo {
+  fieldA
+}
+query Foo {
+  fieldB
+}
+--- errors
+1+4
+
+=== UniqueOperationNamesRule / Unique operation names / multiple ops of same name of different types (mutation)
+--- text
+query Foo {
+  fieldA
+}
+mutation Foo {
+  fieldB
+}
+--- errors
+1+4
+
+=== UniqueOperationNamesRule / Unique operation names / multiple ops of same name of different types (subscription)
+--- text
+query Foo {
+  fieldA
+}
+subscription Foo {
+  fieldB
+}
+--- errors
+1+4
+
+=== ScalarLeafsRule / Scalar leafs / valid scalar selection
+--- text
+fragment scalarSelection on Dog {
+  barks
+}
+
+=== ScalarLeafsRule / Scalar leafs / object type missing selection
+--- text
+query directQueryOnObjectWithoutSubFields {
+  human
+}
+--- errors
+2
+
+=== ScalarLeafsRule / Scalar leafs / interface type missing selection
+--- text
+{
+  human { pets }
+}
+--- errors
+2
+
+=== ScalarLeafsRule / Scalar leafs / valid scalar selection with args
+--- text
+fragment scalarSelectionWithArgs on Dog {
+  doesKnowCommand(dogCommand: SIT)
+}
+
+=== ScalarLeafsRule / Scalar leafs / scalar selection not allowed on Boolean
+--- text
+fragment scalarSelectionsNotAllowedOnBoolean on Dog {
+  barks { sinceWhen }
+}
+--- errors
+2
+
+=== ScalarLeafsRule / Scalar leafs / scalar selection not allowed on Enum
+--- text
+fragment scalarSelectionsNotAllowedOnEnum on Cat {
+  furColor { inHexDec }
+}
+--- errors
+2
+
+=== ScalarLeafsRule / Scalar leafs / scalar selection not allowed with args
+--- text
+fragment scalarSelectionsNotAllowedWithArgs on Dog {
+  doesKnowCommand(dogCommand: SIT) { sinceWhen }
+}
+--- errors
+2
+
+=== ScalarLeafsRule / Scalar leafs / Scalar selection not allowed with directives
+--- text
+fragment scalarSelectionsNotAllowedWithDirectives on Dog {
+  name @include(if: true) { isAlsoHumanName }
+}
+--- errors
+2
+
+=== ScalarLeafsRule / Scalar leafs / Scalar selection not allowed with directives and args
+--- text
+fragment scalarSelectionsNotAllowedWithDirectivesAndArgs on Dog {
+  doesKnowCommand(dogCommand: SIT) @include(if: true) { sinceWhen }
+}
+--- errors
+2
+
+=== KnownArgumentNamesRule / Known argument names / single arg is known
+--- text
+fragment argOnRequiredArg on Dog {
+  doesKnowCommand(dogCommand: SIT)
+}
+
+=== KnownArgumentNamesRule / Known argument names / multiple args are known
+--- text
+fragment multipleArgs on ComplicatedArgs {
+  multipleReqs(req1: 1, req2: 2)
+}
+
+=== KnownArgumentNamesRule / Known argument names / ignores args of unknown fields
+--- text
+fragment argOnUnknownField on Dog {
+  unknownField(unknownArg: SIT)
+}
+
+=== KnownArgumentNamesRule / Known argument names / multiple args in reverse order are known
+--- text
+fragment multipleArgsReverseOrder on ComplicatedArgs {
+  multipleReqs(req2: 2, req1: 1)
+}
+
+=== KnownArgumentNamesRule / Known argument names / no args on optional arg
+--- text
+fragment noArgOnOptionalArg on Dog {
+  isHouseTrained
+}
+
+=== KnownArgumentNamesRule / Known argument names / args are known deeply
+--- text
+{
+  dog {
+    doesKnowCommand(dogCommand: SIT)
+  }
+  human {
+    pet {
+      ... on Dog {
+        doesKnowCommand(dogCommand: SIT)
+      }
+    }
+  }
+}
+
+=== KnownArgumentNamesRule / Known argument names / directive args are known
+--- text
+{
+  dog @skip(if: true)
+}
+
+=== KnownArgumentNamesRule / Known argument names / field args are invalid
+--- text
+{
+  dog @skip(unless: true)
+}
+--- errors
+2
+
+=== KnownArgumentNamesRule / Known argument names / directive without args is valid
+--- text
+{
+  dog @onField
+}
+
+=== KnownArgumentNamesRule / Known argument names / arg passed to directive without arg is reported
+--- text
+{
+  dog @onField(if: true)
+}
+--- errors
+2
+
+=== KnownArgumentNamesRule / Known argument names / misspelled directive args are reported
+--- text
+{
+  dog @skip(iff: true)
+}
+--- errors
+2
+
+=== KnownArgumentNamesRule / Known argument names / invalid arg name
+--- text
+fragment invalidArgName on Dog {
+  doesKnowCommand(unknown: true)
+}
+--- errors
+2
+
+=== KnownArgumentNamesRule / Known argument names / misspelled arg name is reported
+--- text
+fragment invalidArgName on Dog {
+  doesKnowCommand(DogCommand: true)
+}
+--- errors
+2
+
+=== KnownArgumentNamesRule / Known argument names / unknown args amongst known args
+--- text
+fragment oneGoodArgOneInvalidArg on Dog {
+  doesKnowCommand(whoKnows: 1, dogCommand: SIT, unknown: true)
+}
+--- errors
+2 2
+
+=== KnownArgumentNamesRule / Known argument names / unknown args deeply
+--- text
+{
+  dog {
+    doesKnowCommand(unknown: true)
+  }
+  human {
+    pet {
+      ... on Dog {
+        doesKnowCommand(unknown: true)
+      }
+    }
+  }
+}
+--- errors
+3 8
+
+=== KnownArgumentNamesOnDirectivesRule / Known argument names / within SDL / known arg on directive defined inside SDL
+--- sdl
+--- text
+type Query {
+  foo: String @test(arg: "")
+}
+
+directive @test(arg: String) on FIELD_DEFINITION
+
+=== KnownArgumentNamesOnDirectivesRule / Known argument names / within SDL / unknown arg on directive defined inside SDL
+--- sdl
+--- text
+type Query {
+  foo: String @test(unknown: "")
+}
+
+directive @test(arg: String) on FIELD_DEFINITION
+--- errors
+2
+
+=== KnownArgumentNamesOnDirectivesRule / Known argument names / within SDL / misspelled arg name is reported on directive defined inside SDL
+--- sdl
+--- text
+type Query {
+  foo: String @test(agr: "")
+}
+
+directive @test(arg: String) on FIELD_DEFINITION
+--- errors
+2
+
+=== KnownArgumentNamesOnDirectivesRule / Known argument names / within SDL / unknown arg on standard directive
+--- sdl
+--- text
+type Query {
+  foo: String @deprecated(unknown: "")
+}
+--- errors
+2
+
+=== KnownArgumentNamesOnDirectivesRule / Known argument names / within SDL / unknown arg on overridden standard directive
+--- sdl
+--- text
+type Query {
+  foo: String @deprecated(reason: "")
+}
+directive @deprecated(arg: String) on FIELD
+--- errors
+2
+
+=== KnownArgumentNamesOnDirectivesRule / Known argument names / within SDL / unknown arg on directive defined in schema extension
+--- sdl
+type Query {
+  foo: String
+}
+--- text
+directive @test(arg: String) on OBJECT
+
+extend type Query  @test(unknown: "")
+--- errors
+3
+
+=== KnownArgumentNamesOnDirectivesRule / Known argument names / within SDL / unknown arg on directive used in schema extension
+--- sdl
+directive @test(arg: String) on OBJECT
+
+type Query {
+  foo: String
+}
+--- text
+extend type Query @test(unknown: "")
+--- errors
+1
+
+=== UniqueFragmentNamesRule / Unique fragment names / no fragments
+--- text
+{
+  field
+}
+
+=== UniqueFragmentNamesRule / Unique fragment names / one fragment
+--- text
+{
+  ...fragA
+}
+
+fragment fragA on Type {
+  field
+}
+
+=== UniqueFragmentNamesRule / Unique fragment names / many fragments
+--- text
+{
+  ...fragA
+  ...fragB
+  ...fragC
+}
+fragment fragA on Type {
+  fieldA
+}
+fragment fragB on Type {
+  fieldB
+}
+fragment fragC on Type {
+  fieldC
+}
+
+=== UniqueFragmentNamesRule / Unique fragment names / inline fragments are always unique
+--- text
+{
+  ...on Type {
+    fieldA
+  }
+  ...on Type {
+    fieldB
+  }
+}
+
+=== UniqueFragmentNamesRule / Unique fragment names / fragment and operation named the same
+--- text
+query Foo {
+  ...Foo
+}
+fragment Foo on Type {
+  field
+}
+
+=== UniqueFragmentNamesRule / Unique fragment names / fragments named the same
+--- text
+{
+  ...fragA
+}
+fragment fragA on Type {
+  fieldA
+}
+fragment fragA on Type {
+  fieldB
+}
+--- errors
+4+7
+
+=== UniqueFragmentNamesRule / Unique fragment names / fragments named the same without being referenced
+--- text
+fragment fragA on Type {
+  fieldA
+}
+fragment fragA on Type {
+  fieldB
+}
+--- errors
+1+4
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / unique fields
+--- text
+fragment uniqueFields on Dog {
+  name
+  nickname
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / identical fields
+--- text
+fragment mergeIdenticalFields on Dog {
+  name
+  name
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / identical fields with identical args
+--- text
+fragment mergeIdenticalFieldsWithIdenticalArgs on Dog {
+  doesKnowCommand(dogCommand: SIT)
+  doesKnowCommand(dogCommand: SIT)
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / identical fields with identical directives
+--- text
+fragment mergeSameFieldsWithSameDirectives on Dog {
+  name @include(if: true)
+  name @include(if: true)
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / different args with different aliases
+--- text
+fragment differentArgsWithDifferentAliases on Dog {
+  knowsSit: doesKnowCommand(dogCommand: SIT)
+  knowsDown: doesKnowCommand(dogCommand: DOWN)
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / different directives with different aliases
+--- text
+fragment differentDirectivesWithDifferentAliases on Dog {
+  nameIfTrue: name @include(if: true)
+  nameIfFalse: name @include(if: false)
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / different skip/include directives accepted
+--- text
+fragment differentDirectivesWithDifferentAliases on Dog {
+  name
+  name @include(if: true)
+  name @include(if: false)
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / Same aliases with different field targets
+--- text
+fragment sameAliasesWithDifferentFieldTargets on Dog {
+  fido: name
+  fido: nickname
+}
+--- errors
+2+3
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / Same aliases allowed on non-overlapping fields
+--- text
+fragment sameAliasesWithDifferentFieldTargets on Pet {
+  ... on Dog {
+    name
+  }
+  ... on Cat {
+    name: nickname
+  }
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / Alias masking direct field access
+--- text
+fragment aliasMaskingDirectFieldAccess on Dog {
+  name: nickname
+  name
+}
+--- errors
+2+3
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / different args, second adds an argument
+--- text
+fragment conflictingArgs on Dog {
+  doesKnowCommand
+  doesKnowCommand(dogCommand: HEEL)
+}
+--- errors
+2+3
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / different args, second missing an argument
+--- text
+fragment conflictingArgs on Dog {
+  doesKnowCommand(dogCommand: SIT)
+  doesKnowCommand
+}
+--- errors
+2+3
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / different args, first has two, second missing one
+--- text
+fragment conflictingArgs on Dog {
+  doesKnowCommand(dogCommand: SIT, atExpertLevel: true)
+  doesKnowCommand(dogCommand: SIT)
+}
+--- errors
+2+3
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / conflicting arg values
+--- text
+fragment conflictingArgs on Dog {
+  doesKnowCommand(dogCommand: SIT)
+  doesKnowCommand(dogCommand: HEEL)
+}
+--- errors
+2+3
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / conflicting arg names
+--- text
+fragment conflictingArgs on Dog {
+  isAtLocation(x: 0)
+  isAtLocation(y: 0)
+}
+--- errors
+2+3
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / allows different args where no conflict is possible
+--- text
+fragment conflictingArgs on Pet {
+  ... on Dog {
+    name(surname: true)
+  }
+  ... on Cat {
+    name
+  }
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / allows different order of args
+--- schema
+type Query {
+  someField(a: String, b: String): String
+}
+--- text
+{
+  someField(a: null, b: null)
+  someField(b: null, a: null)
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / allows different order of input object fields in arg values
+--- schema
+input SomeInput {
+  a: String
+  b: String
+}
+
+type Query {
+  someField(arg: SomeInput): String
+}
+--- text
+{
+  someField(arg: { a: null, b: null })
+  someField(arg: { b: null, a: null })
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / compares nested input values with empty collections and block strings
+--- schema
+input SomeInput {
+  text: String
+  children: [SomeInput]
+}
+
+type Query {
+  someField(arg: SomeInput): String
+}
+--- text
+        {
+          someField(arg: {
+            text: """first line
+second line"""
+            children: [{ text: "value", children: [] }, {}]
+          })
+          someField(arg: {
+            children: [{ children: [], text: "value" }, {}]
+            text: """first line
+second line"""
+          })
+        }
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / accepts several overlapping fields with identical values
+--- schema
+type Query {
+  field(value: Int): String
+}
+--- text
+{ field(value: 1) field(value: 1) field(value: 1) }
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / encounters conflict in fragments
+--- text
+{
+  ...A
+  ...B
+}
+fragment A on Type {
+  x: a
+}
+fragment B on Type {
+  x: b
+}
+--- errors
+6+9
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / reports each conflict once
+--- text
+{
+  f1 {
+    ...A
+    ...B
+  }
+  f2 {
+    ...B
+    ...A
+  }
+  f3 {
+    ...A
+    ...B
+    x: c
+  }
+}
+fragment A on Type {
+  x: a
+}
+fragment B on Type {
+  x: b
+}
+--- errors
+17+20 13+17 13+20
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / deep conflict
+--- text
+{
+  field {
+    x: a
+  },
+  field {
+    x: b
+  }
+}
+--- errors
+2+3+5+6
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / deep conflict with multiple issues
+--- text
+{
+  field {
+    x: a
+    y: c
+  },
+  field {
+    x: b
+    y: d
+  }
+}
+--- errors
+2+3+4+6+7+8
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / does not compare subfields of incompatible parent calls
+--- text
+fragment incompatibleParents on Dog {
+  parent: mother {
+    value: name
+  }
+  parent: father {
+    value: mother { name }
+  }
+}
+--- errors
+2+5
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / still compares subfields of each compatible parent-call group
+--- text
+fragment mixedParents on Dog {
+  parent: mother {
+    value: name
+  }
+  parent: mother {
+    value: mother { name }
+  }
+  parent: father { name }
+}
+--- errors
+2+3+5+6 2+8 5+8
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / very deep conflict
+--- text
+{
+  field {
+    deepField {
+      x: a
+    }
+  },
+  field {
+    deepField {
+      x: b
+    }
+  }
+}
+--- errors
+2+3+4+7+8+9
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / reports deep conflict to nearest common ancestor
+--- text
+{
+  field {
+    deepField {
+      x: a
+    }
+    deepField {
+      x: b
+    }
+  },
+  field {
+    deepField {
+      y
+    }
+  }
+}
+--- errors
+3+4+6+7
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / reports deep conflict to nearest common ancestor in fragments
+--- text
+{
+  field {
+    ...F
+  }
+  field {
+    ...F
+  }
+}
+fragment F on T {
+  deepField {
+    deeperField {
+      x: a
+    }
+    deeperField {
+      x: b
+    }
+  },
+  deepField {
+    deeperField {
+      y
+    }
+  }
+}
+--- errors
+11+12+14+15
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / reports deep conflict in nested fragments
+--- text
+{
+  field {
+    ...I
+  }
+  field {
+    ...F
+  }
+}
+fragment F on T {
+  x: a
+  ...G
+}
+fragment G on T {
+  y: c
+}
+fragment I on T {
+  y: d
+  ...J
+}
+fragment J on T {
+  x: b
+}
+--- errors
+2+17+21+5+14+10
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / reports deep conflict after nested fragments
+--- text
+fragment F on T {
+  ...G
+}
+fragment G on T {
+  ...H
+}
+fragment H on T {
+  x: a
+}
+{
+  x: b
+  ...F
+}
+--- errors
+11+8
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / ignores unknown fragments
+--- text
+{
+  field
+  ...Unknown
+  ...Known
+}
+
+fragment Known on T {
+  field
+  ...OtherUnknown
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / conflicting return types which potentially overlap
+--- schema
+interface SomeBox {
+  deepBox: SomeBox
+  unrelatedField: String
+}
+
+type StringBox implements SomeBox {
+  scalar: String
+  deepBox: StringBox
+  unrelatedField: String
+  listNode: [Node]
+  listStringBox: [StringBox]
+  stringBox: StringBox
+  intBox: IntBox
+}
+
+type IntBox implements SomeBox {
+  scalar: Int
+  deepBox: IntBox
+  unrelatedField: String
+  node: Node
+  listStringBox: [StringBox]
+  stringBox: StringBox
+  intBox: IntBox
+}
+
+interface NonNullStringBox1 {
+  scalar: String!
+}
+
+type NonNullStringBox1Impl implements SomeBox & NonNullStringBox1 {
+  scalar: String!
+  unrelatedField: String
+  deepBox: SomeBox
+}
+
+interface NonNullStringBox2 {
+  scalar: String!
+}
+
+type NonNullStringBox2Impl implements SomeBox & NonNullStringBox2 {
+  scalar: String!
+  unrelatedField: String
+  deepBox: SomeBox
+}
+
+type Connection {
+  edges: [Edge]
+}
+
+type Edge {
+  node: Node
+}
+
+type Node {
+  id: ID
+  name: String
+}
+
+type Query {
+  someBox: SomeBox
+  connection: Connection
+}
+--- text
+{
+  someBox {
+    ...on IntBox {
+      scalar
+    }
+    ...on NonNullStringBox1 {
+      scalar
+    }
+  }
+}
+--- errors
+4+7
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / compatible return shapes on different return types
+--- same schema
+--- text
+{
+  someBox {
+    ... on SomeBox {
+      deepBox {
+        unrelatedField
+      }
+    }
+    ... on StringBox {
+      deepBox {
+        unrelatedField
+      }
+    }
+  }
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / disallows differing return types despite no overlap
+--- same schema
+--- text
+{
+  someBox {
+    ... on IntBox {
+      scalar
+    }
+    ... on StringBox {
+      scalar
+    }
+  }
+}
+--- errors
+4+7
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / does not compare subfields after a response-type conflict
+--- same schema
+--- text
+{
+  someBox {
+    ... on StringBox {
+      parent: listNode { value: name }
+    }
+    ... on IntBox {
+      parent: node { value: id }
+    }
+  }
+}
+--- errors
+4+7
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / reports correctly when a non-exclusive follows an exclusive
+--- same schema
+--- text
+{
+  someBox {
+    ... on IntBox {
+      deepBox {
+        ...X
+      }
+    }
+  }
+  someBox {
+    ... on StringBox {
+      deepBox {
+        ...Y
+      }
+    }
+  }
+  memoed: someBox {
+    ... on IntBox {
+      deepBox {
+        ...X
+      }
+    }
+  }
+  memoed: someBox {
+    ... on StringBox {
+      deepBox {
+        ...Y
+      }
+    }
+  }
+  other: someBox {
+    ...X
+  }
+  other: someBox {
+    ...Y
+  }
+}
+fragment X on SomeBox {
+  scalar
+}
+fragment Y on SomeBox {
+  scalar: unrelatedField
+}
+--- errors
+30+38+33+41
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / disallows differing return type nullability despite no overlap
+--- same schema
+--- text
+{
+  someBox {
+    ... on NonNullStringBox1 {
+      scalar
+    }
+    ... on StringBox {
+      scalar
+    }
+  }
+}
+--- errors
+4+7
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / disallows differing return type list despite no overlap
+--- same schema
+--- text
+{
+  someBox {
+    ... on IntBox {
+      box: listStringBox {
+        scalar
+      }
+    }
+    ... on StringBox {
+      box: stringBox {
+        scalar
+      }
+    }
+  }
+}
+--- errors
+4+9
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / disallows differing return type list despite no overlap
+--- same schema
+--- text
+{
+  someBox {
+    ... on IntBox {
+      box: stringBox {
+        scalar
+      }
+    }
+    ... on StringBox {
+      box: listStringBox {
+        scalar
+      }
+    }
+  }
+}
+--- errors
+4+9
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / disallows differing subfields
+--- same schema
+--- text
+{
+  someBox {
+    ... on IntBox {
+      box: stringBox {
+        val: scalar
+        val: unrelatedField
+      }
+    }
+    ... on StringBox {
+      box: stringBox {
+        val: scalar
+      }
+    }
+  }
+}
+--- errors
+5+6
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / disallows differing deep return types despite no overlap
+--- same schema
+--- text
+{
+  someBox {
+    ... on IntBox {
+      box: stringBox {
+        scalar
+      }
+    }
+    ... on StringBox {
+      box: intBox {
+        scalar
+      }
+    }
+  }
+}
+--- errors
+4+5+9+10
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / allows non-conflicting overlapping types
+--- same schema
+--- text
+{
+  someBox {
+    ... on IntBox {
+      scalar: unrelatedField
+    }
+    ... on StringBox {
+      scalar
+    }
+  }
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / same wrapped scalar return types
+--- same schema
+--- text
+{
+  someBox {
+    ...on NonNullStringBox1 {
+      scalar
+    }
+    ...on NonNullStringBox2 {
+      scalar
+    }
+  }
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / allows inline fragments without type condition
+--- same schema
+--- text
+{
+  a
+  ... {
+    a
+  }
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / compares deep types including list
+--- same schema
+--- text
+{
+  connection {
+    ...edgeID
+    edges {
+      node {
+        id: name
+      }
+    }
+  }
+}
+
+fragment edgeID on Connection {
+  edges {
+    node {
+      id
+    }
+  }
+}
+--- errors
+4+5+6+13+14+15
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / ignores unknown types
+--- same schema
+--- text
+{
+  someBox {
+    ...on UnknownType {
+      scalar
+    }
+    ...on NonNullStringBox2 {
+      scalar
+    }
+  }
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / return types must be unambiguous / works for field names that are JS keywords
+--- schema
+type Foo {
+  constructor: String
+}
+
+type Query {
+  foo: Foo
+}
+--- text
+{
+  foo {
+    constructor
+  }
+}
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / does not infinite loop on recursive fragment
+--- text
+{
+  ...fragA
+}
+
+fragment fragA on Human { name, relatives { name, ...fragA } }
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / does not infinite loop on immediately recursive fragment
+--- text
+{
+  ...fragA
+}
+
+fragment fragA on Human { name, ...fragA }
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / does not infinite loop on recursive fragment with a field named after fragment
+--- text
+{
+  ...fragA
+  fragA
+}
+
+fragment fragA on Query { ...fragA }
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / finds invalid cases even with field named after fragment
+--- text
+{
+  fragA
+  ...fragA
+}
+
+fragment fragA on Type {
+  fragA: b
+}
+--- errors
+2+7
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / does not infinite loop on transitively recursive fragment
+--- text
+{
+  ...fragA
+  fragB
+}
+
+fragment fragA on Human { name, ...fragB }
+fragment fragB on Human { name, ...fragC }
+fragment fragC on Human { name, ...fragA }
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / finds invalid case even with immediately recursive fragment
+--- text
+fragment sameAliasesWithDifferentFieldTargets on Dog {
+  ...sameAliasesWithDifferentFieldTargets
+  fido: name
+  fido: nickname
+}
+--- errors
+3+4
+
+=== OverlappingFieldsCanBeMergedRule / Overlapping fields can be merged / does not infinite loop on recursive fragments separated by fields
+--- text
+{
+  ...fragA
+  ...fragB
+}
+
+fragment fragA on T {
+  x {
+    ...fragA
+    x {
+      ...fragA
+    }
+  }
+}
+
+fragment fragB on T {
+  x {
+    ...fragB
+    x {
+      ...fragB
+    }
+  }
+}
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / of the same object
+--- schema
+interface Being {
+  name: String
+}
+
+interface Pet implements Being {
+  name: String
+}
+
+type Dog implements Being & Pet {
+  name: String
+  barkVolume: Int
+}
+
+type Cat implements Being & Pet {
+  name: String
+  meowVolume: Int
+}
+
+union CatOrDog = Cat | Dog
+
+interface Intelligent {
+  iq: Int
+}
+
+type Human implements Being & Intelligent {
+  name: String
+  pets: [Pet]
+  iq: Int
+}
+
+type Alien implements Being & Intelligent {
+  name: String
+  iq: Int
+}
+
+union DogOrHuman = Dog | Human
+
+union HumanOrAlien = Human | Alien
+
+type Query {
+  catOrDog: CatOrDog
+  dogOrHuman: DogOrHuman
+  humanOrAlien: HumanOrAlien
+}
+--- text
+fragment objectWithinObject on Dog { ...dogFragment }
+fragment dogFragment on Dog { barkVolume }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / of the same object with inline fragment
+--- same schema
+--- text
+fragment objectWithinObjectAnon on Dog { ... on Dog { barkVolume } }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / object into an implemented interface
+--- same schema
+--- text
+fragment objectWithinInterface on Pet { ...dogFragment }
+fragment dogFragment on Dog { barkVolume }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / object into containing union
+--- same schema
+--- text
+fragment objectWithinUnion on CatOrDog { ...dogFragment }
+fragment dogFragment on Dog { barkVolume }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / union into contained object
+--- same schema
+--- text
+fragment unionWithinObject on Dog { ...catOrDogFragment }
+fragment catOrDogFragment on CatOrDog { __typename }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / union into overlapping interface
+--- same schema
+--- text
+fragment unionWithinInterface on Pet { ...catOrDogFragment }
+fragment catOrDogFragment on CatOrDog { __typename }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / union into overlapping union
+--- same schema
+--- text
+fragment unionWithinUnion on DogOrHuman { ...catOrDogFragment }
+fragment catOrDogFragment on CatOrDog { __typename }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / interface into implemented object
+--- same schema
+--- text
+fragment interfaceWithinObject on Dog { ...petFragment }
+fragment petFragment on Pet { name }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / interface into overlapping interface
+--- same schema
+--- text
+fragment interfaceWithinInterface on Pet { ...beingFragment }
+fragment beingFragment on Being { name }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / interface into overlapping interface in inline fragment
+--- same schema
+--- text
+fragment interfaceWithinInterface on Pet { ... on Being { name } }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / interface into overlapping union
+--- same schema
+--- text
+fragment interfaceWithinUnion on CatOrDog { ...petFragment }
+fragment petFragment on Pet { name }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / ignores incorrect type (caught by FragmentsOnCompositeTypesRule)
+--- same schema
+--- text
+fragment petFragment on Pet { ...badInADifferentWay }
+fragment badInADifferentWay on String { name }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / ignores unknown fragments (caught by KnownFragmentNamesRule)
+--- same schema
+--- text
+fragment petFragment on Pet { ...UnknownFragment }
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / different object into object
+--- same schema
+--- text
+fragment invalidObjectWithinObject on Cat { ...dogFragment }
+fragment dogFragment on Dog { barkVolume }
+--- errors
+1
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / different object into object in inline fragment
+--- same schema
+--- text
+fragment invalidObjectWithinObjectAnon on Cat {
+  ... on Dog { barkVolume }
+}
+--- errors
+2
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / object into not implementing interface
+--- same schema
+--- text
+fragment invalidObjectWithinInterface on Pet { ...humanFragment }
+fragment humanFragment on Human { pets { name } }
+--- errors
+1
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / object into not containing union
+--- same schema
+--- text
+fragment invalidObjectWithinUnion on CatOrDog { ...humanFragment }
+fragment humanFragment on Human { pets { name } }
+--- errors
+1
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / union into not contained object
+--- same schema
+--- text
+fragment invalidUnionWithinObject on Human { ...catOrDogFragment }
+fragment catOrDogFragment on CatOrDog { __typename }
+--- errors
+1
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / union into non overlapping interface
+--- same schema
+--- text
+fragment invalidUnionWithinInterface on Pet { ...humanOrAlienFragment }
+fragment humanOrAlienFragment on HumanOrAlien { __typename }
+--- errors
+1
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / union into non overlapping union
+--- same schema
+--- text
+fragment invalidUnionWithinUnion on CatOrDog { ...humanOrAlienFragment }
+fragment humanOrAlienFragment on HumanOrAlien { __typename }
+--- errors
+1
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / interface into non implementing object
+--- same schema
+--- text
+fragment invalidInterfaceWithinObject on Cat { ...intelligentFragment }
+fragment intelligentFragment on Intelligent { iq }
+--- errors
+1
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / interface into non overlapping interface
+--- same schema
+--- text
+fragment invalidInterfaceWithinInterface on Pet {
+  ...intelligentFragment
+}
+fragment intelligentFragment on Intelligent { iq }
+--- errors
+2
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / interface into non overlapping interface in inline fragment
+--- same schema
+--- text
+fragment invalidInterfaceWithinInterfaceAnon on Pet {
+  ...on Intelligent { iq }
+}
+--- errors
+2
+
+=== PossibleFragmentSpreadsRule / Possible fragment spreads / interface into non overlapping union
+--- same schema
+--- text
+fragment invalidInterfaceWithinUnion on HumanOrAlien { ...petFragment }
+fragment petFragment on Pet { name }
+--- errors
+1
+
+=== UniqueArgumentNamesRule / Unique argument names / no arguments on field
+--- text
+{
+  field
+}
+
+=== UniqueArgumentNamesRule / Unique argument names / no arguments on directive
+--- text
+{
+  field @directive
+}
+
+=== UniqueArgumentNamesRule / Unique argument names / argument on field
+--- text
+{
+  field(arg: "value")
+}
+
+=== UniqueArgumentNamesRule / Unique argument names / argument on directive
+--- text
+{
+  field @directive(arg: "value")
+}
+
+=== UniqueArgumentNamesRule / Unique argument names / same argument on two fields
+--- text
+{
+  one: field(arg: "value")
+  two: field(arg: "value")
+}
+
+=== UniqueArgumentNamesRule / Unique argument names / same argument on field and directive
+--- text
+{
+  field(arg: "value") @directive(arg: "value")
+}
+
+=== UniqueArgumentNamesRule / Unique argument names / same argument on two directives
+--- text
+{
+  field @directive1(arg: "value") @directive2(arg: "value")
+}
+
+=== UniqueArgumentNamesRule / Unique argument names / multiple field arguments
+--- text
+{
+  field(arg1: "value", arg2: "value", arg3: "value")
+}
+
+=== UniqueArgumentNamesRule / Unique argument names / multiple directive arguments
+--- text
+{
+  field @directive(arg1: "value", arg2: "value", arg3: "value")
+}
+
+=== UniqueArgumentNamesRule / Unique argument names / duplicate field arguments
+--- text
+{
+  field(arg1: "value", arg1: "value")
+}
+--- errors
+2+2
+
+=== UniqueArgumentNamesRule / Unique argument names / many duplicate field arguments
+--- text
+{
+  field(arg1: "value", arg1: "value", arg1: "value")
+}
+--- errors
+2+2+2
+
+=== UniqueArgumentNamesRule / Unique argument names / duplicate directive arguments
+--- text
+{
+  field @directive(arg1: "value", arg1: "value")
+}
+--- errors
+2+2
+
+=== UniqueArgumentNamesRule / Unique argument names / many duplicate directive arguments
+--- text
+{
+  field @directive(arg1: "value", arg1: "value", arg1: "value")
+}
+--- errors
+2+2+2
+
+=== KnownFragmentNamesRule / Known fragment names / known fragment names are valid
+--- text
+{
+  human(id: 4) {
+    ...HumanFields1
+    ... on Human {
+      ...HumanFields2
+    }
+    ... {
+      name
+    }
+  }
+}
+fragment HumanFields1 on Human {
+  name
+  ...HumanFields3
+}
+fragment HumanFields2 on Human {
+  name
+}
+fragment HumanFields3 on Human {
+  name
+}
+
+=== KnownFragmentNamesRule / Known fragment names / unknown fragment names are invalid
+--- text
+{
+  human(id: 4) {
+    ...UnknownFragment1
+    ... on Human {
+      ...UnknownFragment2
+    }
+  }
+}
+fragment HumanFields on Human {
+  name
+  ...UnknownFragment3
+}
+--- errors
+3 5 11
+
+=== UniqueDirectiveNamesRule / Unique directive names / no directive
+--- sdl
+--- text
+type Foo
+
+=== UniqueDirectiveNamesRule / Unique directive names / one directive
+--- sdl
+--- text
+directive @foo on SCHEMA
+
+=== UniqueDirectiveNamesRule / Unique directive names / many directives
+--- sdl
+--- text
+directive @foo on SCHEMA
+directive @bar on SCHEMA
+directive @baz on SCHEMA
+
+=== UniqueDirectiveNamesRule / Unique directive names / directive and non-directive definitions named the same
+--- sdl
+--- text
+query foo { __typename }
+fragment foo on foo { __typename }
+type foo
+
+directive @foo on SCHEMA
+
+=== UniqueDirectiveNamesRule / Unique directive names / directives named the same
+--- sdl
+--- text
+directive @foo on SCHEMA
+
+directive @foo on SCHEMA
+--- errors
+1+3
+
+=== UniqueDirectiveNamesRule / Unique directive names / adding new directive to existing schema
+--- sdl
+directive @foo on SCHEMA
+--- text
+directive @bar on SCHEMA
+
+=== UniqueDirectiveNamesRule / Unique directive names / adding new directive with standard name to existing schema
+--- sdl
+type foo
+--- text
+directive @skip on SCHEMA
+--- errors
+1
+
+=== UniqueDirectiveNamesRule / Unique directive names / adding new directive to existing schema with same-named type
+--- same sdl
+--- text
+directive @foo on SCHEMA
+
+=== UniqueDirectiveNamesRule / Unique directive names / adding conflicting directives to existing schema
+--- sdl
+directive @foo on SCHEMA
+--- text
+directive @foo on SCHEMA
+--- errors
+1
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated fields / ignores fields that are not deprecated
+--- schema
+type Query {
+  normalField: String
+  deprecatedField: String @deprecated(reason: "Some field reason.")
+}
+--- text
+{
+  normalField
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated fields / ignores unknown fields
+--- same schema
+--- text
+{
+  unknownField
+}
+
+fragment UnknownFragment on UnknownType {
+  deprecatedField
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated fields / reports error when a deprecated field is selected
+--- same schema
+--- text
+{
+  deprecatedField
+}
+
+fragment QueryFragment on Query {
+  deprecatedField
+}
+--- errors
+2 6
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated arguments on fields / ignores arguments that are not deprecated
+--- schema
+type Query {
+  someField(normalArg: String, deprecatedArg: String @deprecated(reason: "Some arg reason.")): String
+}
+--- text
+{
+  normalField(normalArg: "")
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated arguments on fields / ignores unknown arguments
+--- same schema
+--- text
+{
+  someField(unknownArg: "")
+  unknownField(deprecatedArg: "")
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated arguments on fields / reports error when a deprecated argument is used
+--- same schema
+--- text
+{
+  someField(deprecatedArg: "")
+}
+--- errors
+2
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated arguments on directives / ignores arguments that are not deprecated
+--- schema
+directive @someDirective(normalArg: String, deprecatedArg: String @deprecated(reason: "Some arg reason.")) on FIELD
+
+type Query {
+  someField: String
+}
+--- text
+{
+  someField @someDirective(normalArg: "")
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated arguments on directives / ignores unknown arguments
+--- same schema
+--- text
+{
+  someField @someDirective(unknownArg: "")
+  someField @unknownDirective(deprecatedArg: "")
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated arguments on directives / reports error when a deprecated argument is used
+--- same schema
+--- text
+{
+  someField @someDirective(deprecatedArg: "")
+}
+--- errors
+2
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated input fields / ignores input fields that are not deprecated
+--- schema
+directive @someDirective(someArg: InputType) on FIELD
+
+input InputType {
+  normalField: String
+  deprecatedField: String @deprecated(reason: "Some input field reason.")
+}
+
+type Query {
+  someField(someArg: InputType): String
+}
+--- text
+{
+  someField(
+    someArg: { normalField: "" }
+  ) @someDirective(someArg: { normalField: "" })
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated input fields / ignores unknown input fields
+--- same schema
+--- text
+{
+  someField(
+    someArg: { unknownField: "" }
+  )
+
+  someField(
+    unknownArg: { unknownField: "" }
+  )
+
+  unknownField(
+    unknownArg: { unknownField: "" }
+  )
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated input fields / reports error when a deprecated input field is used
+--- same schema
+--- text
+{
+  someField(
+    someArg: { deprecatedField: "" }
+  ) @someDirective(someArg: { deprecatedField: "" })
+}
+--- errors
+3 4
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated enum values / ignores enum values that are not deprecated
+--- schema
+enum EnumType {
+  NORMAL_VALUE
+  DEPRECATED_VALUE @deprecated(reason: "Some enum reason.")
+}
+
+type Query {
+  someField(enumArg: EnumType): String
+}
+--- text
+{
+  normalField(enumArg: NORMAL_VALUE)
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated enum values / ignores unknown enum values
+--- same schema
+--- text
+query (
+  $unknownValue: EnumType = UNKNOWN_VALUE
+  $unknownType: UnknownType = UNKNOWN_VALUE
+) {
+  someField(enumArg: UNKNOWN_VALUE)
+  someField(unknownArg: UNKNOWN_VALUE)
+  unknownField(unknownArg: UNKNOWN_VALUE)
+}
+
+fragment SomeFragment on Query {
+  someField(enumArg: UNKNOWN_VALUE)
+}
+
+=== NoDeprecatedCustomRule / no deprecated / no deprecated enum values / reports error when a deprecated enum value is used
+--- same schema
+--- text
+query (
+  $variable: EnumType = DEPRECATED_VALUE
+) {
+  someField(enumArg: DEPRECATED_VALUE)
+}
+--- errors
+2 4
+
+=== UniqueInputFieldNamesRule / Unique input field names / input object with fields
+--- text
+{
+  field(arg: { f: true })
+}
+
+=== UniqueInputFieldNamesRule / Unique input field names / same input object within two args
+--- text
+{
+  field(arg1: { f: true }, arg2: { f: true })
+}
+
+=== UniqueInputFieldNamesRule / Unique input field names / multiple input object fields
+--- text
+{
+  field(arg: { f1: "value", f2: "value", f3: "value" })
+}
+
+=== UniqueInputFieldNamesRule / Unique input field names / allows for nested input objects with similar fields
+--- text
+{
+  field(arg: {
+    deep: {
+      deep: {
+        id: 1
+      }
+      id: 1
+    }
+    id: 1
+  })
+}
+
+=== UniqueInputFieldNamesRule / Unique input field names / duplicate input object fields
+--- text
+{
+  field(arg: { f1: "value", f1: "value" })
+}
+--- errors
+2+2
+
+=== UniqueInputFieldNamesRule / Unique input field names / many duplicate input object fields
+--- text
+{
+  field(arg: { f1: "value", f1: "value", f1: "value" })
+}
+--- errors
+2+2 2+2
+
+=== UniqueInputFieldNamesRule / Unique input field names / nested duplicate input object fields
+--- text
+{
+  field(arg: { f1: {f2: "value", f2: "value" }})
+}
+--- errors
+2+2
+
+=== UniqueArgumentDefinitionNamesRule / Unique argument definition names / no args
+--- sdl
+--- text
+type SomeObject {
+  someField: String
+}
+
+interface SomeInterface {
+  someField: String
+}
+
+directive @someDirective on QUERY
+
+=== UniqueArgumentDefinitionNamesRule / Unique argument definition names / one argument
+--- sdl
+--- text
+type SomeObject {
+  someField(foo: String): String
+}
+
+interface SomeInterface {
+  someField(foo: String): String
+}
+
+extend type SomeObject {
+  anotherField(foo: String): String
+}
+
+extend interface SomeInterface {
+  anotherField(foo: String): String
+}
+
+directive @someDirective(foo: String) on QUERY
+
+=== UniqueArgumentDefinitionNamesRule / Unique argument definition names / multiple arguments
+--- sdl
+--- text
+type SomeObject {
+  someField(
+    foo: String
+    bar: String
+  ): String
+}
+
+interface SomeInterface {
+  someField(
+    foo: String
+    bar: String
+  ): String
+}
+
+extend type SomeObject {
+  anotherField(
+    foo: String
+    bar: String
+  ): String
+}
+
+extend interface SomeInterface {
+  anotherField(
+    foo: String
+    bar: String
+  ): String
+}
+
+directive @someDirective(
+  foo: String
+  bar: String
+) on QUERY
+
+=== UniqueArgumentDefinitionNamesRule / Unique argument definition names / duplicating arguments
+--- sdl
+--- text
+type SomeObject {
+  someField(
+    foo: String
+    bar: String
+    foo: String
+  ): String
+}
+
+interface SomeInterface {
+  someField(
+    foo: String
+    bar: String
+    foo: String
+  ): String
+}
+
+extend type SomeObject {
+  anotherField(
+    foo: String
+    bar: String
+    bar: String
+  ): String
+}
+
+extend interface SomeInterface {
+  anotherField(
+    bar: String
+    foo: String
+    foo: String
+  ): String
+}
+
+directive @someDirective(
+  foo: String
+  bar: String
+  foo: String
+) on QUERY
+--- errors
+3+5 11+13 20+21 28+29 34+36
+
+=== PossibleTypeExtensionsRule / Possible type extensions / no extensions
+--- sdl
+--- text
+scalar FooScalar
+type FooObject
+interface FooInterface
+union FooUnion
+enum FooEnum
+input FooInputObject
+
+=== PossibleTypeExtensionsRule / Possible type extensions / one extension per type
+--- sdl
+--- text
+scalar FooScalar
+type FooObject
+interface FooInterface
+union FooUnion
+enum FooEnum
+input FooInputObject
+
+extend scalar FooScalar @dummy
+extend type FooObject @dummy
+extend interface FooInterface @dummy
+extend union FooUnion @dummy
+extend enum FooEnum @dummy
+extend input FooInputObject @dummy
+
+=== PossibleTypeExtensionsRule / Possible type extensions / many extensions per type
+--- sdl
+--- text
+scalar FooScalar
+type FooObject
+interface FooInterface
+union FooUnion
+enum FooEnum
+input FooInputObject
+
+extend scalar FooScalar @dummy
+extend type FooObject @dummy
+extend interface FooInterface @dummy
+extend union FooUnion @dummy
+extend enum FooEnum @dummy
+extend input FooInputObject @dummy
+
+extend scalar FooScalar @dummy
+extend type FooObject @dummy
+extend interface FooInterface @dummy
+extend union FooUnion @dummy
+extend enum FooEnum @dummy
+extend input FooInputObject @dummy
+
+=== PossibleTypeExtensionsRule / Possible type extensions / extending unknown type
+--- sdl
+--- text
+type Known
+
+extend scalar Unknown @dummy
+extend type Unknown @dummy
+extend interface Unknown @dummy
+extend union Unknown @dummy
+extend enum Unknown @dummy
+extend input Unknown @dummy
+--- errors
+3 4 5 6 7 8
+
+=== PossibleTypeExtensionsRule / Possible type extensions / does not consider non-type definitions
+--- sdl
+--- text
+query Foo { __typename }
+fragment Foo on Query { __typename }
+directive @Foo on SCHEMA
+
+extend scalar Foo @dummy
+extend type Foo @dummy
+extend interface Foo @dummy
+extend union Foo @dummy
+extend enum Foo @dummy
+extend input Foo @dummy
+--- errors
+5 6 7 8 9 10
+
+=== PossibleTypeExtensionsRule / Possible type extensions / extending with different kinds
+--- sdl
+--- text
+scalar FooScalar
+type FooObject
+interface FooInterface
+union FooUnion
+enum FooEnum
+input FooInputObject
+
+extend type FooScalar @dummy
+extend interface FooObject @dummy
+extend union FooInterface @dummy
+extend enum FooUnion @dummy
+extend input FooEnum @dummy
+extend scalar FooInputObject @dummy
+--- errors
+1+8 2+9 3+10 4+11 5+12 6+13
+
+=== PossibleTypeExtensionsRule / Possible type extensions / extending types within existing schema
+--- sdl
+scalar FooScalar
+
+type FooObject
+
+interface FooInterface
+
+union FooUnion
+
+enum FooEnum
+
+input FooInputObject
+--- text
+extend scalar FooScalar @dummy
+extend type FooObject @dummy
+extend interface FooInterface @dummy
+extend union FooUnion @dummy
+extend enum FooEnum @dummy
+extend input FooInputObject @dummy
+
+=== PossibleTypeExtensionsRule / Possible type extensions / extending unknown types within existing schema
+--- sdl
+type Known
+--- text
+extend scalar Unknown @dummy
+extend type Unknown @dummy
+extend interface Unknown @dummy
+extend union Unknown @dummy
+extend enum Unknown @dummy
+extend input Unknown @dummy
+--- errors
+1 2 3 4 5 6
+
+=== PossibleTypeExtensionsRule / Possible type extensions / extending types with different kinds within existing schema
+--- sdl
+scalar FooScalar
+
+type FooObject
+
+interface FooInterface
+
+union FooUnion
+
+enum FooEnum
+
+input FooInputObject
+--- text
+extend type FooScalar @dummy
+extend interface FooObject @dummy
+extend union FooInterface @dummy
+extend enum FooUnion @dummy
+extend input FooEnum @dummy
+extend scalar FooInputObject @dummy
+--- errors
+1 2 3 4 5 6
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / no directives
+--- schema
+schema {
+  query: QueryRoot
+}
+
+directive @onField on FIELD
+
+directive @directive on FIELD | FRAGMENT_DEFINITION
+
+directive @directiveA on FIELD | FRAGMENT_DEFINITION
+
+directive @directiveB on FIELD | FRAGMENT_DEFINITION
+
+directive @repeatable repeatable on FIELD | FRAGMENT_DEFINITION
+
+interface Mammal {
+  mother: Mammal
+  father: Mammal
+}
+
+interface Pet {
+  name(surname: Boolean): String
+}
+
+interface Canine implements Mammal {
+  name(surname: Boolean): String
+  mother: Canine
+  father: Canine
+}
+
+enum DogCommand {
+  SIT
+  HEEL
+  DOWN
+}
+
+scalar GeoPoint
+
+type Dog implements Pet & Mammal & Canine {
+  name(surname: Boolean): String
+  nickname: String
+  barkVolume: Int
+  barks: Boolean
+  doesKnowCommand(dogCommand: DogCommand): Boolean
+  isHouseTrained(atOtherHomes: Boolean = true): Boolean
+  isAtLocation(x: Int, y: Int): Boolean
+  distanceFrom(loc: GeoPoint): Float
+  mother: Dog
+  father: Dog
+}
+
+type Cat implements Pet {
+  name(surname: Boolean): String
+  nickname: String
+  meows: Boolean
+  meowsVolume: Int
+  furColor: FurColor
+}
+
+union CatOrDog = Cat | Dog
+
+type Human {
+  name(surname: Boolean): String
+  pets: [Pet]
+  relatives: [Human]!
+}
+
+enum FurColor {
+  BROWN
+  BLACK
+  TAN
+  SPOTTED
+  NO_FUR
+  UNKNOWN
+}
+
+input ComplexInput {
+  requiredField: Boolean!
+  nonNullField: Boolean! = false
+  intField: Int
+  stringField: String
+  booleanField: Boolean
+  stringListField: [String]
+}
+
+input OneOfInput @oneOf {
+  stringField: String
+  intField: Int
+}
+
+type ComplicatedArgs {
+  intArgField(intArg: Int): String
+  nonNullIntArgField(nonNullIntArg: Int!): String
+  stringArgField(stringArg: String): String
+  booleanArgField(booleanArg: Boolean): String
+  enumArgField(enumArg: FurColor): String
+  floatArgField(floatArg: Float): String
+  idArgField(idArg: ID): String
+  stringListArgField(stringListArg: [String]): String
+  stringListNonNullArgField(stringListNonNullArg: [String!]): String
+  complexArgField(complexArg: ComplexInput): String
+  oneOfArgField(oneOfArg: OneOfInput): String
+  multipleReqs(req1: Int!, req2: Int!): String
+  nonNullFieldWithDefault(arg: Int! = 0): String
+  multipleOpts(opt1: Int = 0, opt2: Int = 0): String
+  multipleOptAndReq(req1: Int!, req2: Int!, opt1: Int = 0, opt2: Int = 0): String
+}
+
+type QueryRoot {
+  human(id: ID): Human
+  dog: Dog
+  cat: Cat
+  pet: Pet
+  catOrDog: CatOrDog
+  complicatedArgs: ComplicatedArgs
+}
+--- text
+fragment Test on Type {
+  field
+}
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / unique directives in different locations
+--- same schema
+--- text
+fragment Test on Type @directiveA {
+  field @directiveB
+}
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / unique directives in same locations
+--- same schema
+--- text
+fragment Test on Type @directiveA @directiveB {
+  field @directiveA @directiveB
+}
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / same directives in different locations
+--- same schema
+--- text
+fragment Test on Type @directiveA {
+  field @directiveA
+}
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / same directives in similar locations
+--- same schema
+--- text
+fragment Test on Type {
+  field @directive
+  field @directive
+}
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / repeatable directives in same location
+--- same schema
+--- text
+fragment Test on Type @repeatable @repeatable {
+  field @repeatable @repeatable
+}
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / unknown directives must be ignored
+--- same schema
+--- text
+type Test @unknown @unknown {
+  field: String! @unknown @unknown
+}
+
+extend type Test @unknown {
+  anotherField: String!
+}
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives in one location
+--- same schema
+--- text
+fragment Test on Type {
+  field @directive @directive
+}
+--- errors
+2+2
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / many duplicate directives in one location
+--- same schema
+--- text
+fragment Test on Type {
+  field @directive @directive @directive
+}
+--- errors
+2+2 2+2
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / different duplicate directives in one location
+--- same schema
+--- text
+fragment Test on Type {
+  field @directiveA @directiveB @directiveA @directiveB
+}
+--- errors
+2+2 2+2
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives in many locations
+--- same schema
+--- text
+fragment Test on Type @directive @directive {
+  field @directive @directive
+}
+--- errors
+1+1 2+2
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives on SDL definitions
+--- sdl
+--- text
+directive @nonRepeatable on
+  SCHEMA | SCALAR | OBJECT | INTERFACE | UNION | INPUT_OBJECT
+
+schema @nonRepeatable @nonRepeatable { query: Dummy }
+
+scalar TestScalar @nonRepeatable @nonRepeatable
+type TestObject @nonRepeatable @nonRepeatable
+interface TestInterface @nonRepeatable @nonRepeatable
+union TestUnion @nonRepeatable @nonRepeatable
+input TestInput @nonRepeatable @nonRepeatable
+--- errors
+4+4 6+6 7+7 8+8 9+9 10+10
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives on SDL extensions
+--- sdl
+--- text
+directive @nonRepeatable on
+  SCHEMA | SCALAR | OBJECT | INTERFACE | UNION | INPUT_OBJECT
+
+extend schema @nonRepeatable @nonRepeatable
+
+extend scalar TestScalar @nonRepeatable @nonRepeatable
+extend type TestObject @nonRepeatable @nonRepeatable
+extend interface TestInterface @nonRepeatable @nonRepeatable
+extend union TestUnion @nonRepeatable @nonRepeatable
+extend input TestInput @nonRepeatable @nonRepeatable
+--- errors
+4+4 6+6 7+7 8+8 9+9 10+10
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives between SDL definitions and extensions
+--- sdl
+--- text
+directive @nonRepeatable on SCHEMA
+
+schema @nonRepeatable { query: Dummy }
+extend schema @nonRepeatable
+--- errors
+3+4
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives between SDL definitions and extensions
+--- sdl
+--- text
+directive @nonRepeatable on SCALAR
+
+scalar TestScalar @nonRepeatable
+extend scalar TestScalar @nonRepeatable
+scalar TestScalar @nonRepeatable
+--- errors
+3+4 3+5
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives between SDL definitions and extensions
+--- sdl
+--- text
+directive @nonRepeatable on OBJECT
+
+extend type TestObject @nonRepeatable
+type TestObject @nonRepeatable
+extend type TestObject @nonRepeatable
+--- errors
+3+4 3+5
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives on directive definitions
+--- sdl
+--- text
+directive @nonRepeatable on DIRECTIVE_DEFINITION
+
+directive @testDirective @nonRepeatable @nonRepeatable on FIELD_DEFINITION
+--- errors
+3+3
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives on directive extensions
+--- sdl
+--- text
+directive @nonRepeatable on DIRECTIVE_DEFINITION
+
+extend directive @testDirective @nonRepeatable @nonRepeatable
+--- errors
+3+3
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives between directive definitions and extensions
+--- sdl
+--- text
+directive @nonRepeatable on DIRECTIVE_DEFINITION
+
+directive @testDirective @nonRepeatable on FIELD_DEFINITION
+extend directive @testDirective @nonRepeatable
+--- errors
+3+4
+
+=== UniqueDirectivesPerLocationRule / Directives Are Unique Per Location / duplicate directives between directive extensions
+--- sdl
+--- text
+directive @nonRepeatable on DIRECTIVE_DEFINITION
+
+extend directive @testDirective @nonRepeatable
+extend directive @testDirective @nonRepeatable
+--- errors
+3+4
+
+=== NoFragmentCyclesRule / No circular fragment spreads / single reference is valid
+--- text
+fragment fragA on Dog { ...fragB }
+fragment fragB on Dog { name }
+
+=== NoFragmentCyclesRule / No circular fragment spreads / spreading twice is not circular
+--- text
+fragment fragA on Dog { ...fragB, ...fragB }
+fragment fragB on Dog { name }
+
+=== NoFragmentCyclesRule / No circular fragment spreads / spreading twice indirectly is not circular
+--- text
+fragment fragA on Dog { ...fragB, ...fragC }
+fragment fragB on Dog { ...fragC }
+fragment fragC on Dog { name }
+
+=== NoFragmentCyclesRule / No circular fragment spreads / double spread within abstract types
+--- text
+fragment nameFragment on Pet {
+  ... on Dog { name }
+  ... on Cat { name }
+}
+
+fragment spreadsInAnon on Pet {
+  ... on Dog { ...nameFragment }
+  ... on Cat { ...nameFragment }
+}
+
+=== NoFragmentCyclesRule / No circular fragment spreads / does not false positive on unknown fragment
+--- text
+fragment nameFragment on Pet {
+  ...UnknownFragment
+}
+
+=== NoFragmentCyclesRule / No circular fragment spreads / spreading recursively within field fails
+--- text
+fragment fragA on Human { relatives { ...fragA } },
+--- errors
+1
+
+=== NoFragmentCyclesRule / No circular fragment spreads / no spreading itself directly
+--- text
+fragment fragA on Dog { ...fragA }
+--- errors
+1
+
+=== NoFragmentCyclesRule / No circular fragment spreads / no spreading itself directly within inline fragment
+--- text
+fragment fragA on Pet {
+  ... on Dog {
+    ...fragA
+  }
+}
+--- errors
+3
+
+=== NoFragmentCyclesRule / No circular fragment spreads / no spreading itself indirectly
+--- text
+fragment fragA on Dog { ...fragB }
+fragment fragB on Dog { ...fragA }
+--- errors
+1+2
+
+=== NoFragmentCyclesRule / No circular fragment spreads / no spreading itself indirectly reports opposite order
+--- text
+fragment fragB on Dog { ...fragA }
+fragment fragA on Dog { ...fragB }
+--- errors
+1+2
+
+=== NoFragmentCyclesRule / No circular fragment spreads / no spreading itself indirectly within inline fragment
+--- text
+fragment fragA on Pet {
+  ... on Dog {
+    ...fragB
+  }
+}
+fragment fragB on Pet {
+  ... on Dog {
+    ...fragA
+  }
+}
+--- errors
+3+8
+
+=== NoFragmentCyclesRule / No circular fragment spreads / no spreading itself deeply
+--- text
+fragment fragA on Dog { ...fragB }
+fragment fragB on Dog { ...fragC }
+fragment fragC on Dog { ...fragO }
+fragment fragX on Dog { ...fragY }
+fragment fragY on Dog { ...fragZ }
+fragment fragZ on Dog { ...fragO }
+fragment fragO on Dog { ...fragP }
+fragment fragP on Dog { ...fragA, ...fragX }
+--- errors
+1+2+3+7+8 7+8+4+5+6
+
+=== NoFragmentCyclesRule / No circular fragment spreads / no spreading itself deeply two paths
+--- text
+fragment fragA on Dog { ...fragB, ...fragC }
+fragment fragB on Dog { ...fragA }
+fragment fragC on Dog { ...fragA }
+--- errors
+1+2 1+3
+
+=== NoFragmentCyclesRule / No circular fragment spreads / no spreading itself deeply two paths -- alt traverse order
+--- text
+fragment fragA on Dog { ...fragC }
+fragment fragB on Dog { ...fragC }
+fragment fragC on Dog { ...fragA, ...fragB }
+--- errors
+1+3 3+2
+
+=== NoFragmentCyclesRule / No circular fragment spreads / no spreading itself deeply and immediately
+--- text
+fragment fragA on Dog { ...fragB }
+fragment fragB on Dog { ...fragB, ...fragC }
+fragment fragC on Dog { ...fragA, ...fragB }
+--- errors
+2 1+2+3 2+3
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / object is valid fragment type
+--- text
+fragment validFragment on Dog {
+  barks
+}
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / interface is valid fragment type
+--- text
+fragment validFragment on Pet {
+  name
+}
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / object is valid inline fragment type
+--- text
+fragment validFragment on Pet {
+  ... on Dog {
+    barks
+  }
+}
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / interface is valid inline fragment type
+--- text
+fragment validFragment on Mammal {
+  ... on Canine {
+    name
+  }
+}
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / inline fragment without type is valid
+--- text
+fragment validFragment on Pet {
+  ... {
+    name
+  }
+}
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / union is valid fragment type
+--- text
+fragment validFragment on CatOrDog {
+  __typename
+}
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / scalar is invalid fragment type
+--- text
+fragment scalarFragment on Boolean {
+  bad
+}
+--- errors
+1
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / enum is invalid fragment type
+--- text
+fragment scalarFragment on FurColor {
+  bad
+}
+--- errors
+1
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / input object is invalid fragment type
+--- text
+fragment inputFragment on ComplexInput {
+  stringField
+}
+--- errors
+1
+
+=== FragmentsOnCompositeTypesRule / Fragments on composite types / scalar is invalid inline fragment type
+--- text
+fragment invalidFragment on Pet {
+  ... on String {
+    barks
+  }
+}
+--- errors
+2
+
+=== NoUnusedVariablesRule / No unused variables / uses all variables
+--- text
+query ($a: String, $b: String, $c: String) {
+  field(a: $a, b: $b, c: $c)
+}
+
+=== NoUnusedVariablesRule / No unused variables / uses all variables deeply
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  field(a: $a) {
+    field(b: $b) {
+      field(c: $c)
+    }
+  }
+}
+
+=== NoUnusedVariablesRule / No unused variables / uses all variables deeply in inline fragments
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  ... on Type {
+    field(a: $a) {
+      field(b: $b) {
+        ... on Type {
+          field(c: $c)
+        }
+      }
+    }
+  }
+}
+
+=== NoUnusedVariablesRule / No unused variables / uses all variables in fragments
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a) {
+    ...FragB
+  }
+}
+fragment FragB on Type {
+  field(b: $b) {
+    ...FragC
+  }
+}
+fragment FragC on Type {
+  field(c: $c)
+}
+
+=== NoUnusedVariablesRule / No unused variables / variable used by fragment in multiple operations
+--- text
+query Foo($a: String) {
+  ...FragA
+}
+query Bar($b: String) {
+  ...FragB
+}
+fragment FragA on Type {
+  field(a: $a)
+}
+fragment FragB on Type {
+  field(b: $b)
+}
+
+=== NoUnusedVariablesRule / No unused variables / variable used by recursive fragment
+--- text
+query Foo($a: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a) {
+    ...FragA
+  }
+}
+
+=== NoUnusedVariablesRule / No unused variables / variable not used
+--- text
+query ($a: String, $b: String, $c: String) {
+  field(a: $a, b: $b)
+}
+--- errors
+1
+
+=== NoUnusedVariablesRule / No unused variables / multiple variables not used
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  field(b: $b)
+}
+--- errors
+1 1
+
+=== NoUnusedVariablesRule / No unused variables / variable not used in fragments
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a) {
+    ...FragB
+  }
+}
+fragment FragB on Type {
+  field(b: $b) {
+    ...FragC
+  }
+}
+fragment FragC on Type {
+  field
+}
+--- errors
+1
+
+=== NoUnusedVariablesRule / No unused variables / multiple variables not used in fragments
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field {
+    ...FragB
+  }
+}
+fragment FragB on Type {
+  field(b: $b) {
+    ...FragC
+  }
+}
+fragment FragC on Type {
+  field
+}
+--- errors
+1 1
+
+=== NoUnusedVariablesRule / No unused variables / variable not used by unreferenced fragment
+--- text
+query Foo($b: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a)
+}
+fragment FragB on Type {
+  field(b: $b)
+}
+--- errors
+1
+
+=== NoUnusedVariablesRule / No unused variables / variable not used by fragment used by other operation
+--- text
+query Foo($b: String) {
+  ...FragA
+}
+query Bar($a: String) {
+  ...FragB
+}
+fragment FragA on Type {
+  field(a: $a)
+}
+fragment FragB on Type {
+  field(b: $b)
+}
+--- errors
+1 4
+
+=== UniqueTypeNamesRule / Unique type names / no types
+--- sdl
+--- text
+directive @test on SCHEMA
+
+=== UniqueTypeNamesRule / Unique type names / one type
+--- sdl
+--- text
+type Foo
+
+=== UniqueTypeNamesRule / Unique type names / many types
+--- sdl
+--- text
+type Foo
+type Bar
+type Baz
+
+=== UniqueTypeNamesRule / Unique type names / type and non-type definitions named the same
+--- sdl
+--- text
+query Foo { __typename }
+fragment Foo on Query { __typename }
+directive @Foo on SCHEMA
+
+type Foo
+
+=== UniqueTypeNamesRule / Unique type names / types named the same
+--- sdl
+--- text
+type Foo
+
+scalar Foo
+type Foo
+interface Foo
+union Foo
+enum Foo
+input Foo
+--- errors
+1+3 1+4 1+5 1+6 1+7 1+8
+
+=== UniqueTypeNamesRule / Unique type names / adding new type to existing schema
+--- sdl
+type Foo
+--- text
+type Bar
+
+=== UniqueTypeNamesRule / Unique type names / adding new type to existing schema with same-named directive
+--- sdl
+directive @Foo on SCHEMA
+--- text
+type Foo
+
+=== UniqueTypeNamesRule / Unique type names / adding conflicting types to existing schema
+--- sdl
+type Foo
+--- text
+scalar Foo
+type Foo
+interface Foo
+union Foo
+enum Foo
+input Foo
+--- errors
+1 2 3 4 5 6
+
+=== NoUndefinedVariablesRule / No undefined variables / all variables defined
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  field(a: $a, b: $b, c: $c)
+}
+
+=== NoUndefinedVariablesRule / No undefined variables / all variables deeply defined
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  field(a: $a) {
+    field(b: $b) {
+      field(c: $c)
+    }
+  }
+}
+
+=== NoUndefinedVariablesRule / No undefined variables / all variables deeply in inline fragments defined
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  ... on Type {
+    field(a: $a) {
+      field(b: $b) {
+        ... on Type {
+          field(c: $c)
+        }
+      }
+    }
+  }
+}
+
+=== NoUndefinedVariablesRule / No undefined variables / all variables in fragments deeply defined
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a) {
+    ...FragB
+  }
+}
+fragment FragB on Type {
+  field(b: $b) {
+    ...FragC
+  }
+}
+fragment FragC on Type {
+  field(c: $c)
+}
+
+=== NoUndefinedVariablesRule / No undefined variables / variable within single fragment defined in multiple operations
+--- text
+query Foo($a: String) {
+  ...FragA
+}
+query Bar($a: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a)
+}
+
+=== NoUndefinedVariablesRule / No undefined variables / variable within fragments defined in operations
+--- text
+query Foo($a: String) {
+  ...FragA
+}
+query Bar($b: String) {
+  ...FragB
+}
+fragment FragA on Type {
+  field(a: $a)
+}
+fragment FragB on Type {
+  field(b: $b)
+}
+
+=== NoUndefinedVariablesRule / No undefined variables / variable within recursive fragment defined
+--- text
+query Foo($a: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a) {
+    ...FragA
+  }
+}
+
+=== NoUndefinedVariablesRule / No undefined variables / variable not defined
+--- text
+query Foo($a: String, $b: String, $c: String) {
+  field(a: $a, b: $b, c: $c, d: $d)
+}
+--- errors
+2+1
+
+=== NoUndefinedVariablesRule / No undefined variables / variable not defined by un-named query
+--- text
+{
+  field(a: $a)
+}
+--- errors
+2+1
+
+=== NoUndefinedVariablesRule / No undefined variables / multiple variables not defined
+--- text
+query Foo($b: String) {
+  field(a: $a, b: $b, c: $c)
+}
+--- errors
+2+1 2+1
+
+=== NoUndefinedVariablesRule / No undefined variables / variable in fragment not defined by un-named query
+--- text
+{
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a)
+}
+--- errors
+5+1
+
+=== NoUndefinedVariablesRule / No undefined variables / variable in fragment not defined by operation
+--- text
+query Foo($a: String, $b: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a) {
+    ...FragB
+  }
+}
+fragment FragB on Type {
+  field(b: $b) {
+    ...FragC
+  }
+}
+fragment FragC on Type {
+  field(c: $c)
+}
+--- errors
+15+1
+
+=== NoUndefinedVariablesRule / No undefined variables / multiple variables in fragments not defined
+--- text
+query Foo($b: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a) {
+    ...FragB
+  }
+}
+fragment FragB on Type {
+  field(b: $b) {
+    ...FragC
+  }
+}
+fragment FragC on Type {
+  field(c: $c)
+}
+--- errors
+5+1 15+1
+
+=== NoUndefinedVariablesRule / No undefined variables / single variable in fragment not defined by multiple operations
+--- text
+query Foo($a: String) {
+  ...FragAB
+}
+query Bar($a: String) {
+  ...FragAB
+}
+fragment FragAB on Type {
+  field(a: $a, b: $b)
+}
+--- errors
+8+1 8+4
+
+=== NoUndefinedVariablesRule / No undefined variables / variables in fragment not defined by multiple operations
+--- text
+query Foo($b: String) {
+  ...FragAB
+}
+query Bar($a: String) {
+  ...FragAB
+}
+fragment FragAB on Type {
+  field(a: $a, b: $b)
+}
+--- errors
+8+1 8+4
+
+=== NoUndefinedVariablesRule / No undefined variables / variable in fragment used by other operation
+--- text
+query Foo($b: String) {
+  ...FragA
+}
+query Bar($a: String) {
+  ...FragB
+}
+fragment FragA on Type {
+  field(a: $a)
+}
+fragment FragB on Type {
+  field(b: $b)
+}
+--- errors
+8+1 11+4
+
+=== NoUndefinedVariablesRule / No undefined variables / multiple undefined variables produce multiple errors
+--- text
+query Foo($b: String) {
+  ...FragAB
+}
+query Bar($a: String) {
+  ...FragAB
+}
+fragment FragAB on Type {
+  field1(a: $a, b: $b)
+  ...FragC
+  field3(a: $a, b: $b)
+}
+fragment FragC on Type {
+  field2(c: $c)
+}
+--- errors
+8+1 10+1 13+1 8+4 10+4 13+4
+
+=== NoUndefinedVariablesRule / No undefined variables / keeps operation variables separate across shared fragments
+--- text
+query Foo($a: String, $b: String) {
+  field(b: $b)
+  ...FragA
+}
+query Bar($a: String) {
+  ...FragA
+}
+fragment FragA on Type {
+  field(a: $a)
+}
+
+=== UniqueVariableNamesRule / Unique variable names / unique variable names
+--- text
+query A($x: Int, $y: String) { __typename }
+query B($x: String, $y: Int) { __typename }
+
+=== UniqueVariableNamesRule / Unique variable names / duplicate variable names
+--- text
+query A($x: Int, $x: Int, $x: String) { __typename }
+query B($x: String, $x: Int) { __typename }
+query C($x: Int, $x: Int) { __typename }
+--- errors
+1+1+1 2+2 3+3
+
+=== UniqueEnumValueNamesRule / Unique enum value names / no values
+--- sdl
+--- text
+enum SomeEnum
+
+=== UniqueEnumValueNamesRule / Unique enum value names / one value
+--- sdl
+--- text
+enum SomeEnum {
+  FOO
+}
+
+=== UniqueEnumValueNamesRule / Unique enum value names / multiple values
+--- sdl
+--- text
+enum SomeEnum {
+  FOO
+  BAR
+}
+
+=== UniqueEnumValueNamesRule / Unique enum value names / duplicate values inside the same enum definition
+--- sdl
+--- text
+enum SomeEnum {
+  FOO
+  BAR
+  FOO
+}
+--- errors
+2+4
+
+=== UniqueEnumValueNamesRule / Unique enum value names / extend enum with new value
+--- sdl
+--- text
+enum SomeEnum {
+  FOO
+}
+extend enum SomeEnum {
+  BAR
+}
+extend enum SomeEnum {
+  BAZ
+}
+
+=== UniqueEnumValueNamesRule / Unique enum value names / extend enum with duplicate value
+--- sdl
+--- text
+extend enum SomeEnum {
+  FOO
+}
+enum SomeEnum {
+  FOO
+}
+--- errors
+2+5
+
+=== UniqueEnumValueNamesRule / Unique enum value names / duplicate value inside extension
+--- sdl
+--- text
+enum SomeEnum
+extend enum SomeEnum {
+  FOO
+  BAR
+  FOO
+}
+--- errors
+3+5
+
+=== UniqueEnumValueNamesRule / Unique enum value names / duplicate value inside different extensions
+--- sdl
+--- text
+enum SomeEnum
+extend enum SomeEnum {
+  FOO
+}
+extend enum SomeEnum {
+  FOO
+}
+--- errors
+3+6
+
+=== UniqueEnumValueNamesRule / Unique enum value names / adding new value to the type inside existing schema
+--- sdl
+enum SomeEnum
+--- text
+extend enum SomeEnum {
+  FOO
+}
+
+=== UniqueEnumValueNamesRule / Unique enum value names / adding conflicting value to existing schema twice
+--- sdl
+enum SomeEnum {
+  FOO
+}
+--- text
+extend enum SomeEnum {
+  FOO
+}
+extend enum SomeEnum {
+  FOO
+}
+--- errors
+2 5
+
+=== UniqueEnumValueNamesRule / Unique enum value names / adding enum values to existing schema twice
+--- sdl
+enum SomeEnum
+--- text
+extend enum SomeEnum {
+  FOO
+}
+extend enum SomeEnum {
+  FOO
+}
+--- errors
+2+5

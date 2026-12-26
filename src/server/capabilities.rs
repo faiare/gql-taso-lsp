@@ -9,7 +9,7 @@ use lsp_types::{
 };
 
 use super::query::Client;
-use super::{completion, folders, signature};
+use super::{actions, completion, folders, signature};
 
 /// `has_folders` は、作業フォルダーを相手が扱うか。
 pub fn initialize_result(client: Client, has_folders: bool) -> InitializeResult {
@@ -23,6 +23,7 @@ pub fn initialize_result(client: Client, has_folders: bool) -> InitializeResult 
                     ..TextDocumentSyncOptions::default()
                 },
             )),
+            code_action_provider: actions::capabilities(client),
             diagnostic_provider: Some(DiagnosticServerCapabilities::Options(DiagnosticOptions {
                 // 宣言を直すと、それを使うファイルの誤りも変わる。
                 inter_file_dependencies: true,

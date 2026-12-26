@@ -10,14 +10,16 @@ use std::sync::atomic::AtomicBool;
 
 use lsp_server::{ErrorCode, ResponseError};
 use lsp_types::request::{
-    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, DocumentSymbolRequest,
-    FoldingRangeRequest, Formatting, GotoDefinition, GotoImplementation, GotoTypeDefinition,
-    HoverRequest, PrepareRenameRequest, RangeFormatting, References, Rename, Request,
-    ResolveCompletionItem, SelectionRangeRequest, SemanticTokensFullRequest,
+    CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
+    DocumentSymbolRequest, FoldingRangeRequest, Formatting, GotoDefinition, GotoImplementation,
+    GotoTypeDefinition, HoverRequest, PrepareRenameRequest, RangeFormatting, References, Rename,
+    Request, ResolveCompletionItem, SelectionRangeRequest, SemanticTokensFullRequest,
     SemanticTokensRangeRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
-use lsp_types::{FormattingOptions, Position, Range, TextDocumentPositionParams, Uri};
-use serde_json::Value;
+use lsp_types::{
+    DiagnosticTag, FormattingOptions, Position, Range, TextDocumentPositionParams, Uri,
+};
+use serde_json::{Value, json};
 
 use super::folding::{self, Folding};
 use super::pointed::Pointed;
@@ -25,7 +27,8 @@ use super::position::Encoding;
 use super::symbols::{self, Support};
 use super::tokens::{self, Legend};
 use super::{
-    completion, definition, diagnostics, formatting, hover, references, selection, signature, uri,
+    actions, completion, definition, diagnostics, formatting, hover, references, selection,
+    signature, uri,
 };
 use crate::folders::Folders;
 use crate::index::{BUILTIN, BUILTIN_SOURCE, Index};
@@ -116,6 +119,14 @@ pub struct Client {
     pub encoding: Encoding,
     /// 定義を `LocationLink` で受け取る。
     pub definition_links: bool,
+    /// コードアクションを `CodeAction` で受け取る。
+    pub code_actions: bool,
+    /// コードアクションの `isPreferred` を受け取る。
+    pub prefers_actions: bool,
+    /// 誤りに、関連する場所を添えられる。
+    pub related_information: bool,
+    pub deprecated_tag: bool,
+    pub unnecessary_tag: bool,
     pub completion: completion::Support,
     pub signature: signature::Support,
     pub type_definition_links: bool,
@@ -139,10 +150,23 @@ impl Client {
         let capabilities = &params["capabilities"];
         let document = &capabilities["textDocument"];
         let edit = &capabilities["workspace"]["workspaceEdit"];
+        // 3.17 には `diagnostic` の下の宣言がなく、`publishDiagnostics` の下だけにある。
+        let diagnostics = [&document["diagnostic"], &document["publishDiagnostics"]];
+        let accepts_tag = |tag: DiagnosticTag| {
+            let mut tags = diagnostics.iter().map(|one| &one["tagSupport"]["valueSet"]);
+            tags.any(|tags| includes(tags, &json!(tag)))
+        };
         Self {
             locale: locale(params),
             encoding: Encoding::choose(&capabilities["general"]["positionEncodings"]),
             definition_links: document["definition"]["linkSupport"] == true,
+            code_actions: document["codeAction"]["codeActionLiteralSupport"].is_object(),
+            prefers_actions: document["codeAction"]["isPreferredSupport"] == true,
+            related_information: diagnostics
+                .iter()
+                .any(|one| one["relatedInformation"] == true),
+            deprecated_tag: accepts_tag(DiagnosticTag::DEPRECATED),
+            unnecessary_tag: accepts_tag(DiagnosticTag::UNNECESSARY),
             type_definition_links: document["typeDefinition"]["linkSupport"] == true,
             implementation_links: document["implementation"]["linkSupport"] == true,
             // 形式は、相手の望む順に並んでいる。
@@ -175,6 +199,7 @@ pub fn includes(list: &Value, value: &Value) -> bool {
 /// 尋ねられたこと。
 #[derive(Clone)]
 pub enum Kind {
+    Actions(actions::Asked),
     Diagnostics,
     Definition(Position),
     Completion {
@@ -245,6 +270,10 @@ pub fn read(
         placed(&params.text_document.uri, position, kind(position))
     };
     Some(match method {
+        CodeActionRequest::METHOD => match actions::Asked::read(&params) {
+            Ok((uri, asked)) => Ok(about(&uri, Kind::Actions(asked), json!([]))),
+            Err(cause) => Err(error(ErrorCode::InvalidParams, &cause.to_string())),
+        },
         GotoDefinition::METHOD => parsed::<GotoDefinition>(params)
             .map(|params| at(params.text_document_position_params, Kind::Definition)),
         Completion::METHOD => parsed::<Completion>(params).map(|params| {
@@ -365,7 +394,8 @@ impl Query {
     pub fn is_slow(&self) -> bool {
         match self.kind {
             Kind::References(..) | Kind::Rename(..) | Kind::Search(_) => true,
-            Kind::Diagnostics
+            Kind::Actions(_)
+            | Kind::Diagnostics
             | Kind::Definition(_)
             | Kind::Completion { .. }
             | Kind::ResolveCompletion(_)
@@ -392,7 +422,8 @@ impl Query {
             | Kind::Outline
             | Kind::Search(_)
             | Kind::Tokens(None) => true,
-            Kind::Definition(_)
+            Kind::Actions(_)
+            | Kind::Definition(_)
             | Kind::Completion { .. }
             | Kind::Signature(_)
             | Kind::TypeDefinition(_)
@@ -417,7 +448,12 @@ impl Query {
     ) -> Result<Answer, ResponseError> {
         let pointed = |position| Pointed::new(snapshot, &self.path, position, client);
         Ok(match &self.kind {
-            Kind::Diagnostics => diagnostics::report(snapshot, &self.path, client).into(),
+            Kind::Actions(asked) => {
+                actions::answer(snapshot, &self.path, client, asked, cancelled).into()
+            }
+            Kind::Diagnostics => {
+                diagnostics::report(snapshot, &self.path, client, cancelled).into()
+            }
             Kind::Definition(position) => definition::declared(&pointed(*position)).into(),
             Kind::TypeDefinition(position) => definition::typed(&pointed(*position)).into(),
             Kind::Implementation(position) => definition::implemented(&pointed(*position)).into(),

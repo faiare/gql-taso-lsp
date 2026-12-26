@@ -30,6 +30,7 @@ pub fn summarize(source: &str) -> Option<FileSummary> {
         source,
         at: 0,
         names: HashSet::new(),
+        has_deprecation: None,
     };
     let mut found = None;
     if !reader.is_next(b'{') {
@@ -58,6 +59,8 @@ struct Reader<'a> {
     source: &'a str,
     at: usize,
     names: HashSet<Name>,
+    /// どの引数と input のフィールドにも `isDeprecated` があるか。1 つもなければ `None`。
+    has_deprecation: Option<bool>,
 }
 
 impl<'a> Reader<'a> {
@@ -212,6 +215,7 @@ impl<'a> Reader<'a> {
         let mut roots = Vec::new();
         let mut description = None;
         let mut types = None;
+        let mut has_string = false;
         self.space();
         let start = self.at;
         self.object(|reader, key| {
@@ -233,6 +237,7 @@ impl<'a> Reader<'a> {
                     let mut found = Vec::new();
                     reader.array(|reader| {
                         let ty = reader.ty()?;
+                        has_string |= *ty.name == *"String";
                         if !is_builtin_type(&ty.name) {
                             found.push(Arc::new(ty));
                         }
@@ -252,6 +257,9 @@ impl<'a> Reader<'a> {
             }
         })?;
         file.types = types?;
+        // introspection の型が使うので、必ず入る。なければ、ほかの型も除くか置き換えた写し。
+        file.hides_declarations = !has_string;
+        file.hides_inputs = self.has_deprecation != Some(true);
         file.schemas.push(SchemaSummary {
             is_extension: false,
             range: TextRange::at(start, self.at - start),
@@ -363,12 +371,17 @@ impl<'a> Reader<'a> {
     ) -> Option<Element> {
         let source = self.source;
         let (mut name, mut description, mut reason) = (None, None, None);
-        let mut is_deprecated = false;
+        let mut is_deprecated = None;
         self.object(|reader, key| {
             match key.of(source) {
                 "name" => name = Some(reader.string()?),
                 "description" => description = reader.text()?,
-                "isDeprecated" if reader.eat_word("true") => is_deprecated = true,
+                "isDeprecated" => {
+                    is_deprecated = Some(reader.eat_word("true"));
+                    if is_deprecated == Some(false) {
+                        reader.skip()?;
+                    }
+                }
                 "deprecationReason" => reason = reader.text()?,
                 key => {
                     if !read(reader, key)? {
@@ -382,7 +395,7 @@ impl<'a> Reader<'a> {
         let reason = reason.map(|reason| self.name(reason).name);
         let deprecated = match reason {
             Some(reason) if *reason != *NO_REASON => Some(reason),
-            reason => (is_deprecated || reason.is_some()).then(|| self.share("")),
+            reason => (is_deprecated == Some(true) || reason.is_some()).then(|| self.share("")),
         };
         let directives = deprecated
             .iter()
@@ -392,6 +405,7 @@ impl<'a> Reader<'a> {
             name,
             description,
             deprecated,
+            has_deprecation: is_deprecated.is_some(),
             directives,
         })
     }
@@ -414,6 +428,8 @@ impl<'a> Reader<'a> {
             ty: Some(ty?),
             directives: element.directives,
             deprecated: element.deprecated,
+            // 書き出されたものは、書き換えた後の形。
+            is_rewritten: false,
         })
     }
 
@@ -429,6 +445,8 @@ impl<'a> Reader<'a> {
                 }
                 Some(true)
             })?;
+            let has_deprecation = reader.has_deprecation.unwrap_or(true);
+            reader.has_deprecation = Some(has_deprecation && element.has_deprecation);
             inputs.push(InputSummary {
                 name: element.name.name,
                 name_range: element.name.range,
@@ -534,6 +552,8 @@ impl<'a> Reader<'a> {
 
 struct Element {
     name: Reference,
+    /// `isDeprecated` が書かれているか。
+    has_deprecation: bool,
     description: Option<TextRange>,
     deprecated: Option<Name>,
     directives: Box<[Name]>,

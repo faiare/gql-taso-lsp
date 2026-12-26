@@ -65,12 +65,17 @@ pub fn parse(source: &str) -> Tree {
     Tree::parse(source, Language::GraphQl)
 }
 
+/// ファイル `name` の `text` を、拡張子に合わせて読む。
+pub fn parse_as(name: &str, text: &str) -> Tree {
+    Tree::parse(text, Language::of(Path::new(name)).unwrap())
+}
+
 /// 作業フォルダー `/p` に、`files`（フォルダーからのパスと内容）があるときの索引。
 pub fn index(files: &[(&str, &str)]) -> Index {
     let folders = Folders::new(["/p"]);
     let files = files
         .iter()
-        .map(|(name, text)| (path(name), summarize(&parse(text))));
+        .map(|(name, text)| (path(name), summarize(&parse_as(name, text))));
     Index::new(folders, files.collect())
 }
 
@@ -91,7 +96,7 @@ impl Files {
     pub fn new(files: &[(&str, &str)]) -> Self {
         let files = files.iter();
         let mut files: HashMap<_, _> = files
-            .map(|(name, text)| (path(name), Arc::new(parse(text))))
+            .map(|(name, text)| (path(name), Arc::new(parse_as(name, text))))
             .collect();
         files.insert(BUILTIN.into(), Arc::new(parse(BUILTIN_SOURCE)));
         Self(files)

@@ -314,14 +314,20 @@ fn missing_schemas_leave_the_project_open() {
     // 読めない JSON。
     write(&root.join("api.json"), "{");
     assert!(!closed("[a.graphql, api.json]"));
+    // introspection の型が使う `String` は、必ず入る。なければ、何かを除いた写し。
     write(&root.join("api.json"), r#"{"__schema": {"types": []}}"#);
+    assert!(!closed("[a.graphql, api.json]"));
+    let whole = r#"{"__schema": {"types": [{"kind": "SCALAR", "name": "String"}]}}"#;
+    write(&root.join("api.json"), whole);
     assert!(closed("[a.graphql, api.json]"));
 }
 
 #[test]
 fn introspection_results_are_found_by_name_or_by_config() {
     let json = |name: &str| {
-        format!(r#"{{"__schema": {{"types": [{{"kind": "SCALAR", "name": "{name}"}}]}}}}"#)
+        let types =
+            ["String", name].map(|name| format!(r#"{{"kind": "SCALAR", "name": "{name}"}}"#));
+        format!(r#"{{"__schema": {{"types": [{}]}}}}"#, types.join(", "))
     };
     let (a, b, c, d) = (json("A"), json("B"), json("C"), json("D"));
     let root = root(
