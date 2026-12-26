@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use foldhash::HashMap;
+use foldhash::{HashMap, HashSet};
 
 use super::is_introspection;
 use crate::config::glob::Pattern;
@@ -23,6 +23,10 @@ pub struct Layout {
     projects: Vec<Arc<Project>>,
     /// 設定のあるディレクトリの、使う設定のプロジェクト。設定が読めなければ `None`。
     directories: HashMap<PathBuf, Option<Range<usize>>>,
+    /// プロジェクトごとの、中心のディレクトリ。設定が指していないスキーマの近さを比べる。
+    centers: Vec<PathBuf>,
+    /// すべての中心と設定のディレクトリと、その外側のもの。
+    around: HashSet<PathBuf>,
 }
 
 /// 決まった名前の見張りでは変更の分からないファイルのある、ディレクトリ。
@@ -41,6 +45,7 @@ pub enum Role {
     /// 設定の `documents` か `include` に当たる。書かれた型は、スキーマに入らない。
     Document,
     /// 設定のどれにも当たらず、近い設定のプロジェクトとみなした。書かれた型は、スキーマに入らない。
+    /// 設定が手元のスキーマを指していないために使ったものは、[`Self::Schema`] になる。
     Nearby,
 }
 
@@ -54,6 +59,8 @@ pub(super) struct Membership {
     /// このファイルを `documents` で指すプロジェクト。フラグメントは、いくつかで共通に使うことがある。
     pub documents: Box<[usize]>,
     pub role: Role,
+    /// いちばん近い設定のプロジェクトと、共通のディレクトリの深さ。
+    pub closeness: usize,
 }
 
 impl Membership {
@@ -97,11 +104,17 @@ impl Layout {
                 directories.insert(directory.to_owned(), range);
             }
         }
+        let centers = center_directories(&projects, &directories);
+        let known = centers.iter().chain(directories.keys());
+        let around = known.flat_map(|directory| directory.ancestors());
+        let around = around.map(Path::to_owned).collect();
         Self {
             folders,
             configs: configs.into(),
             projects,
             directories,
+            centers,
+            around,
         }
     }
 
@@ -170,12 +183,16 @@ impl Layout {
             project.documents.names(path) && !project.exclude.matches(path) && !is_outer(project)
         });
         let (home, role) = self.home(path, &schemas, &documents);
+        let mut above = path.ancestors().skip(1);
+        let closest = above.find(|directory| self.around.contains(*directory));
+        let closeness = closest.map_or(0, |directory| directory.components().count());
         if home >= self.projects.len() {
             return Membership {
                 home,
                 schemas: [home].into(),
                 documents,
                 role: Role::Schema,
+                closeness,
             };
         }
         Membership {
@@ -183,7 +200,36 @@ impl Layout {
             schemas,
             documents,
             role,
+            closeness,
         }
+    }
+
+    /// 手元のスキーマを指していない `project` が、設定のない所と同じように、`path` のスキーマを使ってよいなら、
+    /// その近さ。
+    ///
+    /// 別の設定のものと、別の設定の方に近いものは使わない。モノレポの別のアプリの、同じ名前の型が混ざる。
+    pub(super) fn closeness(
+        &self,
+        project: usize,
+        path: &Path,
+        membership: &Membership,
+    ) -> Option<usize> {
+        let directory = &self.projects[project].directory;
+        let is_free = match self.projects.get(membership.home) {
+            Some(home) => {
+                home.directory == *directory
+                    && membership.schemas.is_empty()
+                    && (membership.documents.is_empty() || membership.documents.contains(&project))
+            }
+            None => membership.home == self.unconfigured(directory),
+        };
+        if !is_free {
+            return None;
+        }
+        let center = self.centers[project].components();
+        let shared = center.zip(path.parent()?.components());
+        let own = shared.take_while(|(a, b)| a == b).count();
+        (own == membership.closeness).then_some(own)
     }
 
     /// いちばん近い設定のプロジェクト。
@@ -284,15 +330,12 @@ impl Layout {
 
     /// 索引に入れるファイルか。
     ///
-    /// introspection の JSON は、設定がスキーマとして指すか、設定のない所の決まった名前のものだけ。後のものは、
-    /// 中を見るまで分からない。
+    /// introspection の JSON は、設定がスキーマとして指すか、決まった名前のものだけ。後のものは、中を見るまで
+    /// 分からない。設定の近くにあっても、設定が手元のスキーマを指していなければ使う。
     #[must_use]
     pub fn wants(&self, path: &Path) -> bool {
         if is_introspection(path) {
-            return self.is_schema(path)
-                || has_usual_name(path)
-                    && self.folders.shows(path)
-                    && self.membership(path).home >= self.projects.len();
+            return self.is_schema(path) || has_usual_name(path) && self.folders.shows(path);
         }
         let is_document = |project: &Arc<Project>| project.documents.names(path);
         Language::of(path).is_some()
@@ -308,6 +351,23 @@ impl Layout {
             .iter()
             .any(|project| project.schema.names(path))
     }
+}
+
+/// プロジェクトごとの、中心のディレクトリ。
+///
+/// 1 つの設定にいくつもあれば、それぞれのファイルのある所。分からなければ、設定のある所。
+fn center_directories(
+    projects: &[Arc<Project>],
+    directories: &HashMap<PathBuf, Option<Range<usize>>>,
+) -> Vec<PathBuf> {
+    let center = |project: &Arc<Project>| {
+        let range = directories.get(&project.directory).cloned().flatten();
+        let is_alone = range.is_none_or(|range| range.len() == 1);
+        let common = project.documents.directory().filter(|_| !is_alone);
+        let common = common.filter(|common| common.starts_with(&project.directory));
+        common.unwrap_or_else(|| project.directory.clone())
+    };
+    projects.iter().map(center).collect()
 }
 
 /// introspection の結果によく使われる名前か。

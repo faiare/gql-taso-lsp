@@ -7,7 +7,7 @@ mod layout;
 mod schema;
 mod summary;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -57,6 +57,9 @@ struct Known {
     schema: Arc<Schema>,
     /// 設定の指すスキーマが、すべて読めているか。
     has_all: bool,
+    /// 設定が手元のスキーマを指していないとき（URL だけなど）に、代わりに使う近くのファイル。
+    /// 指していれば `None`。
+    substitutes: Option<Arc<BTreeSet<Arc<Path>>>>,
 }
 
 /// 作り直すもの。後のものは、前のものを含む。
@@ -114,6 +117,9 @@ impl Index {
     }
 
     fn rebuild_all(&mut self) {
+        for (project, found) in self.substitutes().into_iter().enumerate() {
+            self.projects[project].substitutes = found;
+        }
         for project in 0..self.projects.len() {
             self.rebuild(project, Stale::Files);
         }
@@ -132,12 +138,13 @@ impl Index {
             let (json, written): (Vec<_>, Vec<_>) =
                 files.partition(|(path, _)| is_introspection(path));
             let files = written.into_iter().chain(json);
-            Arc::new(Declarations::build(files, known.has_all))
+            let has_all = known.has_all && known.substitutes.is_none();
+            Arc::new(Declarations::build(files, has_all))
         };
         let files = self.files.iter();
-        let files = files.filter(|(_, file)| file.membership.is_in(project));
+        let files = files.filter(|(path, file)| self.is_in(project, path, &file.membership));
         let files = files.map(|(path, file)| (path, &file.summary));
-        let is_configured = self.layout.project(project).is_some();
+        let is_configured = self.layout.project(project).is_some() && known.substitutes.is_none();
         let schema = Schema::build(declarations, files, is_configured);
         self.projects[project].schema = Arc::new(schema);
     }
@@ -148,8 +155,61 @@ impl Index {
         project: usize,
     ) -> impl Iterator<Item = (&Arc<Path>, &Arc<FileSummary>)> + Clone {
         let files = self.files.iter();
-        let files = files.filter(move |(_, file)| file.membership.schemas.contains(&project));
+        let files = files.filter(move |(path, file)| {
+            file.membership.schemas.contains(&project) || self.is_substitute(project, path)
+        });
         files.map(|(path, file)| (path, &file.summary))
+    }
+
+    fn is_substitute(&self, project: usize, path: &Path) -> bool {
+        let substitutes = self.projects[project].substitutes.as_ref();
+        substitutes.is_some_and(|files| files.contains(path))
+    }
+
+    fn is_in(&self, project: usize, path: &Path, membership: &Membership) -> bool {
+        membership.is_in(project) || self.is_substitute(project, path)
+    }
+
+    /// プロジェクトごとの、[`Known::substitutes`]。
+    ///
+    /// 型の定義のある、いちばん近い所までのファイル。遠くのスキーマは、近くにないときだけ使う。
+    fn substitutes(&self) -> Vec<Option<Arc<BTreeSet<Arc<Path>>>>> {
+        let mut has_own = vec![false; self.projects.len()];
+        for file in self.files.values() {
+            // 中身の分からないものだけなら、ないのと同じ。
+            if !file.summary.is_broken || file.summary.declares() {
+                let schemas = file.membership.schemas.iter();
+                schemas.for_each(|project| has_own[*project] = true);
+            }
+        }
+        let find = |project: usize| {
+            let files = self
+                .files
+                .iter()
+                .filter(|(_, file)| file.summary.declares());
+            let files = files.filter_map(|(path, file)| {
+                let closeness = self.layout.closeness(project, path, &file.membership)?;
+                Some((path, file, closeness))
+            });
+            let files: Vec<_> = files.collect();
+            // 手元で足しただけの `extend` があっても、元のスキーマを探す。
+            let defining = files.iter().filter(|(_, file, _)| {
+                let mut types = file.summary.types.iter();
+                types.any(|ty| !ty.is_extension)
+            });
+            let nearest = defining.map(|(.., closeness)| *closeness).max();
+            let near = files
+                .into_iter()
+                .filter(|(.., closeness)| Some(*closeness) >= nearest);
+            Arc::new(near.map(|(path, ..)| path.clone()).collect())
+        };
+        let projects = has_own.into_iter().enumerate();
+        projects
+            .map(|(project, has_own)| {
+                let is_configured = self.layout.project(project).is_some();
+                (is_configured && !has_own).then(|| find(project))
+            })
+            .collect()
     }
 
     /// 設定の指すスキーマが、すべて読めているか。
@@ -178,7 +238,11 @@ impl Index {
     /// [`Self::schema`] にない。
     #[must_use]
     pub fn role(&self, path: &Path) -> Role {
-        self.membership(path).role
+        let membership = self.membership(path);
+        if self.is_substitute(membership.home, path) {
+            return Role::Schema;
+        }
+        membership.role
     }
 
     /// `path` と同じスキーマを使うファイル。`path` の順。
@@ -190,9 +254,12 @@ impl Index {
         path: &Path,
     ) -> impl Iterator<Item = (&'s Arc<Path>, &'s Arc<FileSummary>)> + use<'s> {
         let own = self.membership(path);
-        let files = self.files.iter().filter(move |(_, file)| {
-            let mut projects = own.projects();
-            projects.any(|project| file.membership.is_in(project))
+        let projects = 0..self.projects.len();
+        let projects = projects.filter(|project| self.is_in(*project, path, &own));
+        let projects: Vec<usize> = projects.collect();
+        let files = self.files.iter().filter(move |(path, file)| {
+            let mut projects = projects.iter();
+            projects.any(|project| self.is_in(*project, path, &file.membership))
         });
         files.map(|(path, file)| (path, &file.summary))
     }
@@ -219,6 +286,7 @@ impl Index {
         changes: impl IntoIterator<Item = (PathBuf, Option<FileSummary>)>,
     ) -> bool {
         let mut stale = vec![Stale::Nothing; self.projects.len()];
+        let mut is_schema_changed = false;
         for (path, after) in changes {
             let before = self.files.get(path.as_path());
             let membership = match (before, &after) {
@@ -234,8 +302,14 @@ impl Index {
                 (Some(_), Some(_)) => Stale::Declarations,
                 _ => Stale::Files,
             };
+            is_schema_changed |= declarations > Stale::Documents;
             for project in &membership.schemas {
                 stale[*project] = stale[*project].max(declarations);
+            }
+            for (project, stale) in stale.iter_mut().enumerate() {
+                if self.is_substitute(project, &path) {
+                    *stale = (*stale).max(declarations);
+                }
             }
             for project in membership.projects() {
                 stale[project] = stale[project].max(Stale::Documents);
@@ -251,6 +325,14 @@ impl Index {
                 }
                 None => {
                     self.files.remove(path.as_path());
+                }
+            }
+        }
+        if is_schema_changed {
+            for (project, found) in self.substitutes().into_iter().enumerate() {
+                if self.projects[project].substitutes != found {
+                    self.projects[project].substitutes = found;
+                    stale[project] = stale[project].max(Stale::Declarations);
                 }
             }
         }

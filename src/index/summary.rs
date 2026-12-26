@@ -28,6 +28,12 @@ pub struct FileSummary {
 }
 
 impl FileSummary {
+    /// スキーマの側の宣言があるか。
+    #[must_use]
+    pub fn declares(&self) -> bool {
+        !(self.types.is_empty() && self.directives.is_empty() && self.schemas.is_empty())
+    }
+
     /// スキーマの側が、位置も含めて `other` と同じか。
     #[must_use]
     pub fn declares_same(&self, other: &Self) -> bool {

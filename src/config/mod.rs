@@ -356,6 +356,21 @@ impl Patterns {
         self.files.iter().map(PathBuf::as_path)
     }
 
+    /// どのパターンの始まりも含む、いちばん深いディレクトリ。何も書かれていなければ `None`。
+    #[must_use]
+    pub fn directory(&self) -> Option<PathBuf> {
+        let files = self.literals().filter_map(Path::parent);
+        let mut all = files.chain(self.globs.iter().map(Pattern::base));
+        let first = all.next()?;
+        let common = all.fold(first, |common, next| {
+            let mut above = common.ancestors();
+            above
+                .find(|above| next.starts_with(above))
+                .unwrap_or(common)
+        });
+        Some(common.to_owned())
+    }
+
     pub fn globs(&self) -> &[Pattern] {
         &self.globs
     }
