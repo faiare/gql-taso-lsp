@@ -1,5 +1,6 @@
 //! Taso Code の GraphQL 言語サーバー。
 
+pub mod config;
 pub mod declarations;
 pub mod describe;
 pub mod diagnostics;

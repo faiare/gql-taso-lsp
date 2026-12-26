@@ -1,7 +1,18 @@
 //! 作業フォルダー。片方がもう片方の中にあってもよい。
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// 中を見ないディレクトリ。依存パッケージと、作り直せるもの。ほかに、`.` で始まるものも見ない。
+const SKIPPED: [&str; 3] = ["node_modules", "vendor", "target"];
+
+/// 設定で名指ししない限り、中を見ないディレクトリの名前か。
+#[must_use]
+pub fn is_skipped(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with('.') || SKIPPED.contains(&&*name)
+}
 
 /// 相手の並べた順の、作業フォルダー。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -31,6 +42,17 @@ impl Folders {
             .iter()
             .filter_map(|folder| Some((folder, path.strip_prefix(folder).ok()?)));
         containing.min_by_key(|(_, inner)| inner.as_os_str().len())
+    }
+
+    /// `path` が、どれかのフォルダーの中で、中を見ないディレクトリの外にあるか。
+    ///
+    /// 外側のフォルダーの、見ないディレクトリの中でも、作業フォルダーそのものの中なら見る。
+    #[must_use]
+    pub fn shows(&self, path: &Path) -> bool {
+        self.split(path).is_some_and(|(_, inner)| {
+            let mut above = inner.parent().into_iter().flatten();
+            !above.any(is_skipped)
+        })
     }
 
     /// `removed` を除いて、`added` を加えたもの。
