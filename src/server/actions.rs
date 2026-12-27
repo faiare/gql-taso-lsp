@@ -75,7 +75,9 @@ pub fn answer(
         index: &snapshot.index,
         sources: snapshot,
     };
-    let found = find(target, range, client.locale, cancelled);
+    let mut found = find(target, range, client.locale, cancelled);
+    // interface のフィールドは、既定の値ごと書き写す。
+    found.retain(|action| !snapshot.has_lost(&action.edit.text));
     let place = |range| client.encoding.range(tree.source.as_bytes(), range);
     let found = found.iter().map(|action| {
         let edit = json!({ "range": place(action.edit.range), "newText": action.edit.text });

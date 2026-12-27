@@ -5,7 +5,7 @@ use std::io::Write as _;
 
 use serde_json::{Value, json};
 
-use client::{Client, project, uri, write_file};
+use client::{Client, at, project, uri, write_file};
 
 #[allow(dead_code, reason = "一部の項目だけを使う")]
 mod client;
@@ -586,25 +586,93 @@ fn halves_of_surrogate_pairs_are_joined() {
     client.finish();
 }
 
-/// 片側だけの文字を編集に写すと、相手の文書を壊す。
+/// 片側だけの文字は、書き写さない編集なら妨げない。写すと、相手の文書を壊す。
 #[test]
-fn documents_with_half_a_character_are_not_formatted() {
+fn formatting_does_not_write_half_a_character() {
     let root = project("half-formatting", &[]);
     let path = root.join("a.graphql");
     let mut client = Client::open(&root, &json!({}));
-    client.did_open(&path, "type A{a(x:String=\"😀\"):Int}");
     let asked = json!({
         "textDocument": {"uri": uri(&path)},
         "options": {"tabSize": 2, "insertSpaces": true},
     });
+    let format = |client: &mut Client| {
+        let edits = client.request("textDocument/formatting", &asked);
+        edits.as_array().map(|edits| {
+            let texts = edits.iter().map(|edit| edit["newText"].as_str().unwrap());
+            texts.collect::<String>()
+        })
+    };
+    // 絵文字は、列 19 と 20。まわりの空白だけが変わる。
+    client.did_open(&path, "type A{a(x:String=\"😀\"):Int}");
     change_first_line(&mut client, &path, &[(20, 21, "")]);
-    assert_eq!(
-        client.request("textDocument/formatting", &asked),
-        json!(null)
+    let written = format(&mut client).unwrap();
+    assert!(!written.is_empty() && !written.contains('\u{fffd}'));
+
+    // 1 行のブロック文字列は、行を分けて書き直す。絵文字は、列 3 と 4。
+    let description = r#""""😀"""type A{a:Int}"#;
+    client.did_open(&path, description);
+    let whole = format(&mut client).unwrap();
+    assert!(whole.contains('😀'), "{whole}");
+    change_first_line(&mut client, &path, &[(4, 5, "")]);
+    assert_eq!(format(&mut client), None);
+
+    // ほかの文書の片側は、この文書の本物の `U+FFFD` を妨げない。
+    let other = root.join("b.graphql");
+    client.did_open(&other, "# 😀");
+    change_first_line(&mut client, &other, &[(3, 4, "")]);
+    client.did_open(&path, &description.replace('😀', "\u{fffd}"));
+    assert!(format(&mut client).unwrap().contains('\u{fffd}'));
+    client.finish();
+}
+
+/// interface のフィールドは、既定の値ごと書き写す。別の文書の片側も、写さない。
+#[test]
+fn declarations_with_half_a_character_are_not_copied() {
+    let root = project("half-declarations", &[]);
+    let (interface, path) = (root.join("i.graphql"), root.join("a.graphql"));
+    let literals = json!({"codeActionKind": {"valueSet": ["quickfix"]}});
+    let capabilities =
+        json!({"textDocument": {"codeAction": {"codeActionLiteralSupport": literals}}});
+    let mut client = Client::open(&root, &capabilities);
+    // 絵文字は、列 29 と 30。
+    client.did_open(
+        &interface,
+        "interface I { a(x: String = \"😀\"): Int c: Int }",
     );
-    change_first_line(&mut client, &path, &[(20, 20, r"\ude01")]);
-    let edits = client.request("textDocument/formatting", &asked);
-    assert!(!edits.as_array().unwrap().is_empty());
+    client.did_open(
+        &path,
+        "type A implements I { b: Int }\ntype B implements I {  b: Int }\ntype Query { a: A }",
+    );
+    let copied = |client: &mut Client| {
+        let completed = client.request("textDocument/completion", &at(&path, 1, 22));
+        let items = completed["items"].as_array().unwrap().iter();
+        let items = items.map(|item| item["textEdit"]["newText"].as_str().unwrap().to_owned());
+        let range =
+            json!({"start": {"line": 0, "character": 18}, "end": {"line": 0, "character": 19}});
+        let actions = client.request(
+            "textDocument/codeAction",
+            &json!({
+                "textDocument": {"uri": uri(&path)},
+                "range": range,
+                "context": {"diagnostics": []},
+            }),
+        );
+        (items.collect::<Vec<_>>(), actions.to_string())
+    };
+    let (items, actions) = copied(&mut client);
+    assert_eq!(items, ["a(x: String = \"😀\"): Int", "c: Int"]);
+    assert!(actions.contains('😀'), "{actions}");
+
+    change_first_line(&mut client, &interface, &[(30, 31, "")]);
+    let (items, actions) = copied(&mut client);
+    assert_eq!(items, ["c: Int"]);
+    assert_eq!(actions, "[]");
+
+    change_first_line(&mut client, &interface, &[(30, 30, r"\ude01")]);
+    let (items, actions) = copied(&mut client);
+    assert_eq!(items, ["a(x: String = \"😁\"): Int", "c: Int"]);
+    assert!(actions.contains('😁'), "{actions}");
     client.finish();
 }
 

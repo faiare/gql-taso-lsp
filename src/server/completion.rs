@@ -84,13 +84,15 @@ pub fn answer(
         return Value::Null;
     }
     let schema = snapshot.index.schema(path);
-    let found = complete(&Request {
+    let mut found = complete(&Request {
         schema,
         sources: snapshot,
         path,
         tree: &tree,
         offset: u32::try_from(offset).unwrap_or(u32::MAX),
     });
+    // interface のフィールドは、既定の値ごと書き写す。
+    found.items.retain(|item| !snapshot.has_lost(&item.text));
     let support = client.completion;
     let describer = Describer::new(snapshot);
     let uri = snapshot.uri(path);

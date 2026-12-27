@@ -7,7 +7,7 @@ use lsp_types::{FormattingOptions, Range, TextEdit};
 use serde_json::Value;
 
 use super::position::Positions;
-use super::query::{Answer, Client, Each, Snapshot, error};
+use super::query::{Answer, Client, Each, Snapshot, error, is_replaced};
 use crate::formatting::{Options, Unformatted, format};
 use crate::locale::localized;
 use crate::sources::Sources as _;
@@ -15,7 +15,7 @@ use crate::text::TextRange;
 
 /// ファイル `path` を整形する編集。`range` があれば、その中だけ。整形しなければ `null`。
 ///
-/// 絵文字の片側だけが残っている間は、整形しない。編集に写すと、相手の文書の片側が `U+FFFD` に変わる。
+/// 絵文字の片側だけを書き写すことになるときも、整形しない。相手の文書の片側が `U+FFFD` に変わる。
 ///
 /// # Errors
 ///
@@ -30,10 +30,6 @@ pub fn edits(
     let Some(tree) = snapshot.tree(path) else {
         return Answer::new(Value::Null, client.locale);
     };
-    let document = snapshot.documents.get(path);
-    if document.is_some_and(|document| document.text.has_halves()) {
-        return Answer::new(Value::Null, client.locale);
-    }
     let range = range.map(|range| {
         let start = client.encoding.offset(&tree.source, range.start);
         let end = client.encoding.offset(&tree.source, range.end);
@@ -55,6 +51,10 @@ pub fn edits(
             return Err(error(ErrorCode::RequestFailed, &message));
         }
     };
+    // 書く文字は、この文書から来たものだけ。
+    if snapshot.has_halves(path) && edits.iter().any(|edit| is_replaced(&edit.text)) {
+        return Answer::new(Value::Null, client.locale);
+    }
     let ends = edits.iter();
     let ends = ends.flat_map(|edit| [edit.range.start, edit.range.end]);
     let positions = Positions::new(client.encoding, tree.source.as_bytes(), ends.collect());
