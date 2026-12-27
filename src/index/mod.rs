@@ -431,8 +431,12 @@ impl Index {
             }
         }
         let mut unseen = MAX_NEARBY;
+        // 相手が渡したものは、近さによらず使う。
+        let at = |path: &PathBuf| files.binary_search_by(|(known, _)| (***known).cmp(path));
+        let given = self.layout.given().iter();
+        let given: Vec<usize> = given.filter_map(|path| at(path).ok()).collect();
         let mut find = |project: usize| {
-            let mut found = Vec::new();
+            let mut found = given.clone();
             let is_free = self.layout.free(project);
             for directory in self.layout.around(project) {
                 let near = near.get(&directory).map_or(&[][..], Vec::as_slice);
@@ -455,6 +459,7 @@ impl Index {
                 }
             }
             found.sort_unstable();
+            found.dedup();
             Some(found)
         };
         // 同じ設定のプロジェクトは、同じものを使うことが多い。
@@ -492,7 +497,8 @@ impl Index {
 
     /// 設定の指すスキーマが、すべて読めているか。`declaring` は、宣言を入れるファイルの、`files` の中の番号。
     ///
-    /// パターンのどれかに当たるファイルが 1 つもなければ、書き誤りか、ここでは分からない在りか。
+    /// パターンのどれかに当たるファイルが 1 つもなければ、書き誤りか、ここでは分からない在りか。設定のない
+    /// プロジェクトでは、相手が渡したスキーマがあるかを確かめる。
     fn has_all<'a>(
         &'a self,
         project: usize,
@@ -501,7 +507,8 @@ impl Index {
         checked: &mut Checked<'a>,
     ) -> bool {
         let Some(config) = self.layout.project(project) else {
-            return true;
+            let mut given = self.layout.given().iter();
+            return given.all(|path| self.files.contains_key(path.as_path()));
         };
         let next = checked.groups.len();
         let group = *checked.groups.entry(declaring).or_insert(next);
@@ -672,8 +679,24 @@ impl Index {
     pub fn set_folders(&mut self, folders: Folders) {
         if folders != *self.layout.folders() {
             let configs = self.layout.configs().to_vec();
-            self.arrange(Layout::new(folders, configs));
+            let given = self.layout.given().to_vec();
+            self.arrange(Layout::new(folders, configs).with_given(given));
         }
+    }
+
+    /// 相手が渡したスキーマのファイルを、`given` に変える。
+    ///
+    /// 返すのは、足したものと除いたもの。中身は、この後で読み直す。
+    pub fn set_given(&mut self, given: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+        let layout = Layout::clone(&self.layout).with_given(given);
+        let (before, after) = (self.layout.given(), layout.given());
+        let removed = before.iter().filter(|path| !layout.is_given(path));
+        let added = after.iter().filter(|path| !self.layout.is_given(path));
+        let changed: Vec<PathBuf> = removed.chain(added).cloned().collect();
+        if !changed.is_empty() {
+            self.arrange(layout);
+        }
+        changed
     }
 
     /// 設定を変え、ファイルをまとめて置き換える。`None` なら除く。
@@ -683,7 +706,8 @@ impl Index {
         files: impl IntoIterator<Item = (PathBuf, Option<FileSummary>)>,
     ) {
         let folders = self.layout.folders().clone();
-        let layout = Layout::new(folders, configs);
+        let given = self.layout.given().to_vec();
+        let layout = Layout::new(folders, configs).with_given(given);
         for (path, summary) in files {
             match summary {
                 Some(summary) => {

@@ -534,7 +534,8 @@ pub fn reload(index: &Index, paths: &HashSet<PathBuf>) -> Reloaded {
             skipped,
         };
     }
-    let layout = Layout::new(layout.folders().clone(), configs.clone());
+    let given = layout.given().to_vec();
+    let layout = Layout::new(layout.folders().clone(), configs.clone()).with_given(given);
     report(&layout);
     let (mut files, skipped) = wanted(&layout, find_in(layout.folders()));
     let is_kept = |path: &PathBuf| !is_changed(path) && index.file(path).is_some();

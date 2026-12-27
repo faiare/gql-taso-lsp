@@ -797,3 +797,117 @@ documents: gen/dist/*.js",
     assert!(is_ignored(plain.layout(), &root.join("node_modules")));
     assert!(!is_ignored(plain.layout(), Path::new("/elsewhere/a.ts")));
 }
+
+/// 相手が渡したスキーマは、設定のない所と、手元のスキーマを指していない設定の所だけで使う。
+#[test]
+fn given_schemas_are_used_where_no_config_names_its_own() {
+    let root = root(
+        "given",
+        &[
+            (
+                "out/api.json",
+                r#"{"__schema": {"types": [{"kind": "OBJECT", "name": "Query", "fields": [{"name": "given", "args": [], "type": {"kind": "SCALAR", "name": "Int"}}]}, {"kind": "SCALAR", "name": "String"}]}}"#,
+            ),
+            ("out/more.graphql", "extend type Query { more: Int }"),
+            ("one/q.graphql", "{ given }"),
+            ("one/local.graphql", "extend type Query { local: Int }"),
+            (
+                "one/remote/.graphqlrc",
+                "schema: https://example.com/graphql",
+            ),
+            ("one/remote/q.graphql", "{ given }"),
+            ("one/own/.graphqlrc", "schema: s.graphql"),
+            ("one/own/s.graphql", "type Query { own: Int }"),
+            ("one/own/q.graphql", "{ own }"),
+            ("two/q.graphql", "{ given }"),
+        ],
+    );
+    let folders = Folders::new([root.join("one"), root.join("two")]);
+    let mut index = load(folders, |_, _| {});
+    let (json, more) = (root.join("out/api.json"), root.join("out/more.graphql"));
+    let seen = |index: &Index, path: &str| {
+        let mut found = fields(index, &root.join(path), "Query");
+        found.sort();
+        found
+    };
+    let own = |index: &Index| assert_eq!(seen(index, "one/own/q.graphql"), ["own"]);
+    let is_closed = |index: &Index, path: &str| index.schema(&root.join(path)).is_closed();
+    assert_eq!(seen(&index, "one/q.graphql"), ["local"]);
+    assert!(seen(&index, "two/q.graphql").is_empty());
+
+    let changed = index.set_given([more.clone(), json.clone(), json.clone()]);
+    assert_eq!(changed, [&*json, &*more]);
+    // 読むまでは、揃っていないものとする。
+    assert!(!is_closed(&index, "two/q.graphql") && is_closed(&index, "one/own/q.graphql"));
+    assert!(update(&mut index, &changed));
+    assert_eq!(seen(&index, "one/q.graphql"), ["given", "local", "more"]);
+    assert_eq!(
+        seen(&index, "one/remote/q.graphql"),
+        ["given", "local", "more"]
+    );
+    assert_eq!(seen(&index, "two/q.graphql"), ["given", "more"]);
+    assert!(is_closed(&index, "one/q.graphql") && is_closed(&index, "two/q.graphql"));
+    assert!(!is_closed(&index, "one/remote/q.graphql"));
+    own(&index);
+    let watched = index.layout().watched();
+    assert!(watched.iter().any(|one| one.directory == root.join("out")));
+    assert!(index.set_given([json.clone(), more.clone()]).is_empty());
+
+    // ほかの設定やフォルダーが変わっても残る。
+    write(&root.join("two/.graphqlrc"), "schema: none.graphql");
+    assert!(update(&mut index, &[root.join("two/.graphqlrc")]));
+    assert_eq!(seen(&index, "two/q.graphql"), ["given", "more"]);
+    index.set_folders(Folders::new([root.join("one")]));
+    assert_eq!(seen(&index, "one/q.graphql"), ["given", "local", "more"]);
+
+    // 消えれば揃っていないものになり、戻れば読む。
+    let text = fs::read_to_string(&json).unwrap();
+    fs::remove_file(&json).unwrap();
+    assert!(update(&mut index, std::slice::from_ref(&json)));
+    assert_eq!(seen(&index, "one/q.graphql"), ["local", "more"]);
+    assert!(!is_closed(&index, "one/q.graphql"));
+    write(&json, &text);
+    assert!(update(&mut index, std::slice::from_ref(&json)));
+    assert!(is_closed(&index, "one/q.graphql"));
+
+    let changed = index.set_given([]);
+    assert_eq!(changed.len(), 2);
+    update(&mut index, &changed);
+    assert!(index.file(&json).is_none() && index.file(&more).is_none());
+    assert_eq!(seen(&index, "one/q.graphql"), ["local"]);
+    assert!(is_closed(&index, "one/q.graphql"));
+    own(&index);
+}
+
+/// 作業フォルダーの中のものは、渡すのをやめても、もとの扱いに戻るだけ。
+#[test]
+fn given_schemas_may_be_inside_the_folder() {
+    let root = root(
+        "given_inside",
+        &[
+            ("app/.graphqlrc", "schema: s.graphql"),
+            ("app/s.graphql", "type Query { own: Int }"),
+            ("q.graphql", "{ own }"),
+            ("node_modules/api.graphql", "type User { id: ID }"),
+        ],
+    );
+    let mut index = open(&root);
+    let query = root.join("q.graphql");
+    let given = [
+        root.join("app/s.graphql"),
+        root.join("node_modules/api.graphql"),
+    ];
+    let changed = index.set_given(given.clone());
+    update(&mut index, &changed);
+    assert_eq!(fields(&index, &query, "Query"), ["own"]);
+    assert_eq!(fields(&index, &query, "User"), ["id"]);
+    assert!(!is_ignored(index.layout(), &given[1]));
+    let app = root.join("app/q.graphql");
+    assert_eq!(fields(&index, &app, "Query"), ["own"]);
+    assert!(fields(&index, &app, "User").is_empty());
+    let changed = index.set_given([]);
+    update(&mut index, &changed);
+    assert!(index.file(&given[0]).is_some() && index.file(&given[1]).is_none());
+    assert!(fields(&index, &query, "Query").is_empty());
+    assert_eq!(fields(&index, &app, "Query"), ["own"]);
+}

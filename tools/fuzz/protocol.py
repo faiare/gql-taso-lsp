@@ -200,7 +200,10 @@ class Server:
                 self.fail(f"仕様に合わない: {message}")
             self.notices += method == "window/showMessage"
             if "id" in message:
-                self._write({"id": message["id"], "result": None})
+                # 設定は、尋ねられた項目ごとに答える。
+                is_settings = method == "workspace/configuration"
+                result = [None] * len(message["params"]["items"]) if is_settings else None
+                self._write({"id": message["id"], "result": result})
             return
         if message["id"] not in self.pending:
             self.fail(f"待っていない応答か、2 度目の応答: {message}")

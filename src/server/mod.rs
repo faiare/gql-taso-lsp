@@ -18,6 +18,7 @@ mod position;
 mod query;
 mod references;
 mod selection;
+mod settings;
 mod signature;
 mod symbols;
 mod tokens;
@@ -31,18 +32,20 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use lsp_server::{ErrorCode, Message, Notification, Request, RequestId, Response, ResponseError};
 use lsp_types::notification::{
-    Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders,
-    DidCloseTextDocument, DidOpenTextDocument, Exit, Initialized, Notification as _, Progress,
-    ShowMessage,
+    Cancel, DidChangeConfiguration, DidChangeTextDocument, DidChangeWatchedFiles,
+    DidChangeWorkspaceFolders, DidCloseTextDocument, DidOpenTextDocument, Exit, Initialized,
+    Notification as _, Progress, ShowMessage,
 };
 use lsp_types::request::{
     Initialize, RegisterCapability, Request as _, SemanticTokensRefresh, Shutdown,
-    UnregisterCapability, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
+    UnregisterCapability, WorkDoneProgressCreate, WorkspaceConfiguration,
+    WorkspaceDiagnosticRefresh,
 };
 use lsp_types::{
     DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern, MessageType,
@@ -86,6 +89,12 @@ const WATCHING: &str = "gql-taso-lsp/watching";
 
 /// 設定の指すファイルの見張りの登録の印。変わるたびに、後ろに番号を付けて登録し直す。
 const WATCHING_NAMED: &str = "gql-taso-lsp/watching-named";
+
+/// 相手の設定の変更を知らせてもらう登録の印。登録の要求の番号にも使う。
+const CONFIGURING: &str = "gql-taso-lsp/configuring";
+
+/// 相手の設定の答えを待って、要求に答え始めない時間の上限。普通は、すぐに届く。
+const SETTINGS_WAIT: Duration = Duration::from_secs(2);
 
 /// メインループが受け取るもの。
 enum Event {
@@ -170,12 +179,23 @@ fn serve(
     let result = capabilities::initialize_result(server.client, server.has_folders);
     server.respond(id, Ok(result.to_string()));
     server.start_indexing();
-    for event in incoming {
-        if let Some(code) = server.handle(event) {
-            return Ok(code);
+    loop {
+        let event = match server.settings_deadline {
+            Some(deadline) => {
+                incoming.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            }
+            None => incoming.recv().map_err(RecvTimeoutError::from),
+        };
+        match event {
+            Ok(event) => {
+                if let Some(code) = server.handle(event) {
+                    return Ok(code);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => server.stop_waiting_for_settings(),
+            Err(RecvTimeoutError::Disconnected) => return Ok(ExitCode::FAILURE),
         }
     }
-    Ok(ExitCode::FAILURE)
 }
 
 /// `initialize` を待つ。その前に終わったら `None`。
@@ -284,6 +304,14 @@ struct Server {
     /// 設定の指すファイルのために見張っている所と、それを登録した回。
     watched: Vec<Watched>,
     watched_times: u32,
+    /// 相手の設定を尋ねられるか。
+    has_settings: bool,
+    /// 設定が変わったら知らせてほしいことの登録を、相手が受け付けるか。
+    registers_settings: bool,
+    /// 設定を尋ねた回数。後から尋ねたものの答えだけを使う。
+    settings_times: u32,
+    /// 最後に尋ねた設定の答えを、いつまで待つか。待つ間は、要求に答え始めない。
+    settings_deadline: Option<Instant>,
     /// 作業フォルダーを、相手が扱うか。
     has_folders: bool,
     shows_progress: bool,
@@ -323,6 +351,10 @@ impl Server {
                 == true,
             watched: Vec::new(),
             watched_times: 0,
+            has_settings: workspace["configuration"] == true,
+            registers_settings: workspace["didChangeConfiguration"]["dynamicRegistration"] == true,
+            settings_times: 0,
+            settings_deadline: None,
             has_folders: workspace["workspaceFolders"] == true,
             shows_progress: capabilities["window"]["workDoneProgress"] == true,
             reporting: Reporting::Off,
@@ -452,6 +484,9 @@ impl Server {
 
     /// 待っていた変更が索引に入った要求の、答えを作り始める。
     fn start_ready(&mut self) {
+        if self.settings_deadline.is_some() {
+            return;
+        }
         for (ticket, request) in &mut self.requests {
             if request.revision.is_some() || request.needs > self.applied {
                 continue;
@@ -550,6 +585,8 @@ impl Server {
 
         match sent.method.as_str() {
             Initialized::METHOD => {
+                self.ask_settings();
+                self.ask_to_tell_settings();
                 self.ask_to_watch();
                 self.ask_to_report();
             }
@@ -600,6 +637,8 @@ impl Server {
                 let is_settled = self.reading.is_none();
                 self.reload(paths.filter(|path| !(is_settled && is_ignored(index.layout(), path))));
             }
+            // 届いた値は使わず、尋ね直す。何を書いて知らせるかは、相手によって違う。
+            DidChangeConfiguration::METHOD => self.ask_settings(),
             DidChangeWorkspaceFolders::METHOD => {
                 let event = params::<DidChangeWorkspaceFolders>(sent)?.event;
                 self.change_folders(
@@ -693,6 +732,7 @@ impl Server {
 
     fn indexed(&mut self, mut index: Index) {
         index.set_folders(self.snapshot.folders.clone());
+        index.set_given(self.snapshot.index.layout().given().to_vec());
         let documents = self.snapshot.documents.iter();
         index.apply(documents.map(|(path, document)| (path.clone(), indexed(&document.tree))));
         self.snapshot.index = Arc::new(index);
@@ -793,14 +833,19 @@ impl Server {
 
     fn register_watchers(&self, id: String, watchers: Vec<FileSystemWatcher>) {
         let options = DidChangeWatchedFilesRegistrationOptions { watchers };
+        self.register(id, DidChangeWatchedFiles::METHOD, json!(options));
+    }
+
+    /// 知らせ `method` を送るように頼む。
+    fn register(&self, id: String, method: &str, options: Value) {
         self.send(Request::new(
             id.clone().into(),
             RegisterCapability::METHOD.into(),
             RegistrationParams {
                 registrations: vec![Registration {
                     id,
-                    method: DidChangeWatchedFiles::METHOD.into(),
-                    register_options: Some(json!(options)),
+                    method: method.into(),
+                    register_options: Some(options),
                 }],
             },
         ));
@@ -817,6 +862,70 @@ impl Server {
         self.snapshot_changed();
         self.reload(removed.iter().chain(added).cloned());
         // 索引が変わらなくても、どのファイルを調べるかは変わる。
+        self.refresh();
+    }
+
+    // 相手の設定。
+
+    fn ask_settings(&mut self) {
+        if !self.has_settings || self.shut_down {
+            return;
+        }
+        self.settings_times += 1;
+        // 続けて変わっても、待つ時間を延ばさない。
+        self.settings_deadline
+            .get_or_insert_with(|| Instant::now() + SETTINGS_WAIT);
+        self.send(Request::new(
+            settings_id(self.settings_times),
+            WorkspaceConfiguration::METHOD.into(),
+            json!({ "items": [{ "section": settings::SECTION }] }),
+        ));
+    }
+
+    /// 設定が変わったら、知らせるように頼む。
+    fn ask_to_tell_settings(&self) {
+        if self.has_settings && self.registers_settings {
+            self.register(
+                CONFIGURING.into(),
+                DidChangeConfiguration::METHOD,
+                json!({ "section": settings::SECTION }),
+            );
+        }
+    }
+
+    /// 最後に尋ねた設定の答えが届いた。断られたら、前の設定のままにする。
+    fn settings_answered(&mut self, response: &Response) {
+        self.settings_deadline = None;
+        match &response.response_result {
+            Ok(result) => self.change_given(settings::schemas(&result[0])),
+            Err(error) => eprintln!("cannot get the settings: {}", error.message),
+        }
+        self.start_ready();
+    }
+
+    /// 相手が設定を答えないので、いまの索引で答え始める。後から届けば、そのときに使う。
+    fn stop_waiting_for_settings(&mut self) {
+        eprintln!("the client has not answered `workspace/configuration` yet");
+        self.settings_deadline = None;
+        self.start_ready();
+    }
+
+    /// 相手が渡したスキーマのファイルを変え、足したものと除いたものを読み直す。
+    fn change_given(&mut self, given: Vec<PathBuf>) {
+        if given.is_empty() && self.snapshot.index.layout().given().is_empty() {
+            return;
+        }
+        let changed = Arc::make_mut(&mut self.snapshot.index).set_given(given);
+        if changed.is_empty() {
+            return;
+        }
+        self.snapshot_changed();
+        self.reload(changed);
+        // 待たせていた要求にも、読み終えてから答える。
+        for request in self.requests.values_mut() {
+            request.needs = self.received;
+        }
+        // ファイルがなくて索引が変わらなくても、スキーマが揃っているかは変わる。
         self.refresh();
     }
 
@@ -907,6 +1016,9 @@ impl Server {
             }
             return;
         }
+        if response.id == settings_id(self.settings_times) {
+            return self.settings_answered(response);
+        }
         if self.reporting != Reporting::Asked || response.id != INDEXING.to_owned().into() {
             return;
         }
@@ -949,6 +1061,11 @@ impl Server {
 /// 尋ね直すように頼む要求 `method` の番号。
 fn refresh_id(method: &str) -> RequestId {
     format!("gql-taso-lsp/{method}").into()
+}
+
+/// `times` 回目に設定を尋ねる要求の番号。
+fn settings_id(times: u32) -> RequestId {
+    format!("gql-taso-lsp/settings/{times}").into()
 }
 
 fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {
