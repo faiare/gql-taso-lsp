@@ -652,35 +652,70 @@ class Session:
             self.did_open(self.server, Document(uri, language, edited[uri]))
         for uri in edits.keys() - set(opened):
             self.change(self.documents[uri], edited[uri], [{"text": edited[uri]}])
-        after = self.codes(looked)
+        items = self.items(looked)
+        after = self.counted(items)
         notices = self.server.notices - self.noticed
         self.noticed = self.server.notices
         def kinds(found):
             return Counter(code for code, _ in found.elements())
 
         # 直すと、その中に隠れていた別の誤りが出ることはある。
-        is_worse = kinds(after)["syntax"] > kinds(before)["syntax"]
-        is_worse |= name == "codeAction" and not before - after
+        is_broken = kinds(after)["syntax"] > kinds(before)["syntax"]
+        is_worse = is_broken or name == "codeAction" and not before - after
         # 変えなかった所を知らせたときは、そこが誤りになってよい。
         # 知らない名前だったものは、新しい名前と同じなら、名前を変えたものを指すようになり、別の誤りに変わりうる。
         named = [(code, text) for code, text in (before - after).elements()
                  if code.startswith("unknown-") and f"`{title}`" in text]  # fmt: skip
         added = (kinds(after) - kinds(before)).total()
         is_worse |= name == "rename" and not notices and added > len(named)
-        if is_worse:
-            raise Failure(f"{name} で誤りが変わった: {title!r} {edits}\n前: {before}\n後: {after}")
         for uri in opened:
             self.server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         for uri in edits.keys() - set(opened):
             self.change(self.documents[uri], texts[uri], [{"text": texts[uri]}])
+        if is_worse and name == "rename" and not is_broken:
+            # スキーマが揃っていると言えない間は、知らない名前でも、誤りに出ていない。
+            places = self.unresolved(looked, title, edits)
+            starts = [(uri, item["range"]["start"]) for uri, item in items]
+            starts = [(uri, start["line"], start["character"]) for uri, start in starts]
+            others = [item for item, start in zip(items, starts) if start not in places]
+            is_worse = bool(kinds(self.counted(others)) - kinds(before))
+        if is_worse:
+            raise Failure(f"{name} で誤りが変わった: {title!r} {edits}\n前: {before}\n後: {after}")
 
-    def codes(self, uris):
-        """文書 `uris` の誤りの、種類と文ごとの数。"""
-        found = Counter()
+    def unresolved(self, uris, name, edits):
+        """文書 `uris` に元からある `name` のうち、何も指していないものの、編集 `edits` を当てた後の位置。"""
+        found = set()
+        for uri in uris:
+            text = Text(self.text_of(uri), self.is_utf8)
+            changed = [(*text.range(edit["range"]), edit["newText"]) for edit in edits.get(uri, [])]
+            edited = text.apply(edits.get(uri, []))
+            for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", text.text, re.ASCII):
+                at = match.start()
+                if any(start < match.end() and at < end for start, end, _ in changed):
+                    continue
+                place = position(text.text, at, self.is_utf8)
+                params = {"textDocument": {"uri": uri}, "position": place}
+                if not self.server.ask("textDocument/definition", params):
+                    at += sum(len(new) - (end - start) for start, end, new in changed if end <= at)
+                    place = position(edited, at, self.is_utf8)
+                    found.add((uri, place["line"], place["character"]))
+        return found
+
+    def items(self, uris):
+        """文書 `uris` の誤りと、その文書。"""
+        found = []
         for uri in uris:
             report = self.server.ask("textDocument/diagnostic", {"textDocument": {"uri": uri}})
-            found.update((item["code"], item["message"]) for item in report["items"])
+            found += [(uri, item) for item in report["items"]]
         return found
+
+    @staticmethod
+    def counted(items):
+        """誤りの、種類と文ごとの数。"""
+        return Counter((item["code"], item["message"]) for _, item in items)
+
+    def codes(self, uris):
+        return self.counted(self.items(uris))
 
     def check_formatted(self, name, document, params, after):
         self.checked[name] += 1
