@@ -10,7 +10,18 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 ROOT = Path(__file__).resolve().parents[2]
-MODEL = json.loads((ROOT / "tests/client/metaModel.json").read_text())
+
+
+def model():
+    """試験のクレート（taso-lsp-testing）に入っている metaModel。"""
+    command = ["cargo", "metadata", "--locked", "--format-version", "1"]
+    listed = subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout
+    packages = json.loads(listed)["packages"]
+    manifest = next(one["manifest_path"] for one in packages if one["name"] == "taso-lsp-testing")
+    return json.loads((Path(manifest).parent / "src/metaModel.json").read_text(encoding="utf-8"))
+
+
+MODEL = model()
 KINDS = {
     kind: {item["name"]: item for item in MODEL[kind]}
     for kind in ["structures", "enumerations", "typeAliases"]

@@ -24,7 +24,11 @@ rayon = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 # php-taso-lsp と共通の土台。メッセージの読み書き・位置の変換・`file:` の URI。
-taso-lsp-base = { git = "https://github.com/faiare/taso-lsp-base", tag = "v0.1.1" }
+taso-lsp-base = { git = "https://github.com/faiare/taso-lsp-base", tag = "v0.2.0" }
+
+# 試験のクライアントと、LSP の仕様との照合。上と同じ版にする。
+[dev-dependencies]
+taso-lsp-testing = { git = "https://github.com/faiare/taso-lsp-base", tag = "v0.2.0" }
 
 # 最適化しないと、時間の上限のある試験（`tests/extreme.rs`）が、CI の機械では間に合わない。
 [profile.test]
