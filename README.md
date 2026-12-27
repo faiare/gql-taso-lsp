@@ -30,6 +30,22 @@ The server reads `.graphqlrc`, `.graphqlrc.{json,yml,yaml}`, `graphql.config.{js
 TypeScript or TOML are not read. The server never uses the network: when a configuration names its
 schema only by URL, nearby schema files are used instead, and unknown names are not reported.
 
+### Schemas outside the workspace
+
+A client can name further schema files, such as ones it has downloaded, in the `gql-taso-lsp` section
+of its settings. The server asks for it with `workspace/configuration`, and asks again after
+`workspace/didChangeConfiguration`.
+
+```json
+{ "gql-taso-lsp": { "schemas": ["/absolute/path/to/schema.json"] } }
+```
+
+Each entry is the absolute path of a `.graphql`, `.graphqls` or `.gql` file, or of an introspection
+result (`.json`, with any name). Glob patterns are not supported. The files are added to the schema of
+every workspace folder for the files that no configuration covers. They are also used, together with nearby
+schema files, by projects whose configuration does not lead to any local schema file. Projects whose
+configuration does are not affected. While a named file cannot be read, unknown names are not reported.
+
 ## Installation
 
 Download an archive from the [releases](https://github.com/faiare/gql-taso-lsp/releases).

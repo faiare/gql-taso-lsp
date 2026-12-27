@@ -689,3 +689,133 @@ fn messages_after_a_body_of_unknown_length_are_read() {
     assert_eq!(client.diagnostics(&root.join("a.graphql")).len(), 1);
     assert!(client.finish().contains("unreadable"));
 }
+
+/// 届いている、設定の要求の番号。なければ、届くまで待つ。
+fn asked_for_settings(client: &mut Client) -> Value {
+    let is_asked = |sent: &Value| sent["method"] == "workspace/configuration";
+    loop {
+        if let Some(at) = client.others.iter().position(is_asked) {
+            let sent = client.others.remove(at);
+            let expected = json!({"items": [{"section": "gql-taso-lsp"}]});
+            assert_eq!(sent["params"], expected);
+            return sent["id"].clone();
+        }
+        let sent = client.receive();
+        client.others.push(sent);
+    }
+}
+
+fn answer_settings(client: &mut Client, id: &Value, schemas: &[&std::path::Path]) {
+    let result = json!([{ "schemas": schemas }]);
+    let answer = json!({"jsonrpc": "2.0", "id": id, "result": result});
+    client.write(&answer.to_string());
+}
+
+/// 作業フォルダーの外のスキーマを、相手の設定から使う。
+#[test]
+fn schemas_are_given_by_the_settings() {
+    let root = project(
+        "settings",
+        &[
+            ("files/shop.graphql", SHOP),
+            ("files/admin.graphql", ADMIN),
+            ("app/q.graphql", "{ me { role } }"),
+        ],
+    );
+    let (shop, admin) = (
+        root.join("files/shop.graphql"),
+        root.join("files/admin.graphql"),
+    );
+    let query = root.join("app/q.graphql");
+    let declared = json!({"workspace": {
+        "configuration": true,
+        "didChangeConfiguration": {"dynamicRegistration": true},
+        "didChangeWatchedFiles": {"dynamicRegistration": true, "relativePatternSupport": true},
+    }});
+    let mut client = Client::open(&root.join("app"), &declared);
+    let document = json!({"textDocument": {"uri": uri(&query)}});
+    // 設定より先に尋ねても、設定のスキーマで答える。
+    let early = client.send("textDocument/diagnostic", &document);
+    let id = asked_for_settings(&mut client);
+    answer_settings(&mut client, &id, &[&shop]);
+    let report = client.response(early);
+    let items = report["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{report}");
+    assert!(items[0]["message"].as_str().unwrap().contains("role"));
+    assert_eq!(
+        client.defined(&query, (0, 3)),
+        [("shop.graphql".to_owned(), 0)]
+    );
+    let registered = client.others.iter();
+    let registered = registered.map(|sent| &sent["params"]["registrations"][0]);
+    let registered: Vec<_> = registered.collect();
+    let is_for = |method: &str| registered.iter().any(|one| one["method"] == method);
+    assert!(is_for("workspace/didChangeConfiguration"));
+    let watchers = registered
+        .iter()
+        .filter_map(|one| one["registerOptions"]["watchers"][0]["globPattern"]["baseUri"].as_str());
+    assert_eq!(watchers.collect::<Vec<_>>(), [uri(&root.join("files"))]);
+
+    // ディスクで変われば読み直す。
+    write_file(&shop, &format!("{SHOP}extend type User {{ role: Int }}"));
+    client.file_changed(&shop, 2);
+    assert_eq!(client.diagnostics(&query), []);
+
+    // 続けて変われば、最後に尋ねたものの答えを使う。
+    let change = json!({"settings": null});
+    client.notify("workspace/didChangeConfiguration", &change);
+    let old = asked_for_settings(&mut client);
+    client.notify("workspace/didChangeConfiguration", &change);
+    let new = asked_for_settings(&mut client);
+    answer_settings(&mut client, &old, &[]);
+    answer_settings(&mut client, &new, &[&admin]);
+    assert_eq!(
+        client.defined(&query, (0, 3)),
+        [("admin.graphql".to_owned(), 0)]
+    );
+
+    // 断られたら、前のまま。
+    client.notify("workspace/didChangeConfiguration", &change);
+    let id = asked_for_settings(&mut client);
+    let refused = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "no"}});
+    client.write(&refused.to_string());
+    assert_eq!(
+        client.defined(&query, (0, 3)),
+        [("admin.graphql".to_owned(), 0)]
+    );
+
+    client.notify("workspace/didChangeConfiguration", &change);
+    let id = asked_for_settings(&mut client);
+    let nothing = json!({"jsonrpc": "2.0", "id": id, "result": [null]});
+    client.write(&nothing.to_string());
+    assert_eq!(client.definition(&query, (0, 3)), json!([]));
+    assert!(client.finish().contains("cannot get the settings: no"));
+}
+
+/// 尋ねられない相手には、変更を知らされても尋ねない。
+#[test]
+fn settings_are_asked_for_only_when_the_client_answers() {
+    let root = project("no_settings", &[("a.graphql", BROKEN)]);
+    let mut client = Client::open(&root, &json!({}));
+    client.notify("workspace/didChangeConfiguration", &json!({"settings": {}}));
+    ready(&mut client, &root.join("a.graphql"));
+    assert!(client.others.is_empty(), "{:?}", client.others);
+}
+
+/// 設定を答えない相手にも答え、後から届いた設定も使う。
+#[test]
+fn settings_that_come_late_do_not_stop_the_answers() {
+    let root = project(
+        "late_settings",
+        &[("files/shop.graphql", SHOP), ("app/q.graphql", "{ me }")],
+    );
+    let query = root.join("app/q.graphql");
+    let declared = json!({"workspace": {"configuration": true}});
+    let mut client = Client::open(&root.join("app"), &declared);
+    assert_eq!(client.definition(&query, (0, 3)), json!([]));
+    let id = asked_for_settings(&mut client);
+    answer_settings(&mut client, &id, &[&root.join("files/shop.graphql")]);
+    let found = [("shop.graphql".to_owned(), 0)];
+    assert_eq!(client.defined(&query, (0, 3)), found);
+    assert!(client.finish().contains("has not answered"));
+}

@@ -21,6 +21,10 @@ use crate::syntax::Language;
 pub struct Layout {
     folders: Folders,
     configs: Arc<[Config]>,
+    /// 設定ファイルでなく、相手が渡したスキーマのファイル。順に並べ、重ならない。あるとは限らない。
+    ///
+    /// 設定のないプロジェクトのすべてに入れ、手元のスキーマを指していない設定のプロジェクトでも使う。
+    given: Arc<[PathBuf]>,
     projects: Vec<Arc<Project>>,
     matcher: Matcher,
     /// 設定の指すファイルの一部を、上限を超えたために調べないプロジェクト。
@@ -135,6 +139,7 @@ impl Layout {
         let mut layout = Self {
             folders,
             configs: configs.into(),
+            given: Arc::default(),
             projects,
             matcher,
             partial,
@@ -143,8 +148,25 @@ impl Layout {
             around,
             pointed: HashMap::default(),
         };
+        layout.point();
+        layout
+    }
+
+    /// 相手が渡したスキーマのファイルを、`given` に替えたもの。
+    #[must_use]
+    pub fn with_given(mut self, given: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut given: Vec<PathBuf> = given.into_iter().collect();
+        given.sort_unstable();
+        given.dedup();
+        self.given = given.into();
+        self.point();
+        self
+    }
+
+    /// [`Self::pointed`] を作り直す。
+    fn point(&mut self) {
         let mut pointed = HashMap::default();
-        for path in layout.named_files().chain(layout.outside()) {
+        for path in self.named_files().chain(self.outside()) {
             pointed.insert(path.to_owned(), true);
             for above in path.ancestors().skip(1) {
                 if pointed.contains_key(above) {
@@ -153,8 +175,19 @@ impl Layout {
                 pointed.insert(above.to_owned(), false);
             }
         }
-        layout.pointed = pointed;
-        layout
+        self.pointed = pointed;
+    }
+
+    /// 相手が渡したスキーマのファイル。パスの順。
+    #[must_use]
+    pub fn given(&self) -> &[PathBuf] {
+        &self.given
+    }
+
+    pub(super) fn is_given(&self, path: &Path) -> bool {
+        self.given
+            .binary_search_by(|known| (**known).cmp(path))
+            .is_ok()
     }
 
     #[must_use]
@@ -256,9 +289,12 @@ impl Layout {
         let documents: Box<[usize]> = documents.map(|hit| hit.project).collect();
         let (home, role) = self.home(path, &hits, &schemas, &documents);
         let mut above = path.ancestors().skip(1);
+        let unconfigured = self.projects.len()..self.count();
         Membership {
             home,
-            schemas: if home >= self.projects.len() {
+            schemas: if self.is_given(path) {
+                schemas.into_iter().chain(unconfigured).collect()
+            } else if unconfigured.contains(&home) {
                 [home].into()
             } else {
                 schemas
@@ -348,9 +384,10 @@ impl Layout {
 
     // ファイルの集め方。
 
-    /// 設定が名前で指しているファイル。あるとは限らない。
+    /// 設定か相手が、名前で指しているファイル。重なることがある。あるとは限らない。
     pub fn named_files(&self) -> impl Iterator<Item = &Path> {
-        self.matcher.files(SCHEMA | DOCUMENTS)
+        let given = self.given.iter().map(PathBuf::as_path);
+        self.matcher.files(SCHEMA | DOCUMENTS).chain(given)
     }
 
     /// 作業フォルダーを順に見ても届かない所から始まる、パターンの始まり。重なることがある。
@@ -403,18 +440,21 @@ impl Layout {
         if is_introspection(path) {
             return self.is_schema(path) || has_usual_name(path) && self.folders.shows(path);
         }
-        Language::of(path).is_some()
-            && (self.folders.collects(path) || {
-                let mut hits = self.matcher.find(path).into_iter();
-                hits.any(|hit| hit.is(SCHEMA) || hit.is(DOCUMENTS))
-            })
+        let language = Language::of(path);
+        language.is_some()
+            && (self.folders.collects(path)
+                || language == Some(Language::GraphQl) && self.is_given(path)
+                || {
+                    let mut hits = self.matcher.find(path).into_iter();
+                    hits.any(|hit| hit.is(SCHEMA) || hit.is(DOCUMENTS))
+                })
     }
 
-    /// 設定がスキーマとして指しているか。
+    /// 設定か相手が、スキーマとして指しているか。
     #[must_use]
     pub fn is_schema(&self, path: &Path) -> bool {
         let mut hits = self.matcher.find(path).into_iter();
-        hits.any(|hit| hit.is(SCHEMA))
+        self.is_given(path) || hits.any(|hit| hit.is(SCHEMA))
     }
 }
 
