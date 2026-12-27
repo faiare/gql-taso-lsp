@@ -23,6 +23,7 @@ use lsp_types::{
 use serde::de::DeserializeOwned;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
+use taso_lsp_base::text::Text;
 
 use super::folding::{self, Folding};
 use super::pointed::Pointed;
@@ -47,6 +48,8 @@ pub struct Document {
     pub uri: Uri,
     /// 相手の付けた版。
     pub version: i32,
+    /// `tree` の読んだ内容と、その中の片側だけの文字。編集は、これに当てる。
+    pub text: Text,
     pub tree: Arc<Tree>,
 }
 
@@ -89,6 +92,20 @@ impl Snapshot {
         project::is_source(&path).then_some(path)
     }
 
+    /// 開いていて、片側だけの文字（絵文字の片側など）が残っているか。
+    pub fn has_halves(&self, path: &Path) -> bool {
+        let document = self.documents.get(path);
+        document.is_some_and(|document| document.text.has_halves())
+    }
+
+    /// ほかの文書からも写した `written` に、片側だけの文字の代わりのものがあるかもしれないか。
+    ///
+    /// もとの値と違うので、相手の文書に書いてはならない。
+    pub fn has_lost(&self, written: &str) -> bool {
+        let mut documents = self.documents.values();
+        is_replaced(written) && documents.any(|document| document.text.has_halves())
+    }
+
     /// 開いている文書 `path` に、GraphQL があるか。開いていなければ、読むまで分からないので真。
     fn has_graphql(&self, path: &Path) -> bool {
         let document = self.documents.get(path);
@@ -115,6 +132,11 @@ impl Snapshot {
             None => uri::from_path(path),
         }
     }
+}
+
+/// 片側だけの文字の代わりと同じ文字を含むか。もとからある `U+FFFD` かもしれない。
+pub fn is_replaced(text: &str) -> bool {
+    text.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// 相手の受け取れるもの。`initialize` で決まる。

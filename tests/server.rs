@@ -5,7 +5,7 @@ use std::io::Write as _;
 
 use serde_json::{Value, json};
 
-use client::{Client, project, uri, write_file};
+use client::{Client, at, project, uri, write_file};
 
 #[allow(dead_code, reason = "一部の項目だけを使う")]
 mod client;
@@ -544,4 +544,148 @@ fn unpaired_surrogates_do_not_lose_an_edit() {
         &json!({"textDocument": {"uri": uri}}),
     );
     assert_eq!(symbols, json!([]));
+}
+
+/// 対のないサロゲートを含む `didChange`。`changes` は、始まりと終わりの列と、JSON の文字列の中身。
+fn change_first_line(client: &mut Client, path: &std::path::Path, changes: &[(u32, u32, &str)]) {
+    let changes: Vec<_> = changes
+        .iter()
+        .map(|(start, end, text)| {
+            format!(
+                r#"{{"range":{{"start":{{"line":0,"character":{start}}},"end":{{"line":0,"character":{end}}}}},"text":"{text}"}}"#
+            )
+        })
+        .collect();
+    client.write(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{}]}}}}"#,
+        uri(path),
+        changes.join(",")
+    ));
+}
+
+/// 絵文字の片側だけを差し替える編集は、1 度に届いても、分かれて届いても、別の絵文字になる。
+#[test]
+fn halves_of_surrogate_pairs_are_joined() {
+    let root = project("halves", &[]);
+    let path = root.join("a.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    // 絵文字は、列 19 と 20。
+    client.did_open(&path, "type A{a(x:String=\"😀\"):Int}");
+    assert!(client.hover(&path, (0, 7)).contains('😀'));
+
+    change_first_line(&mut client, &path, &[(20, 21, r"\ude01")]);
+    assert!(client.hover(&path, (0, 7)).contains('😁'));
+
+    change_first_line(&mut client, &path, &[(20, 21, "")]);
+    assert!(client.hover(&path, (0, 7)).contains("\"\u{fffd}\""));
+    // 見た目が同じでも、残っている片側は別のもの。
+    change_first_line(&mut client, &path, &[(19, 20, r"\ud83c")]);
+    assert!(client.hover(&path, (0, 7)).contains("\"\u{fffd}\""));
+    change_first_line(&mut client, &path, &[(20, 20, r"\udf00")]);
+    assert!(client.hover(&path, (0, 7)).contains('🌀'));
+    client.finish();
+}
+
+/// 片側だけの文字は、書き写さない編集なら妨げない。写すと、相手の文書を壊す。
+#[test]
+fn formatting_does_not_write_half_a_character() {
+    let root = project("half-formatting", &[]);
+    let path = root.join("a.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    let asked = json!({
+        "textDocument": {"uri": uri(&path)},
+        "options": {"tabSize": 2, "insertSpaces": true},
+    });
+    let format = |client: &mut Client| {
+        let edits = client.request("textDocument/formatting", &asked);
+        edits.as_array().map(|edits| {
+            let texts = edits.iter().map(|edit| edit["newText"].as_str().unwrap());
+            texts.collect::<String>()
+        })
+    };
+    // 絵文字は、列 19 と 20。まわりの空白だけが変わる。
+    client.did_open(&path, "type A{a(x:String=\"😀\"):Int}");
+    change_first_line(&mut client, &path, &[(20, 21, "")]);
+    let written = format(&mut client).unwrap();
+    assert!(!written.is_empty() && !written.contains('\u{fffd}'));
+
+    // 1 行のブロック文字列は、行を分けて書き直す。絵文字は、列 3 と 4。
+    let description = r#""""😀"""type A{a:Int}"#;
+    client.did_open(&path, description);
+    let whole = format(&mut client).unwrap();
+    assert!(whole.contains('😀'), "{whole}");
+    change_first_line(&mut client, &path, &[(4, 5, "")]);
+    assert_eq!(format(&mut client), None);
+
+    // ほかの文書の片側は、この文書の本物の `U+FFFD` を妨げない。
+    let other = root.join("b.graphql");
+    client.did_open(&other, "# 😀");
+    change_first_line(&mut client, &other, &[(3, 4, "")]);
+    client.did_open(&path, &description.replace('😀', "\u{fffd}"));
+    assert!(format(&mut client).unwrap().contains('\u{fffd}'));
+    client.finish();
+}
+
+/// interface のフィールドは、既定の値ごと書き写す。別の文書の片側も、写さない。
+#[test]
+fn declarations_with_half_a_character_are_not_copied() {
+    let root = project("half-declarations", &[]);
+    let (interface, path) = (root.join("i.graphql"), root.join("a.graphql"));
+    let literals = json!({"codeActionKind": {"valueSet": ["quickfix"]}});
+    let capabilities =
+        json!({"textDocument": {"codeAction": {"codeActionLiteralSupport": literals}}});
+    let mut client = Client::open(&root, &capabilities);
+    // 絵文字は、列 29 と 30。
+    client.did_open(
+        &interface,
+        "interface I { a(x: String = \"😀\"): Int c: Int }",
+    );
+    client.did_open(
+        &path,
+        "type A implements I { b: Int }\ntype B implements I {  b: Int }\ntype Query { a: A }",
+    );
+    let copied = |client: &mut Client| {
+        let completed = client.request("textDocument/completion", &at(&path, 1, 22));
+        let items = completed["items"].as_array().unwrap().iter();
+        let items = items.map(|item| item["textEdit"]["newText"].as_str().unwrap().to_owned());
+        let range =
+            json!({"start": {"line": 0, "character": 18}, "end": {"line": 0, "character": 19}});
+        let actions = client.request(
+            "textDocument/codeAction",
+            &json!({
+                "textDocument": {"uri": uri(&path)},
+                "range": range,
+                "context": {"diagnostics": []},
+            }),
+        );
+        (items.collect::<Vec<_>>(), actions.to_string())
+    };
+    let (items, actions) = copied(&mut client);
+    assert_eq!(items, ["a(x: String = \"😀\"): Int", "c: Int"]);
+    assert!(actions.contains('😀'), "{actions}");
+
+    change_first_line(&mut client, &interface, &[(30, 31, "")]);
+    let (items, actions) = copied(&mut client);
+    assert_eq!(items, ["c: Int"]);
+    assert_eq!(actions, "[]");
+
+    change_first_line(&mut client, &interface, &[(30, 30, r"\ude01")]);
+    let (items, actions) = copied(&mut client);
+    assert_eq!(items, ["a(x: String = \"😁\"): Int", "c: Int"]);
+    assert!(actions.contains('😁'), "{actions}");
+    client.finish();
+}
+
+/// 長さの読めないメッセージに本文が付いていても、その後ろを読む。
+#[test]
+fn messages_after_a_body_of_unknown_length_are_read() {
+    let root = project("unknown-length", &[("a.graphql", BROKEN)]);
+    let mut client = Client::open(&root, &json!({}));
+    write!(
+        client.input,
+        "Content-Length: a\r\n\r\n{{\"method\":\"b\"}}"
+    )
+    .unwrap();
+    assert_eq!(client.diagnostics(&root.join("a.graphql")).len(), 1);
+    assert!(client.finish().contains("unreadable"));
 }
