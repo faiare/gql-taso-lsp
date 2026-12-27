@@ -21,12 +21,11 @@ mod selection;
 mod signature;
 mod symbols;
 mod tokens;
-mod transport;
 mod uri;
 mod writer;
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -54,6 +53,8 @@ use lsp_types::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Value, json};
+use taso_lsp_base::text::Text;
+use taso_lsp_base::transport::{self, Incoming, Marked, Outgoing};
 
 use crate::config;
 use crate::index::{FileSummary, Index, Watched};
@@ -61,7 +62,6 @@ use crate::locale::{Locale, localized};
 use crate::project::{Reloaded, indexed, is_ignored, load, reload};
 use crate::syntax::{Language, Tree};
 use query::{Answer, Asked, Client, Document, Query, Snapshot, error};
-use transport::Outgoing;
 
 /// 構文木の深さには上限がある（[`crate::syntax::MAX_DEPTH`]）ので、これで足りる。
 const STACK: usize = 8 << 20;
@@ -89,7 +89,7 @@ const WATCHING_NAMED: &str = "gql-taso-lsp/watching-named";
 
 /// メインループが受け取るもの。
 enum Event {
-    Message(Message),
+    Message(Incoming),
     /// 標準入力が閉じた。
     Disconnected,
     /// 索引作りの進み具合（百分率）。
@@ -113,7 +113,7 @@ pub fn run() -> io::Result<ExitCode> {
     let input = events.clone();
     thread::Builder::new()
         .name("reader".into())
-        .spawn(move || read(&input))?;
+        .spawn(move || read(&mut BufReader::new(io::stdin()), &input))?;
     let writer = thread::Builder::new()
         .name("writer".into())
         .spawn(move || {
@@ -134,21 +134,26 @@ pub fn run() -> io::Result<ExitCode> {
     Ok(code)
 }
 
-fn read(events: &Sender<Event>) {
-    let mut input = BufReader::new(io::stdin());
+/// 入力が閉じるまで読み、最後に必ず [`Event::Disconnected`] を送る。
+fn read(input: &mut impl BufRead, events: &Sender<Event>) {
+    // 途中で落ちても知らせないと、メインループが、もう来ない入力を待ち続ける。落ちた場所は標準エラーに出る。
+    catch_unwind(AssertUnwindSafe(|| read_messages(input, events))).ok();
+    events.send(Event::Disconnected).ok();
+}
+
+fn read_messages(input: &mut impl BufRead, events: &Sender<Event>) {
     loop {
-        let event = match transport::read(&mut input) {
-            Ok(Some(message)) => Event::Message(message),
+        match transport::read(input) {
+            Ok(Some(incoming)) => {
+                if events.send(Event::Message(incoming)).is_err() {
+                    return;
+                }
+            }
             // 壊れたメッセージは飛ばす。番号も読めないので、応えようがない。
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 eprintln!("skipped an unreadable message: {error}");
-                continue;
             }
-            Ok(None) | Err(_) => Event::Disconnected,
-        };
-        let ended = matches!(event, Event::Disconnected);
-        if events.send(event).is_err() || ended {
-            return;
+            Ok(None) | Err(_) => return,
         }
     }
 }
@@ -182,8 +187,13 @@ fn await_initialize(
     outgoing: &Sender<Outgoing>,
 ) -> Option<(RequestId, Value)> {
     for event in incoming {
-        let (id, code, message) = match event {
-            Event::Message(Message::Request(request)) if request.method == Initialize::METHOD => {
+        let message = match event {
+            Event::Message(incoming) => incoming.message,
+            Event::Disconnected => break,
+            _ => continue,
+        };
+        let (id, code, message) = match message {
+            Message::Request(request) if request.method == Initialize::METHOD => {
                 if request.params["capabilities"].is_object() {
                     return Some((request.id, request.params));
                 }
@@ -194,14 +204,13 @@ fn await_initialize(
                 );
                 (request.id, ErrorCode::InvalidParams, message)
             }
-            Event::Message(Message::Request(request)) => (
+            Message::Request(request) => (
                 request.id,
                 ErrorCode::ServerNotInitialized,
                 // 相手の言語は、まだ分からない。
                 "The server is not initialized".into(),
             ),
-            Event::Message(Message::Notification(sent)) if sent.method == Exit::METHOD => break,
-            Event::Disconnected => break,
+            Message::Notification(sent) if sent.method == Exit::METHOD => break,
             _ => continue,
         };
         let response = Response::new_err(id, code as i32, message);
@@ -331,18 +340,15 @@ impl Server {
     /// 起きたことを 1 つ扱う。終わるときは、終了コードを返す。
     fn handle(&mut self, event: Event) -> Option<ExitCode> {
         match event {
-            Event::Message(Message::Request(request)) => self.request(request),
-            Event::Message(Message::Notification(sent)) if sent.method != Exit::METHOD => {
-                self.notified(sent);
-            }
-            Event::Message(Message::Response(response)) => self.answered_by_client(&response),
-            Event::Message(Message::Notification(_)) | Event::Disconnected => {
-                return Some(if self.shut_down {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                });
-            }
+            Event::Message(Incoming { message, marked }) => match message {
+                Message::Request(request) => self.request(request),
+                Message::Notification(sent) if sent.method == Exit::METHOD => {
+                    return Some(self.exit_code());
+                }
+                Message::Notification(sent) => self.notified(sent, &marked),
+                Message::Response(response) => self.answered_by_client(&response),
+            },
+            Event::Disconnected => return Some(self.exit_code()),
             Event::Indexing(percentage) => {
                 if self.reporting == Reporting::Begun {
                     self.report(WorkDoneProgress::Report(WorkDoneProgressReport {
@@ -356,6 +362,14 @@ impl Server {
             Event::Answered { ticket, answer } => self.answered(ticket, answer),
         }
         None
+    }
+
+    fn exit_code(&self) -> ExitCode {
+        if self.shut_down {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
     }
 
     fn send(&self, message: impl Into<Message>) {
@@ -519,14 +533,15 @@ impl Server {
 
     // 知らせ。
 
-    fn notified(&mut self, sent: Notification) {
+    fn notified(&mut self, sent: Notification, marked: &Marked) {
         let method = sent.method.clone();
-        if let Err(error) = self.notification(sent) {
+        if let Err(error) = self.notification(sent, marked) {
             eprintln!("cannot read {method}: {error}");
         }
     }
 
-    fn notification(&mut self, sent: Notification) -> serde_json::Result<()> {
+    /// `marked` は、`sent` と一緒に読んだもの。
+    fn notification(&mut self, sent: Notification, marked: &Marked) -> serde_json::Result<()> {
         fn params<N: lsp_types::notification::Notification>(
             sent: Notification,
         ) -> serde_json::Result<N::Params> {
@@ -551,7 +566,7 @@ impl Server {
             DidOpenTextDocument::METHOD => {
                 let document = params::<DidOpenTextDocument>(sent)?.text_document;
                 let path = uri::opened(&document.uri, &document.language_id);
-                let edit = |_: Option<&str>| Some(document.text);
+                let edit = |_: Option<&Text>| Some(Text::open(document.text, marked));
                 self.edit(path, &document.uri, document.version, edit);
             }
             DidChangeTextDocument::METHOD => {
@@ -559,10 +574,8 @@ impl Server {
                 let encoding = self.client.encoding;
                 let VersionedTextDocumentIdentifier { uri, version } = &params.text_document;
                 self.edit(self.snapshot.path(uri), uri, *version, |before| {
-                    let mut text = before?.to_owned();
-                    for change in &params.content_changes {
-                        encoding.apply(&mut text, change);
-                    }
+                    let mut text = before?.clone();
+                    encoding.apply(&mut text, &params.content_changes, marked);
                     Some(text)
                 });
             }
@@ -605,25 +618,26 @@ impl Server {
         path: Option<PathBuf>,
         uri: &Uri,
         version: i32,
-        edit: impl FnOnce(Option<&str>) -> Option<String>,
+        edit: impl FnOnce(Option<&Text>) -> Option<Text>,
     ) {
         let Some(path) = path else {
             return;
         };
         let before = self.snapshot.documents.get(&path);
         let had_graphql = before.is_none_or(|document| document.tree.has_graphql());
-        let before = before.map(|document| &*document.tree.source);
+        let before = before.map(|document| &document.text);
         let Some(text) = edit(before) else {
             return;
         };
         // Taso Code は、索引ができると全体を送り直してくる。答えを作っている要求を捨てない。
+        // 文字列でなく [`Text`] で比べる。片側だけの文字の値は、文字列には表れない。
         if before == Some(&text) {
             if let Some(document) = Arc::make_mut(&mut self.snapshot.documents).get_mut(&path) {
                 document.version = version;
             }
             return;
         }
-        let Some((tree, summary)) = parse(&path, text) else {
+        let Some((tree, summary)) = parse(&path, text.as_str().to_owned()) else {
             return;
         };
         let has_graphql = had_graphql || summary.is_some();
@@ -634,6 +648,7 @@ impl Server {
         let document = Document {
             uri: uri.clone(),
             version,
+            text,
             tree: Arc::new(tree),
         };
         Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);
@@ -971,6 +986,31 @@ fn guarded<T>(locale: Locale, work: impl FnOnce() -> T) -> Result<T, ResponseErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 読もうとすると落ちる入力。
+    struct Panicking;
+
+    impl io::Read for Panicking {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("わざと落とす");
+        }
+    }
+
+    impl BufRead for Panicking {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            panic!("わざと落とす");
+        }
+
+        fn consume(&mut self, _: usize) {}
+    }
+
+    #[test]
+    fn a_panic_while_reading_disconnects() {
+        let (events, incoming) = channel();
+        read(&mut Panicking, &events);
+        assert!(matches!(incoming.try_recv(), Ok(Event::Disconnected)));
+        assert!(incoming.try_recv().is_err());
+    }
 
     #[test]
     fn a_panic_becomes_an_error_and_the_thread_survives() {

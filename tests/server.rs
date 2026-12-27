@@ -545,3 +545,79 @@ fn unpaired_surrogates_do_not_lose_an_edit() {
     );
     assert_eq!(symbols, json!([]));
 }
+
+/// 対のないサロゲートを含む `didChange`。`changes` は、始まりと終わりの列と、JSON の文字列の中身。
+fn change_first_line(client: &mut Client, path: &std::path::Path, changes: &[(u32, u32, &str)]) {
+    let changes: Vec<_> = changes
+        .iter()
+        .map(|(start, end, text)| {
+            format!(
+                r#"{{"range":{{"start":{{"line":0,"character":{start}}},"end":{{"line":0,"character":{end}}}}},"text":"{text}"}}"#
+            )
+        })
+        .collect();
+    client.write(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{}]}}}}"#,
+        uri(path),
+        changes.join(",")
+    ));
+}
+
+/// 絵文字の片側だけを差し替える編集は、1 度に届いても、分かれて届いても、別の絵文字になる。
+#[test]
+fn halves_of_surrogate_pairs_are_joined() {
+    let root = project("halves", &[]);
+    let path = root.join("a.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    // 絵文字は、列 19 と 20。
+    client.did_open(&path, "type A{a(x:String=\"😀\"):Int}");
+    assert!(client.hover(&path, (0, 7)).contains('😀'));
+
+    change_first_line(&mut client, &path, &[(20, 21, r"\ude01")]);
+    assert!(client.hover(&path, (0, 7)).contains('😁'));
+
+    change_first_line(&mut client, &path, &[(20, 21, "")]);
+    assert!(client.hover(&path, (0, 7)).contains("\"\u{fffd}\""));
+    // 見た目が同じでも、残っている片側は別のもの。
+    change_first_line(&mut client, &path, &[(19, 20, r"\ud83c")]);
+    assert!(client.hover(&path, (0, 7)).contains("\"\u{fffd}\""));
+    change_first_line(&mut client, &path, &[(20, 20, r"\udf00")]);
+    assert!(client.hover(&path, (0, 7)).contains('🌀'));
+    client.finish();
+}
+
+/// 片側だけの文字を編集に写すと、相手の文書を壊す。
+#[test]
+fn documents_with_half_a_character_are_not_formatted() {
+    let root = project("half-formatting", &[]);
+    let path = root.join("a.graphql");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, "type A{a(x:String=\"😀\"):Int}");
+    let asked = json!({
+        "textDocument": {"uri": uri(&path)},
+        "options": {"tabSize": 2, "insertSpaces": true},
+    });
+    change_first_line(&mut client, &path, &[(20, 21, "")]);
+    assert_eq!(
+        client.request("textDocument/formatting", &asked),
+        json!(null)
+    );
+    change_first_line(&mut client, &path, &[(20, 20, r"\ude01")]);
+    let edits = client.request("textDocument/formatting", &asked);
+    assert!(!edits.as_array().unwrap().is_empty());
+    client.finish();
+}
+
+/// 長さの読めないメッセージに本文が付いていても、その後ろを読む。
+#[test]
+fn messages_after_a_body_of_unknown_length_are_read() {
+    let root = project("unknown-length", &[("a.graphql", BROKEN)]);
+    let mut client = Client::open(&root, &json!({}));
+    write!(
+        client.input,
+        "Content-Length: a\r\n\r\n{{\"method\":\"b\"}}"
+    )
+    .unwrap();
+    assert_eq!(client.diagnostics(&root.join("a.graphql")).len(), 1);
+    assert!(client.finish().contains("unreadable"));
+}

@@ -15,6 +15,8 @@ use crate::text::TextRange;
 
 /// ファイル `path` を整形する編集。`range` があれば、その中だけ。整形しなければ `null`。
 ///
+/// 絵文字の片側だけが残っている間は、整形しない。編集に写すと、相手の文書の片側が `U+FFFD` に変わる。
+///
 /// # Errors
 ///
 /// 大きすぎるとき。
@@ -28,6 +30,10 @@ pub fn edits(
     let Some(tree) = snapshot.tree(path) else {
         return Answer::new(Value::Null, client.locale);
     };
+    let document = snapshot.documents.get(path);
+    if document.is_some_and(|document| document.text.has_halves()) {
+        return Answer::new(Value::Null, client.locale);
+    }
     let range = range.map(|range| {
         let start = client.encoding.offset(&tree.source, range.start);
         let end = client.encoding.offset(&tree.source, range.end);

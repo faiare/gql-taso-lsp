@@ -23,6 +23,7 @@ use lsp_types::{
 use serde::de::DeserializeOwned;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
+use taso_lsp_base::text::Text;
 
 use super::folding::{self, Folding};
 use super::pointed::Pointed;
@@ -47,6 +48,8 @@ pub struct Document {
     pub uri: Uri,
     /// 相手の付けた版。
     pub version: i32,
+    /// `tree` の読んだ内容と、その中の片側だけの文字。編集は、これに当てる。
+    pub text: Text,
     pub tree: Arc<Tree>,
 }
 
