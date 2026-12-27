@@ -30,15 +30,41 @@ The server reads `.graphqlrc`, `.graphqlrc.{json,yml,yaml}`, `graphql.config.{js
 TypeScript or TOML are not read. The server never uses the network: when a configuration names its
 schema only by URL, nearby schema files are used instead, and unknown names are not reported.
 
-## Building
+## Installation
+
+Download an archive from the [releases](https://github.com/faiare/gql-taso-lsp/releases).
+
+| Archive | Platform |
+|---|---|
+| `aarch64-apple-darwin` | macOS 11.0 or later (Apple silicon) |
+| `x86_64-apple-darwin` | macOS 11.0 or later (Intel) |
+| `aarch64-unknown-linux-gnu` | Linux with glibc 2.34 or later (arm64) |
+| `x86_64-unknown-linux-gnu` | Linux with glibc 2.34 or later (x86_64) |
+
+There are no Windows builds. The macOS executables are not notarized by Apple.
+
+To check a download, put `SHA256SUMS` next to it. The second command uses the GitHub CLI to verify
+that the archive was built by this repository's GitHub Actions workflow.
+
+```sh
+shasum -a 256 --ignore-missing -c SHA256SUMS
+gh attestation verify gql-taso-lsp-*.tar.gz --repo faiare/gql-taso-lsp
+```
+
+Then unpack it and put `gql-taso-lsp` in a directory on your `PATH`. There are no command-line
+options.
+
+### Building from source
 
 Rust 1.100 or later is required.
 
 ```sh
+git clone https://github.com/faiare/gql-taso-lsp
+cd gql-taso-lsp
 cargo build --locked --profile dist
 ```
 
-The executable is `target/dist/gql-taso-lsp`. There are no command-line options.
+The executable is `target/dist/gql-taso-lsp`.
 
 ## Development
 
